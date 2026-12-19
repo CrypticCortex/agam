@@ -31,8 +31,8 @@ def _atomic_update(path, data):
     else:
         backup = None
     path.parent.mkdir(parents=True, exist_ok=True)
-    # mkstemp would force 0600. A new file is never group/world writable, so the
-    # next wire can still read it back through the trusted-file check.
+    # Not mkstemp: it would make a new settings file 0600. 0644 (less the umask) gives
+    # a new file the normal, non-group-writable mode; an existing file keeps its own.
     name = path.with_name(".agam-" + uuid.uuid4().hex)
     descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     with os.fdopen(descriptor, "wb") as handle:
@@ -47,9 +47,18 @@ def _atomic_update(path, data):
 
 def _without_stale_capture(existing, entries, command):
     """Drop earlier continuity capture hooks (e.g. another interpreter path) for our events."""
+    def generated(text):
+        # Only the shape wire() writes: <interpreter> -I <.../marker> --agent A --history-root R.
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            return False
+        return (len(words) == 7 and words[1] == "-I" and words[2].endswith("/" + _MARKER)
+                and words[3] == "--agent" and words[5] == "--history-root")
+
     def stale(handler):
         return (isinstance(handler, dict) and isinstance(handler.get("command"), str)
-                and _MARKER in handler["command"] and handler["command"] != command)
+                and handler["command"] != command and generated(handler["command"]))
     result = copy.deepcopy(existing)
     section = result.get("hooks") if isinstance(result, dict) else None
     for event in entries if isinstance(section, dict) else ():
@@ -69,6 +78,23 @@ def _without_stale_capture(existing, entries, command):
     return result
 
 
+def _read_settings(path, limit=5 * 1024 * 1024):
+    """Read the user's own agent settings. Unlike continuity policy, this file
+    is not a trust anchor, so a group-writable mode (umask 002) is accepted."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        state = os.fstat(descriptor)
+        if not stat.S_ISREG(state.st_mode) or state.st_size > limit:
+            raise ValueError("continuity_unreadable_settings")
+        raw = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("continuity_unreadable_settings")
+    return value
+
+
 def wire(*, home, agent, history_root):
     policy = conversations.load_policy(history_root)
     if not isinstance(agent, str) or agent not in conversations.AGENTS or policy is None or agent not in policy["agents"]:
@@ -77,7 +103,7 @@ def wire(*, home, agent, history_root):
     configuration = folder / ("settings.json" if agent == "claude" else "hooks.json")
     if any(parent.is_symlink() for parent in reversed(configuration.parents)) or configuration.is_symlink():
         raise OSError("unsafe_configuration")
-    existing = conversations._read_json(configuration, limit=5 * 1024 * 1024) if configuration.exists() else {}
+    existing = _read_settings(configuration) if configuration.exists() else {}
     hooks_dir = folder / "hooks" / "agam-continuity"
     script = hooks_dir / "conversation_capture.py"
     command = shlex.join([sys.executable, "-I", str(script), "--agent", agent, "--history-root", str(Path(os.path.abspath(history_root)))])

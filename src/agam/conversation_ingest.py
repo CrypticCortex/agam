@@ -25,6 +25,22 @@ def _text(value):
     return ""
 
 
+_COMMAND_ECHOES = ("<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-caveat>")
+
+
+def _continues_turn(event):
+    """Claude user records written for the current turn, never typed: compaction summaries and interrupt markers."""
+    message = event.get("message")
+    text = _text(message.get("content")) if isinstance(message, dict) else ""
+    return bool(event.get("isCompactSummary")) or text.lstrip().startswith("[Request interrupted by user")
+
+
+def _command_echo(event):
+    message = event.get("message")
+    text = _text(message.get("content")) if isinstance(message, dict) else ""
+    return text.lstrip().startswith(_COMMAND_ECHOES)
+
+
 def _visible(event, agent, offset):
     if not isinstance(event, dict):
         raise ValueError("unsupported_record")
@@ -52,6 +68,8 @@ def _visible(event, agent, offset):
         message = event.get("message", {})
         if not isinstance(message, dict):
             raise ValueError("unsupported_record")
+        if role == "user" and (_continues_turn(event) or _command_echo(event)):
+            return None
         text = _text(message.get("content"))
         native = event.get("prompt_id") or event.get("promptId")
     else:
@@ -123,7 +141,9 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
             try:
                 event = json.loads(line)
                 message = _visible(event, agent, position)
-                if agent == "claude" and event.get("type") == "user" and not (event.get("isSidechain") or event.get("isMeta")):
+                # A slash-command echo is a submitted prompt, so it starts its turn
+                # (unverified against a real transcript); summaries and interrupts do not.
+                if agent == "claude" and event.get("type") == "user" and not (event.get("isSidechain") or event.get("isMeta") or _continues_turn(event)):
                     turn = event.get("prompt_id") or event.get("promptId")
                     turn = turn if isinstance(turn, str) and turn else None
             except (ValueError, TypeError, UnicodeError, AttributeError):
@@ -147,7 +167,10 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
                         (source, agent, session_id, role, counts[role]),
                     ).fetchone()
                     if existing:
-                        if existing["text"] != store.redact(message["text"]):
+                        # Re-apply the current rules to the stored side: a row kept under
+                        # older redaction rules still matches the same visible message.
+                        redacted = store.redact(message["text"])
+                        if existing["text"] != redacted and store.redact(existing["text"]) != redacted:
                             status = "reconciliation_required"
                             break
                         message["turn_id"] = existing["turn_id"]

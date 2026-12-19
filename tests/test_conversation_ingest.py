@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from tests.test_conversations import history, capture
 
 
@@ -189,3 +191,119 @@ def test_missing_transcript_is_a_clean_error(history, tmp_path, capsys):
                  "--file", str(tmp_path / "missing.jsonl"), "--transcript-root", str(tmp_path)])
     assert code != 0
     assert json.loads(capsys.readouterr().out)["reason"] == "source_unreadable"
+
+
+def test_row_stored_under_older_redaction_rules_still_reconciles(history, tmp_path, monkeypatch):
+    from agam import conversations
+    current = conversations.redact
+    monkeypatch.setattr(conversations, "redact", lambda text: text)
+    assert capture(history, agent="cursor", turn_id="gen-1", text="set GITHUB_TOKEN=abc123 then rerun")["status"] == "ready"
+    monkeypatch.setattr(conversations, "redact", current)
+    path = tmp_path / "cursor.jsonl"
+    write_jsonl(path, [dict(role="user", message={"content": "set GITHUB_TOKEN=abc123 then rerun"})])
+    result = ingest(history, path, agent="cursor")
+    assert result["status"] == "ready"
+    # The import's own record of the same turn is the currently redacted revision.
+    records = conversations.search(history[0], agent="codex")
+    assert [(record["turn_id"], record["text"]) for record in records] == [("gen-1", "set GITHUB_TOKEN=[REDACTED] then rerun")]
+
+
+def typed(prompt_id, content, **fields):
+    return dict(type="user", promptId=prompt_id, isSidechain=False, message={"role": "user", "content": content}, **fields)
+
+
+def reply(text):
+    return dict(type="assistant", isSidechain=False, message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+
+
+def hook_turns(history, *turns):
+    for prompt_id, prompt, answer in turns:
+        hook(history, "UserPromptSubmit", prompt_id=prompt_id, prompt=prompt)
+        hook(history, "Stop", prompt_id=prompt_id, last_assistant_message=answer)
+
+
+SUMMARY = "This session is being continued from a previous conversation that ran out of context."
+
+
+@pytest.mark.parametrize("records,expected", [
+    ([typed("P1", "fix the bug"), reply("Looking."), typed("P1", "[Request interrupted by user]")],
+     [("assistant", "P1", "Looking."), ("user", "P1", "fix the bug")]),
+    ([typed("P1", "fix the bug"), reply("Looking."), typed("P1", [{"type": "text", "text": "[Request interrupted by user for tool use]"}])],
+     [("assistant", "P1", "Looking."), ("user", "P1", "fix the bug")]),
+    ([typed("P1", "fix the bug"), reply("Done."), typed("P1", SUMMARY, isCompactSummary=True)],
+     [("assistant", "P1", "Done."), ("user", "P1", "fix the bug")]),
+    ([typed("P1", "fix the bug"), reply("step 1"), typed("P9", SUMMARY, isCompactSummary=True), reply("Done.")],
+     [("assistant", "P1", "Done."), ("user", "P1", "fix the bug")]),
+    ([typed("P1", "first q"), reply("first a"), typed("P2", SUMMARY, isCompactSummary=True), typed("P2", "second q"), reply("second a")],
+     [("assistant", "P1", "first a"), ("assistant", "P2", "second a"), ("user", "P1", "first q"), ("user", "P2", "second q")]),
+])
+@pytest.mark.parametrize("hooked", [False, True])
+def test_records_the_user_did_not_type_are_not_imported_as_prompts(history, tmp_path, records, expected, hooked):
+    if hooked:
+        hook_turns(history, *[(turn, user, answer) for role, turn, user in expected if role == "user"
+                               for other, same, answer in expected if other == "assistant" and same == turn])
+    path = tmp_path / "chat.jsonl"
+    write_jsonl(path, records)
+    result = ingest(history, path)
+    assert result["status"] == "ready"
+    assert turns(history) == expected
+    if hooked:
+        assert result["imported"] == 0
+
+
+@pytest.mark.parametrize("echo", [
+    "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>",
+    "<command-message>review is running</command-message>",
+    "<local-command-stdout>Set model to synthetic</local-command-stdout>",
+    "<local-command-caveat>Caveat: synthetic local command output</local-command-caveat>",
+])
+def test_slash_command_echoes_are_not_imported_as_prompts(history, tmp_path, echo):
+    path = tmp_path / "chat.jsonl"
+    write_jsonl(path, [typed("P1", "fix the bug"), reply("Done."), typed("P1", echo)])
+    assert ingest(history, path)["status"] == "ready"
+    assert turns(history) == [("assistant", "P1", "Done."), ("user", "P1", "fix the bug")]
+
+
+def test_slash_command_with_its_own_prompt_id_does_not_take_over_the_previous_reply(history, tmp_path):
+    path = tmp_path / "chat.jsonl"
+    write_jsonl(path, [typed("P1", "fix the bug"), reply("Done."),
+                       typed("P2", "<command-message>review</command-message>\n<command-name>/review</command-name>"), reply("Review: fine.")])
+    assert ingest(history, path)["status"] == "ready"
+    assert turns(history) == [("assistant", "P1", "Done."), ("assistant", "P2", "Review: fine."), ("user", "P1", "fix the bug")]
+
+
+def cli_import(history, path, agent="claude", cwd=None):
+    from agam.history_cli import main
+    return main(["import", "--agent", agent, "--root", str(history[0]), "--cwd", cwd or str(history[1]), "--session", "old-chat",
+                 "--file", str(path), "--transcript-root", str(path.parent)])
+
+
+def test_import_exit_code_is_zero_only_for_success(history, tmp_path, capsys, monkeypatch):
+    from agam import conversations
+    path = tmp_path / "chat.jsonl"
+    write_jsonl(path, [dict(type="user", uuid="u", message={"content": "Original text."})])
+    assert cli_import(history, path, cwd=str(tmp_path / "elsewhere")) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "denied"
+    assert cli_import(history, path) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ready"
+    write_jsonl(path, [dict(type="user", uuid="different", message={"content": "Replacement."})])
+    assert cli_import(history, path) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "source_changed"
+    other = tmp_path / "other.jsonl"
+    write_jsonl(other, [dict(type="user", uuid="x", message={"content": "Not what was captured."})])
+    assert cli_import(history, other) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "reconciliation_required"
+    partial = tmp_path / "partial.jsonl"
+    partial.write_text('{"type": "user"')
+    assert cli_import(history, partial) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "incomplete"
+    monkeypatch.setattr(conversations, "publish_pending", lambda root: (_ for _ in ()).throw(OSError("synthetic")))
+    fresh = tmp_path / "fresh.jsonl"
+    write_jsonl(fresh, [dict(type="assistant", uuid="a", message={"content": [{"type": "text", "text": "A reply."}]})])
+    assert cli_import(history, fresh) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "captured"
+    root, _, config = history
+    config["agents"]["claude"]["capture"] = False
+    (root / "config.json").write_text(json.dumps(config))
+    assert cli_import(history, fresh) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "disabled"

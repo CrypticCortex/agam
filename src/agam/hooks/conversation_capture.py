@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -23,6 +24,15 @@ _EVENTS = {
     "codex": ("SessionStart", "UserPromptSubmit", "Stop", "turn_id", "session_id"),
     "cursor": ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse", "generation_id", "conversation_id"),
 }
+
+
+def _outside_every_source(policy, cwd):
+    """Silent denial only for an absolute directory under no configured source root, whatever its writers."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    cwd = os.path.normpath(cwd)
+    return not any(cwd == source["root"] or cwd.startswith(source["root"].rstrip(os.sep) + os.sep)
+                   for source in policy["sources"].values())
 
 
 def handle(payload, *, agent, root):
@@ -50,7 +60,7 @@ def handle(payload, *, agent, root):
         else:
             result = conversations.capture(root, agent=agent, session_id=session, turn_id=turn,
                                            role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
-            if result["status"] not in ("ready", "disabled", "denied"):
+            if result["status"] not in ("ready", "disabled") and not (result["status"] == "denied" and _outside_every_source(policy, cwd)):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
         packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)

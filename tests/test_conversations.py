@@ -19,6 +19,8 @@ def history(tmp_path):
         "agents": {agent: {"capture": True, "recall": True, "profile": "shared"} for agent in agents},
     }
     (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    # load_policy rejects a group-writable policy; do not depend on the host umask.
+    (root / "config.json").chmod(0o644)
     return root, project, config
 
 
@@ -264,3 +266,77 @@ def test_common_credential_shapes_are_redacted(text, secret):
 def test_redaction_leaves_lookalike_prose_alone(text):
     from agam import conversations
     assert conversations.redact(text) == text
+
+
+REDACTED_SHAPES = [
+    ('{"Authorization": "Bearer sekrit"}', "sekrit"),
+    ("{'Authorization': 'Bearer sekrit'}", "sekrit"),
+    ("Authorization: Token sekrit", "sekrit"),
+    ("redis://:sekritpass@cache:6379", "sekritpass"),
+    ("postgres://user:ab/cd+ef@host", "ab/cd+ef"),
+    ("--password sekrit", "sekrit"),
+    ("client_secret sekrit", "sekrit"),
+    ("PGPASSWORD=sekrit psql", "sekrit"),
+    ("ADMIN_PASSWORD=sekrit", "sekrit"),
+    ("ADMIN_TOKEN=sekrit", "sekrit"),
+    ("--admin-password sekrit", "sekrit"),
+    ("postgres://user:p#ss@host/db", "p#ss"),
+]
+
+UNCHANGED_SHAPES = [
+    "token_count: 4096",
+    "max_token=4096",
+    "prompt_token_budget = 8192",
+    "password_min_length: 12",
+    "secret_name: my-app-secret",
+    "api_key_env: OPENAI_API_KEY",
+    "csrf_token_header: X-CSRF-Token",
+    '{"token_usage":{"input":10,"output":20}}',
+    "http://host:8080?u=@x",
+    "max_tokens: 4096",
+    "tokens=5",
+    "secretary: Bob",
+    "admin@example.com",
+    "http://example.com/a@b",
+]
+
+
+@pytest.mark.parametrize("text,secret", REDACTED_SHAPES)
+def test_more_credential_shapes_are_redacted(text, secret):
+    from agam import conversations
+    redacted = conversations.redact("before " + text + " after")
+    assert secret not in redacted
+    assert "[REDACTED]" in redacted
+    assert redacted.startswith("before ") and redacted.endswith(" after")
+
+
+def test_url_password_containing_at_sign_is_redacted_completely():
+    from agam import conversations
+    assert conversations.redact("postgres://user:p@ss@host/db") == "postgres://user:[REDACTED]@host/db"
+
+
+@pytest.mark.parametrize("text", UNCHANGED_SHAPES)
+def test_configuration_names_and_addresses_are_not_redacted(text):
+    from agam import conversations
+    assert conversations.redact(text) == text
+    assert conversations.redact("before " + text + " after") == "before " + text + " after"
+
+
+@pytest.mark.parametrize("text", [text for text, _ in REDACTED_SHAPES] + UNCHANGED_SHAPES + [
+    '{"password": "hunter2secret"}', "GITHUB_TOKEN=abcdef123456", "postgres://user:p@ss@host/db"])
+def test_redaction_is_stable_when_applied_again(text):
+    from agam import conversations
+    once = conversations.redact(text)
+    assert conversations.redact(once) == once
+
+
+def test_private_key_redaction_is_linear_and_keeps_block_semantics():
+    import time
+    from agam import conversations
+    block = "-----BEGIN RSA PRIVATE KEY-----\nMIIsynthetic\n-----END RSA PRIVATE KEY-----"
+    assert conversations.redact("a " + block + " b") == "a [REDACTED PRIVATE KEY] b"
+    unterminated = "a -----BEGIN RSA PRIVATE KEY-----\nMIIsynthetic tail"
+    assert conversations.redact(unterminated) == unterminated
+    started = time.perf_counter()
+    conversations.redact("-----BEGIN RSA PRIVATE KEY-----" * 33825)
+    assert time.perf_counter() - started < 5

@@ -38,7 +38,7 @@ def test_inventory_success_cannot_hide_failed_enrichment(tmp_path, monkeypatch, 
     assert '"partial"' in log if expected else '"done"' in log
 
 
-def _claude_watchdog(tmp_path, monkeypatch, *, work_log_rcs, write_proposals=True):
+def _claude_watchdog(tmp_path, monkeypatch, *, work_log_rcs, write_proposals=True, sync_rc=0, apply_rc=0):
     """Host `claude` flow with stubbed model + applier; returns (run_once, calls)."""
     for variable in ("AGAM_HOME", "AGAM_DATA_HOME", "AGAM_PROMPTS_DIR", "AGAM_HOOKS_DIR", "AGAM_TOOLS_DIR"):
         monkeypatch.setenv(variable, str(tmp_path))
@@ -63,13 +63,14 @@ def _claude_watchdog(tmp_path, monkeypatch, *, work_log_rcs, write_proposals=Tru
         if write_proposals:
             path = re.search(r"(/\S+proposals\S*\.json)", prompt).group(1).rstrip("`'\".,)")
             pathlib.Path(path).write_text(json.dumps({"lesson": [{"title": "L", "body": "b"}]}))
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], sync_rc, stdout="", stderr="")
 
     monkeypatch.setattr(inner, "run_claude", model)
 
     def process(args, **kwargs):
         if "apply_proposals.py" in str(args[0]):
             calls["apply"] += 1
+            return subprocess.CompletedProcess(args, apply_rc, stdout="", stderr="")
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     monkeypatch.setattr(inner.subprocess, "run", process)
@@ -97,10 +98,40 @@ def test_clean_sync_without_proposals_is_nothing_to_apply(tmp_path, monkeypatch)
     assert '"done"' in (tmp_path / ".watchdog-log").read_text()
 
 
-def test_retry_after_failed_work_log_applies_proposals_exactly_once(tmp_path, monkeypatch):
-    run_once, calls = _claude_watchdog(tmp_path, monkeypatch, work_log_rcs=[1, 0])
-    assert [run_once(), run_once()] == [1, 0]
-    assert calls == {"work_log": 2, "sync": 1, "apply": 1}
+def _last_row(tmp_path):
+    return json.loads((tmp_path / ".watchdog-log").read_text().strip().splitlines()[-1])
+
+
+def test_failed_work_log_still_applies_proposals_once_and_finishes(tmp_path, monkeypatch):
+    # Applying is not idempotent: once proposals are applied, a retry would
+    # duplicate them, so the attempt is "done" even though the work log failed.
+    run_once, calls = _claude_watchdog(tmp_path, monkeypatch, work_log_rcs=[1])
+    assert run_once() == 0
+    assert calls == {"work_log": 1, "sync": 1, "apply": 1}
+    row = _last_row(tmp_path)
+    assert row["event"] == "done" and row["work_log_ok"] is False and row["apply_ok"] is True
+
+
+def test_failed_work_log_with_nothing_to_apply_is_retried(tmp_path, monkeypatch):
+    run_once, calls = _claude_watchdog(tmp_path, monkeypatch, work_log_rcs=[1], write_proposals=False)
+    assert run_once() == 1
+    assert calls == {"work_log": 1, "sync": 1, "apply": 0}
+    assert _last_row(tmp_path)["event"] == "partial"
+
+
+def test_failed_sync_is_retried_without_applying(tmp_path, monkeypatch):
+    run_once, calls = _claude_watchdog(tmp_path, monkeypatch, work_log_rcs=[0], sync_rc=1)
+    assert run_once() == 1
+    assert calls == {"work_log": 1, "sync": 1, "apply": 0}
+    assert _last_row(tmp_path)["event"] == "partial"
+
+
+def test_failed_apply_is_retried(tmp_path, monkeypatch):
+    run_once, calls = _claude_watchdog(tmp_path, monkeypatch, work_log_rcs=[0], apply_rc=1)
+    assert run_once() == 1
+    assert calls == {"work_log": 1, "sync": 1, "apply": 1}
+    row = _last_row(tmp_path)
+    assert row["event"] == "partial" and row["apply_ok"] is False
 
 
 def test_dead_lettered_entry_still_holds_the_session(tmp_path):

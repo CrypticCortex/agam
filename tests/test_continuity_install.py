@@ -16,6 +16,7 @@ def test_explicit_continuity_wiring_preserves_user_hooks_and_is_idempotent(histo
     config_path = folder / ("settings.json" if agent == "claude" else "hooks.json")
     existing = {"custom_setting": "keep", "hooks": {"customEvent": [{"command": "user-owned-hook"}]}}
     config_path.write_text(json.dumps(existing))
+    config_path.chmod(0o644)  # not group-writable whatever the host umask
     wire(home=home, agent=agent, history_root=history[0])
     first = config_path.read_bytes()
     wire(home=home, agent=agent, history_root=history[0])
@@ -62,11 +63,8 @@ def test_wiring_keeps_configuration_file_mode(history, tmp_path, agent):
     folder = home / ("." + agent)
     folder.mkdir(parents=True)
     config_path = folder / ("settings.json" if agent == "claude" else "hooks.json")
-    probe = folder / "probe"
-    probe.write_text("")
-    default_mode = probe.stat().st_mode & 0o777
     wire(home=home, agent=agent, history_root=history[0])
-    assert config_path.stat().st_mode & 0o777 == default_mode
+    assert config_path.stat().st_mode & 0o022 == 0
     config_path.write_text("{}")
     config_path.chmod(0o640)
     wire(home=home, agent=agent, history_root=history[0])
@@ -87,6 +85,7 @@ def test_rewiring_from_another_interpreter_replaces_the_capture_hook(history, tm
     def entry(command):
         return {"command": command} if agent == "cursor" else {"hooks": [{"type": "command", "command": command}]}
     config_path.write_text(json.dumps({"hooks": {event: [entry("user-owned-hook"), entry(standard)] for event in events}}))
+    config_path.chmod(0o644)  # not group-writable whatever the host umask
     monkeypatch.setattr(sys, "executable", "/first/python")
     wire(home=home, agent=agent, history_root=history[0])
     config = json.loads(config_path.read_text())
@@ -133,3 +132,52 @@ def test_fresh_wire_under_group_writable_umask_can_be_wired_again(tmp_path):
         assert wire(home=tmp_path, agent="claude", history_root=history)["configured"] is True
     finally:
         os.umask(previous)
+
+
+def test_user_commands_mentioning_the_capture_script_are_not_treated_as_stale(history, tmp_path):
+    from agam.continuity_install import wire
+    home = tmp_path / "home"
+    folder = home / ".claude"
+    folder.mkdir(parents=True)
+    script = str(folder / "hooks" / "agam-continuity" / "conversation_capture.py")
+    wrapper = "logwrap " + script + " --agent claude --history-root " + str(history[0])
+    unparsable = "python3 -I '" + script
+    stale = "/old/python -I " + script + " --agent claude --history-root " + str(history[0])
+    def entry(command):
+        return {"hooks": [{"type": "command", "command": command}]}
+    (folder / "settings.json").write_text(json.dumps({"hooks": {"Stop": [entry(wrapper), entry(unparsable), entry(stale)]}}))
+    (folder / "settings.json").chmod(0o644)  # not group-writable whatever the host umask
+    wire(home=home, agent="claude", history_root=history[0])
+    commands = [handler["command"] for block in json.loads((folder / "settings.json").read_text())["hooks"]["Stop"] for handler in block["hooks"]]
+    assert wrapper in commands and unparsable in commands
+    assert stale not in commands
+    assert len(commands) == 3
+
+
+def test_wire_accepts_an_existing_group_writable_settings_file(tmp_path):
+    """The user's own settings file is not policy; umask 002 makes it 0664."""
+    import os
+
+    from agam.continuity_install import wire
+
+    history = tmp_path / "history"
+    history.mkdir()
+    (history / "config.json").write_text(json.dumps({
+        "version": 1,
+        "sources": {"proj": {"root": str(tmp_path / "proj"), "writers": ["claude"]}},
+        "profiles": {"p": {"sources": ["proj"], "readers": ["claude"]}},
+        "agents": {"claude": {"capture": True, "recall": True, "profile": "p"}},
+    }))
+    os.chmod(history / "config.json", 0o644)
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    user_hook = {"hooks": [{"type": "command", "command": "echo mine"}], "matcher": ""}
+    settings.write_text(json.dumps({"theme": "dark", "hooks": {"Stop": [user_hook]}}))
+    os.chmod(settings, 0o664)
+
+    assert wire(home=tmp_path, agent="claude", history_root=history)["configured"] is True
+
+    merged = json.loads(settings.read_text())
+    assert merged["theme"] == "dark"
+    assert user_hook in merged["hooks"]["Stop"]
+    assert settings.stat().st_mode & 0o777 == 0o664

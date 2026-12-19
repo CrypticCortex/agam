@@ -94,3 +94,27 @@ def test_publication_problem_is_still_reported(history, monkeypatch):
     monkeypatch.setattr(conversations, "publish_pending", fail)
     response = run_hook(history, "claude", "UserPromptSubmit", prompt="visible")
     assert "publication_pending" in response["systemMessage"]
+
+
+def test_relative_or_empty_directory_is_warned(history):
+    for cwd in ("", "project"):
+        response = run_hook(history, "claude", "UserPromptSubmit", cwd=cwd, prompt="visible")
+        assert "denied" in response["systemMessage"]
+
+
+def test_tied_source_roots_are_warned(history):
+    root, project, config = history
+    config["sources"]["twin"] = {"root": str(project), "writers": ["claude"]}
+    (root / "config.json").write_text(json.dumps(config))
+    response = run_hook(history, "claude", "UserPromptSubmit", prompt="visible")
+    assert "denied" in response["systemMessage"]
+
+
+def test_agent_inside_a_source_it_may_not_write_is_warned(history):
+    root, _, config = history
+    config["sources"]["agam"]["writers"] = ["codex"]
+    (root / "config.json").write_text(json.dumps(config))
+    response = run_hook(history, "cursor", "beforeSubmitPrompt", prompt="visible")
+    assert "denied" in response["user_message"]
+    response = run_hook(history, "claude", "Stop", last_assistant_message="visible")
+    assert "denied" in response["systemMessage"]

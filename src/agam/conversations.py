@@ -133,14 +133,61 @@ def _source(policy, agent, cwd):
     return matches[0][1]
 
 
+_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_USER_END = re.compile(r"[\s/:@?#]")
+_USERINFO_END = re.compile(r"[\s?]")
+# Rule: a value is secret when the name before ':' or '=' ends in a secret keyword
+# (DB_PASSWORD, GITHUB_TOKEN, PGPASSWORD, AWS_SECRET_ACCESS_KEY; not token_count, secretary
+# or a whole-word max_/min_ limit), or, with only a space between, when that name is a
+# compound name or flag (client_secret, --password) that is not itself another name's value.
+_KEYWORD = r"(?<!(?<![^\W_])max[_-])(?<!(?<![^\W_])min[_-])(?:password|passwd|token|secret(?:[_-]access)?(?:[_-]key)?|api[_-]?key)(?![\w-])"
+_VALUE = r"(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+_CREDENTIAL = re.compile(r"(?i)(" + _KEYWORD + r"[\"']?\s*[:=]\s*)" + _VALUE)
+_SPACED_CREDENTIAL = re.compile(r"(?i)(?<![\w-])(?<![:=])(?<![:=] )([\w-]*[_-]" + _KEYWORD + r"[ \t]+)(?![:=])" + _VALUE)
+
+
+def _private_keys(text):
+    # Leftmost BEGIN to its nearest END; a BEGIN without an END ends the scan (linear time).
+    parts, position = [], 0
+    while True:
+        begin = _KEY_BEGIN.search(text, position)
+        end = _KEY_END.search(text, begin.end()) if begin else None
+        if not end:
+            break
+        parts += [text[position:begin.start()], "[REDACTED PRIVATE KEY]"]
+        position = end.end()
+    return "".join(parts) + text[position:]
+
+
+def _url_passwords(text):
+    # scheme://[user]:password@host: the password runs to the last @ before ? or whitespace.
+    parts, position, start = [], 0, text.find("://")
+    while start != -1:
+        stop = _USER_END.search(text, start + 3)
+        if not stop or text[stop.start()] != ":":
+            start = text.find("://", start + 3)
+            continue
+        colon = stop.start()
+        limit = _USERINFO_END.search(text, colon + 1)
+        limit = limit.start() if limit else len(text)
+        at = text.rfind("@", colon + 1, limit)
+        if at == -1:
+            start = text.find("://", limit)
+            continue
+        parts += [text[position:colon + 1], "[REDACTED]"]
+        position = at
+        start = text.find("://", at)
+    return "".join(parts) + text[position:]
+
+
 def redact(text):
-    text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", text, flags=re.DOTALL)
+    text = _private_keys(text)
     text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16})\b", "[REDACTED]", text)
-    text = re.sub(r"(?i)\b(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;]+", r"\1[REDACTED]", text)
-    text = re.sub(r"(://[^\s/:@]+:)[^\s/@]+@", r"\1[REDACTED]@", text)
-    # No word boundary before the keyword (DB_PASSWORD, GITHUB_TOKEN); the name may
-    # continue with _SUFFIX (SECRET_ACCESS_KEY) and close a quote before the separator.
-    return re.sub(r"(?i)((?:password|passwd|token|api[_-]?key|secret)(?:[_-][A-Za-z0-9_-]{0,40})?[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)(?!\[REDACTED\])[^\s,;\"']+", r"\1[REDACTED]", text)
+    text = _url_passwords(text)
+    text = _CREDENTIAL.sub(r"\1[REDACTED]", text)
+    return _SPACED_CREDENTIAL.sub(r"\1[REDACTED]", text)
 
 
 def _connect(path, *, write=False, indexed=False):

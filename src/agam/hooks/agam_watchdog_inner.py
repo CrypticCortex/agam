@@ -769,14 +769,6 @@ def main() -> int:
     finally:
         wlog_out.unlink(missing_ok=True)
 
-    # A failed work-log step makes this attempt return 1 whatever happens next,
-    # and the shell retries the entry. Stop before sync/apply so the retry is
-    # the only attempt that applies proposals (applying is not idempotent).
-    if not work_log_ok:
-        log(sid, "partial", graph_update_ok=graph_update_ok,
-            work_log_ok=False, sync_ok=False, apply_ok=False)
-        return 1
-
     # Step c: agam-sync (sonnet) -> proposals JSON
     # Slice the transcript first. Big transcripts exceed sonnet's context and
     # burn the timeout budget on tool reads. Continuation runs preserve a
@@ -853,6 +845,9 @@ def main() -> int:
     # Step d: apply (only if sonnet actually wrote proposals; mkstemp pre-creates
     # an empty file, so gate on size).
     apply_ok = False
+    # True only when the applier ran and exited 0 on real proposals, as distinct
+    # from apply_ok=True for "nothing to apply".
+    proposals_applied = False
     try:
         if sync_ok and proposals_path.exists() and proposals_path.stat().st_size > 0:
             applier = TOOLS / "apply_proposals.py"
@@ -862,6 +857,7 @@ def main() -> int:
                 env=dict(os.environ, AGAM_SOURCE_AGENT=agent),
             )
             apply_ok = r.returncode == 0
+            proposals_applied = apply_ok
             log(sid, "apply-done", rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip())
         elif sync_ok:
             log(sid, "apply-skip", reason="no-proposals")
@@ -876,7 +872,10 @@ def main() -> int:
         log(sid, "lint-fired")
 
     # Inventory discovery does not prove proposals were applied.
-    if work_log_ok and sync_ok and apply_ok:
+    # Applying is not idempotent: once proposals are applied, a retry would
+    # duplicate them, so a failed work log alone (logged as work_log_ok=False)
+    # does not make the attempt partial. With nothing applied, a retry is safe.
+    if sync_ok and apply_ok and (work_log_ok or proposals_applied):
         log(sid, "done", graph_update_ok=graph_update_ok,
             work_log_ok=work_log_ok, sync_ok=sync_ok, apply_ok=apply_ok)
         return 0
