@@ -578,6 +578,49 @@ def _bounded_context(text, limit=2048):
     return "\n".join(lines)
 
 
+# 4 full entity lines (4 * 401 bytes) plus the header and "Matched:" lines fit
+# the 1980 bytes _bounded_context leaves after its omission notice.
+_ENTITY_LINE_BYTES = 400
+
+
+def _entity_line(item):
+    """Format one entity line, shortening a long description so the line is kept."""
+    prefix = f"  {item['name']} [{item['type']}]: "
+    text = item["desc"] or "(no description)"
+    quoted = json.dumps(text, ensure_ascii=True)
+    room = _ENTITY_LINE_BYTES - len(prefix.encode("utf-8"))
+    if len(quoted) > room:
+        kept, size = 0, len('"..."')
+        for char in text:
+            size += len(json.dumps(char, ensure_ascii=True)) - 2
+            if size > room:
+                break
+            kept += 1
+        quoted = json.dumps(text[:kept] + "...", ensure_ascii=True)
+    return prefix + quoted
+
+
+# Claude Code caps hook additionalContext at 10,000 characters.
+_HOOK_CONTEXT_CHARS = 10000
+
+
+def _claude_context(boot_context, recall="", correction=""):
+    """Join Claude's parts: only recall gets the recall budget, boot bounds itself."""
+    separator, marker = "\n\n---\n\n", "\n[...truncated]"
+    recall = _bounded_context(recall) if recall else ""
+    parts = [correction] if correction else []
+    if boot_context:
+        identity = "IDENTITY CONTEXT (session start):\n" + boot_context
+        others = [part for part in (correction, recall) if part]
+        room = _HOOK_CONTEXT_CHARS - sum(len(part) + len(separator) for part in others)
+        if len(identity) > room:
+            identity = identity[:max(0, room - len(marker))] + marker
+        parts.append(identity)
+    if recall:
+        parts.append(recall)
+    return separator.join(parts)[:_HOOK_CONTEXT_CHARS]
+
+
 def load_entity_names():
     """Load names under the active agent's recall contract."""
     if not _is_codex_recall():
@@ -1454,18 +1497,10 @@ def _main_codex(message, session_id):
     if entities:
         entity_names = [entity["name"] for entity in entities]
         lines.append(f"Matched: {', '.join(entity_names[:8])}")
-        for entity in entities:
-            description = json.dumps(entity["desc"] or "(no description)", ensure_ascii=True)
-            lines.append(
-                f"  {entity['name']} [{entity['type']}]: {description}"
-            )
+        lines.extend(_entity_line(entity) for entity in entities)
     if connected:
         lines.append("Connected (1-hop):")
-        for item in connected[:connected_cap]:
-            description = json.dumps(item["desc"] or "(no description)", ensure_ascii=True)
-            lines.append(
-                f"  {item['name']} [{item['type']}]: {description}"
-            )
+        lines.extend(_entity_line(item) for item in connected[:connected_cap])
     if rels:
         lines.append("Relationships:")
         lines.extend(f"  {item}" for item in rels[:rels_cap])
@@ -1497,7 +1532,7 @@ def _main_claude(message, session_id):
         if boot_context:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": _bounded_context("IDENTITY CONTEXT (session start):\n" + boot_context),
+                "additionalContext": _claude_context(boot_context),
             }}))
         return
     names = load_entity_names()
@@ -1510,13 +1545,9 @@ def _main_claude(message, session_id):
     lesson = check_lesson_triggers_in_message(message, session_id)
     if not selected:
         if lesson:
-            parts = []
-            if boot_context:
-                parts.append("IDENTITY CONTEXT (session start):\n" + boot_context)
-            parts.append(lesson)
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": _bounded_context("\n\n---\n\n".join(parts)),
+                "additionalContext": _claude_context(boot_context, lesson),
             }}))
         return
     words = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", message.lower()))
@@ -1530,30 +1561,20 @@ def _main_claude(message, session_id):
         "KG: prior advisory evidence. Verify current facts; cite entities."
     )
     lines = [header, "Matched: " + ", ".join(e["name"] for e in entities[:8])]
-    for entity in entities:
-        description = json.dumps(entity["desc"] or "(no description)", ensure_ascii=True)
-        lines.append(f"  {entity['name']} [{entity['type']}]: {description}")
+    lines.extend(_entity_line(entity) for entity in entities)
     if connected:
         lines.append("Connected (1-hop):")
-        for item in connected[:4 if first else 2]:
-            description = json.dumps(item["desc"] or "(no description)", ensure_ascii=True)
-            lines.append(f"  {item['name']} [{item['type']}]: {description}")
+        lines.extend(_entity_line(item) for item in connected[:4 if first else 2])
     if rels:
         lines.extend(["Relationships:", *(f"  {item}" for item in rels[:6 if first else 3])])
     if props:
         lines.extend(["Properties:", *(f"  {item}" for item in props[:6 if first else 3])])
     if lesson:
         lines.extend(("", lesson))
-    parts = []
     correction = get_sycophancy_correction(session_id)
-    if correction:
-        parts.append(correction)
-    if boot_context:
-        parts.append("IDENTITY CONTEXT (session start):\n" + boot_context)
-    parts.append("\n".join(lines))
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
-        "additionalContext": _bounded_context("\n\n---\n\n".join(parts)),
+        "additionalContext": _claude_context(boot_context, "\n".join(lines), correction),
     }}))
     mark_session_seen([entity["name"] for entity in entities])
 

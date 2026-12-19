@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -71,3 +72,25 @@ def test_disabled_policy_never_opens_payload_transcript(history, monkeypatch):
     response = run_hook(history, "codex", "Stop", transcript_path="/forbidden/private-session.jsonl", last_assistant_message="not captured")
     assert response == {}
     assert not (root / "private").exists()
+
+
+@pytest.mark.parametrize("agent,prompt_event,response_event", [("claude", "UserPromptSubmit", "Stop"), ("codex", "UserPromptSubmit", "Stop"), ("cursor", "beforeSubmitPrompt", "afterAgentResponse")])
+def test_unrelated_directory_is_neither_warned_nor_given_history(history, tmp_path, agent, prompt_event, response_event):
+    from agam import conversations
+    run_hook(history, agent, prompt_event, prompt="We rejected hidden retries for Agam.")
+    elsewhere = dict(cwd=str(tmp_path / "unrelated"), session_id="next-chat", conversation_id="next-chat")
+    start = run_hook(history, agent, "sessionStart" if agent == "cursor" else "SessionStart", **elsewhere)
+    prompt = run_hook(history, agent, prompt_event, prompt="what is the weather", **elsewhere)
+    stop = run_hook(history, agent, response_event, last_assistant_message="sunny", text="sunny", **elsewhere)
+    assert start == {} and stop == {}
+    assert prompt == ({"continue": True} if agent == "cursor" else {})
+    assert len(conversations.search(history[0], agent="codex")) == 1
+
+
+def test_publication_problem_is_still_reported(history, monkeypatch):
+    from agam import conversations
+    def fail(root):
+        raise sqlite3.OperationalError("synthetic publication failure")
+    monkeypatch.setattr(conversations, "publish_pending", fail)
+    response = run_hook(history, "claude", "UserPromptSubmit", prompt="visible")
+    assert "publication_pending" in response["systemMessage"]

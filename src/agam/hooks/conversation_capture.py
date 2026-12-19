@@ -50,7 +50,7 @@ def handle(payload, *, agent, root):
         else:
             result = conversations.capture(root, agent=agent, session_id=session, turn_id=turn,
                                            role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
-            if result["status"] not in ("ready", "disabled"):
+            if result["status"] not in ("ready", "disabled", "denied"):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
         packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)

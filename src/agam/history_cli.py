@@ -50,4 +50,4 @@ def main(argv=None):
         from .continuity_install import wire
         result = wire(home=options.home, agent=options.agent, history_root=options.root)
     print(json.dumps(result, ensure_ascii=True, indent=2))
-    return 0
+    return 1 if options.action == "import" and result.get("reason") == "source_unreadable" else 0

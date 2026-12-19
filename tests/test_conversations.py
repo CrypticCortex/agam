@@ -235,3 +235,32 @@ def test_evidence_identifier_retrieves_complete_omitted_message(history):
     result = capture(history, text=body)
     records = conversations.search(history[0], agent="codex", event_id=result["event_id"])
     assert len(records) == 1 and records[0]["text"] == body
+
+
+@pytest.mark.parametrize("text,secret", [
+    ("GITHUB_TOKEN=abcdef123456", "abcdef123456"),
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY", "wJalrXUtnFEMI"),
+    ("export DB_PASSWORD=pw123", "pw123"),
+    ('{"password": "hunter2secret"}', "hunter2secret"),
+    ("{'api_key': 'abc def'}", "abc def"),
+    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ("Authorization: Bearer abc.def.ghi", "abc.def.ghi"),
+    ("postgres://user:pw123@host/db", "pw123"),
+])
+def test_common_credential_shapes_are_redacted(text, secret):
+    from agam import conversations
+    redacted = conversations.redact("before " + text + " after")
+    assert secret not in redacted
+    assert "[REDACTED]" in redacted
+    assert redacted.startswith("before ") and redacted.endswith(" after")
+
+
+@pytest.mark.parametrize("text", [
+    "max_tokens: 4096 and tokens=5",
+    "see https://example.com/a:b and mail me@example.com",
+    "my password is hunter2",
+    "the secretary: Bob",
+])
+def test_redaction_leaves_lookalike_prose_alone(text):
+    from agam import conversations
+    assert conversations.redact(text) == text

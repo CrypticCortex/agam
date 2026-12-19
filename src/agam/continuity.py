@@ -25,15 +25,17 @@ def _project(policy, agent, cwd, prompt):
     profile = policy["profiles"][policy["agents"][agent]["profile"]]
     names = list(dict.fromkeys(profile["sources"]))
     explicit = [name for name in names if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", prompt, re.IGNORECASE)]
-    if explicit:
-        return (explicit[0], []) if len(explicit) == 1 else (None, explicit)
+    if len(explicit) == 1:
+        return explicit[0], []
     cwd = os.path.normpath(cwd) if cwd and os.path.isabs(cwd) else ""
     matches = [(len(policy["sources"][name]["root"]), name) for name in names
                if cwd == policy["sources"][name]["root"] or cwd.startswith(policy["sources"][name]["root"].rstrip(os.sep) + os.sep)]
     matches.sort(reverse=True)
-    if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]):
-        return matches[0][1], []
-    return (names[0], []) if len(names) == 1 else (None, names)
+    current = matches[0][1] if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]) else None
+    if explicit:
+        return (current, []) if current in explicit else (None, explicit)
+    # Outside every source with nothing named: no candidates, so no packet at all.
+    return (current, []) if current else (None, [name for _, name in matches])
 
 
 def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192):
@@ -50,6 +52,8 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
     if budget < len(_HEADER.encode("utf-8")) + 256:
         return ""
     project, candidates = _project(policy, agent, str(cwd), str(prompt))
+    if project is None and not candidates:
+        return ""
     if project is None:
         packet = "Agam history: project is ambiguous; available authorized labels: " + ", ".join(candidates) + "."
         return packet if len(packet.encode("utf-8")) <= budget and conversations.load_policy(root) == policy else ""
@@ -63,11 +67,11 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
             continue
         seen.add(record["event_id"])
         evidence = {key: record[key] for key in ("event_id", "source_id", "source_agent", "session_id", "turn_id", "recorded_at", "role", "supersedes", "text")}
-        line = json.dumps(evidence, ensure_ascii=True) + "\n"
+        line = json.dumps(evidence, ensure_ascii=False) + "\n"
         if len((packet + line).encode("utf-8")) > budget:
             evidence.pop("text")
             evidence["note"] = "text omitted: exceeds context budget; retrieve by event_id"
-            line = json.dumps(evidence, ensure_ascii=True) + "\n"
+            line = json.dumps(evidence, ensure_ascii=False) + "\n"
         if len((packet + line).encode("utf-8")) <= budget:
             packet += line
     if packet == _HEADER:

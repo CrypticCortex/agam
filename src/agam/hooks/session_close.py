@@ -96,14 +96,19 @@ def run(hook_input: dict, *, transcripts_root: pathlib.Path, queue_dir: pathlib.
     # the shared watchdog (agam_watchdog.sh) drains for Cursor. Unifying both
     # agents here means one watchdog + one invoker cascade serves all scenarios
     # (claude-only, cursor-only, both).
-    pq.enqueue_file(
-        queue_dir,
-        session_id=session_id,
-        transcript_path=_host_path(transcript_path),
-        cwd=_host_path(cwd),
-        context=context,
-        agent="claude",
-    )
+    try:
+        pq.enqueue_file(
+            queue_dir,
+            session_id=session_id,
+            transcript_path=_host_path(transcript_path),
+            cwd=_host_path(cwd),
+            context=context,
+            agent="claude",
+        )
+    except OSError as e:
+        sys.stderr.write(
+            f"session-close-hook: enqueue failed for session_id={session_id}: {e}\n"
+        )
     return 0
 
 

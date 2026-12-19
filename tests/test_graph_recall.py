@@ -1164,3 +1164,96 @@ def test_bounded_graph_context_keeps_complete_lines_and_qualifiers():
     assert "Do this" not in packet
     assert "short complete fact" in packet
     assert "omitted" in packet
+
+
+def _run_claude_recall(monkeypatch, capsys, tmp_path, message, *, boot, entities=(), correction=""):
+    monkeypatch.setattr(graph_recall, "_state_path", lambda *parts: str(tmp_path / "-".join(parts)))
+    monkeypatch.setattr(graph_recall, "get_boot_context", lambda session_id: boot)
+    names = {entity["name"] for entity in entities}
+    monkeypatch.setattr(graph_recall, "load_entity_names", lambda: names)
+    monkeypatch.setattr(graph_recall, "match_entities_3stage", lambda message, names: sorted(names))
+    monkeypatch.setattr(graph_recall, "get_session_seen", lambda: set())
+    monkeypatch.setattr(graph_recall, "check_lesson_triggers_in_message", lambda *args: "")
+    monkeypatch.setattr(graph_recall, "search_graph", lambda selected, words: (list(entities), [], [], []))
+    monkeypatch.setattr(graph_recall, "get_header_and_mark", lambda session_id: False)
+    monkeypatch.setattr(graph_recall, "get_sycophancy_correction", lambda session_id="": correction)
+    monkeypatch.setattr(graph_recall, "mark_session_seen", lambda names: None)
+    graph_recall._main_claude(message, "boot-session")
+    return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+
+
+# agam_context.py boot emits up to MAX_OUTPUT (4500) bytes plus a marker and the blacklist.
+_BOOT = "\n".join(f"boot line {i:03d}: " + "x" * 60 for i in range(62)) + "\nBOOT-END"
+
+
+def test_claude_boot_context_is_not_cut_to_the_recall_budget_on_skip_path(monkeypatch, capsys, tmp_path):
+    assert len(_BOOT.encode("utf-8")) > 4500
+    context = _run_claude_recall(monkeypatch, capsys, tmp_path, "ok", boot=_BOOT)
+    assert context == "IDENTITY CONTEXT (session start):\n" + _BOOT
+
+
+def test_claude_boot_context_is_kept_whole_and_recall_stays_bounded(monkeypatch, capsys, tmp_path):
+    entities = [
+        {"name": f"entity-{i:02d}", "type": "project", "desc": "d" * 150}
+        for i in range(40)
+    ]
+    context = _run_claude_recall(
+        monkeypatch, capsys, tmp_path, "what about these entities?", boot=_BOOT, entities=entities
+    )
+    identity, recall = context.split("\n\n---\n\n")
+    assert identity == "IDENTITY CONTEXT (session start):\n" + _BOOT
+    assert recall.startswith("KG: prior advisory evidence.")
+    assert "entity-00 [project]" in recall
+    assert len(recall.encode("utf-8")) <= 2048
+    assert recall.endswith("[Agam: complete records omitted to stay within the context budget.]")
+
+
+def test_claude_additional_context_never_exceeds_the_hook_limit(monkeypatch, capsys, tmp_path):
+    entities = [{"name": "entity-one", "type": "project", "desc": "short"}]
+    context = _run_claude_recall(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        "what about entity-one?",
+        boot="b" * 20000,
+        entities=entities,
+        correction="CORRECTION: flagged.",
+    )
+    assert len(context) <= 10000
+    assert context.startswith("CORRECTION: flagged.\n\n---\n\nIDENTITY CONTEXT (session start):\nbbb")
+    assert "\n[...truncated]\n\n---\n\nKG: prior advisory evidence." in context
+    assert 'entity-one [project]: "short"' in context
+    skipped = _run_claude_recall(monkeypatch, capsys, tmp_path, "ok", boot="b" * 20000)
+    assert len(skipped) == 10000
+    assert skipped.endswith("b\n[...truncated]")
+
+
+@pytest.mark.parametrize("description", ["d" * 3000, "\u00e9" * 3000, "\U0001f600" * 3000, 'q"\\' * 1000])
+def test_long_description_is_shortened_so_the_entity_survives_the_budget(description):
+    big = graph_recall._entity_line({"name": "big-entity", "type": "project", "desc": description})
+    prefix, quoted = big.split(": ", 1)
+    assert prefix == "  big-entity [project]"
+    assert len(big.encode("utf-8")) <= 400
+    shortened = json.loads(quoted)
+    assert shortened.endswith("...")
+    assert description.startswith(shortened[:-3]) and len(shortened) > 20
+    packet = graph_recall._bounded_context("\n".join(["HEADER", big, '  small [project]: "ok"']))
+    assert packet == "\n".join(["HEADER", big, '  small [project]: "ok"'])
+
+
+def test_short_description_is_quoted_unchanged():
+    line = graph_recall._entity_line({"name": "n", "type": "t", "desc": 'say "hi" \u00e9'})
+    assert line == '  n [t]: "say \\"hi\\" \\u00e9"'
+    assert graph_recall._entity_line({"name": "n", "type": "t", "desc": ""}) == '  n [t]: "(no description)"'
+
+
+def test_claude_recall_keeps_a_matched_entity_with_a_long_description(monkeypatch, capsys, tmp_path):
+    entities = [
+        {"name": "big-entity", "type": "project", "desc": "\u00e9" * 3000},
+        {"name": "small-entity", "type": "project", "desc": "ok"},
+    ]
+    context = _run_claude_recall(monkeypatch, capsys, tmp_path, "what about big-entity?", boot="", entities=entities)
+    assert len(context.encode("utf-8")) <= 2048
+    assert '  big-entity [project]: "\\u00e9\\u00e9' in context
+    assert '..."\n  small-entity [project]: "ok"' in context
+    assert "omitted" not in context

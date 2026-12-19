@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from tests.test_conversations import history, capture
 
 
@@ -59,8 +61,8 @@ def test_ambiguous_project_outputs_labels_without_content(history, tmp_path):
     policy["profiles"]["shared"]["sources"].append("other")
     (root / "config.json").write_text(json.dumps(policy))
     capture(history)
-    packet = context(history, cwd=str(tmp_path / "unknown"), prompt="continue")
-    assert "agam" in packet and "other" in packet
+    packet = context(history, cwd=str(tmp_path / "unknown"), prompt="continue agam or other")
+    assert "ambiguous" in packet and "agam" in packet and "other" in packet
     assert "ordinary discussions" not in packet
 
 
@@ -83,3 +85,45 @@ def test_embedded_instruction_is_quoted_and_assistant_claims_are_unverified(hist
 def test_missing_policy_returns_no_memory_claim(tmp_path):
     from agam.continuity import context_for
     assert context_for(tmp_path, agent="codex") == ""
+
+
+def add_other_source(history, tmp_path):
+    root, _, policy = history
+    other = tmp_path / "other"
+    other.mkdir()
+    policy["sources"]["other"] = {"root": str(other), "writers": ["claude"]}
+    policy["profiles"]["shared"]["sources"].append("other")
+    (root / "config.json").write_text(json.dumps(policy))
+    return other
+
+
+@pytest.mark.parametrize("sources", [1, 2])
+def test_directory_outside_every_source_receives_no_history(history, tmp_path, sources):
+    if sources == 2:
+        add_other_source(history, tmp_path)
+    capture(history)
+    outside = str(tmp_path / "unrelated")
+    assert context(history, cwd=outside, prompt="what is the weather") == ""
+    assert context(history, cwd=outside, prompt="") == ""
+    assert "ordinary discussions" in context(history, cwd=outside, prompt="continue Agam")
+
+
+def test_current_directory_decides_between_several_named_projects(history, tmp_path):
+    other = add_other_source(history, tmp_path)
+    capture(history)
+    capture(history, cwd=str(other), text="The other project's launch is postponed.")
+    packet = context(history, prompt="update the other notes for agam")
+    assert "ordinary discussions" in packet
+    assert "launch is postponed" not in packet and "ambiguous" not in packet
+    packet = context(history, cwd=str(other), prompt="update the other notes for agam")
+    assert "launch is postponed" in packet
+    assert "ordinary discussions" not in packet
+
+
+def test_non_ascii_message_is_quoted_within_the_byte_budget(history):
+    text = "தமிழ் " * 300
+    capture(history, text=text)
+    packet = context(history, limit_bytes=6144)
+    assert len(packet.encode("utf-8")) <= 6144
+    assert "text omitted" not in packet
+    assert json.loads(packet.splitlines()[1])["text"] == text

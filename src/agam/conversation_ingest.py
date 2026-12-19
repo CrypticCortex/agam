@@ -84,7 +84,10 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
         path = store._path(base, *relative.parts)
     except (OSError, ValueError, TypeError):
         return {"status": "denied", "imported": 0}
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {"status": "incomplete", "reason": "source_unreadable", "imported": 0}
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_IMPORT_BYTES:
@@ -107,16 +110,33 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
         if offset > len(raw) or checkpoint.get("digest", hashlib.sha256(b"").hexdigest()) != hashlib.sha256(raw[:offset]).hexdigest():
             return {"status": "source_changed", "imported": 0}
         start_count = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        # Claude assistant records carry no prompt id: they belong to the turn of the
+        # latest user record. The live hook keeps one assistant message per turn (the
+        # final one), so only the last assistant text of a turn in this read is stored;
+        # a later read that finds a newer one supersedes it as a revision.
+        turn, parsed, final = checkpoint.get("turn"), [], {}
+        position = offset
         for line in raw[offset:].splitlines(keepends=True):
             if not line.endswith(b"\n"):
                 status = "incomplete"
                 break
             try:
                 event = json.loads(line)
-                message = _visible(event, agent, offset)
+                message = _visible(event, agent, position)
+                if agent == "claude" and event.get("type") == "user" and not (event.get("isSidechain") or event.get("isMeta")):
+                    turn = event.get("prompt_id") or event.get("promptId")
+                    turn = turn if isinstance(turn, str) and turn else None
             except (ValueError, TypeError, UnicodeError, AttributeError):
                 status = "incomplete"
                 break
+            if message and agent == "claude" and message["role"] == "assistant" and not message["native"] and turn:
+                message.update(turn_id=turn, native=True)
+                final[turn] = len(parsed)
+            parsed.append((line, message, turn))
+            position += len(line)
+        for index, (line, message, turn) in enumerate(parsed):
+            if message and message["role"] == "assistant" and final.get(message["turn_id"], index) != index:
+                message = None
             if message:
                 native = message.pop("native")
                 role = message["role"]
@@ -138,9 +158,10 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
                     break
                 counts[role] += 1
             offset += len(line)
+            checkpoint["turn"] = turn
         if store.load_policy(root) != policy:
             raise ValueError("continuity_policy_changed")
-        store._set_meta(connection, key, json.dumps({"offset": offset, "digest": hashlib.sha256(raw[:offset]).hexdigest(), "counts": counts, "source_ref": str(path)}))
+        store._set_meta(connection, key, json.dumps({"offset": offset, "digest": hashlib.sha256(raw[:offset]).hexdigest(), "counts": counts, "turn": checkpoint.get("turn"), "source_ref": str(path)}))
         imported = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] - start_count
         through = connection.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
         connection.commit()

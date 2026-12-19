@@ -53,3 +53,83 @@ def test_symlink_configuration_is_rejected_before_copy(history, tmp_path):
         wire(home=home, agent="claude", history_root=history[0])
     assert target.read_text() == '{}'
     assert not (folder / "hooks").exists()
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])
+def test_wiring_keeps_configuration_file_mode(history, tmp_path, agent):
+    from agam.continuity_install import wire
+    home = tmp_path / "home"
+    folder = home / ("." + agent)
+    folder.mkdir(parents=True)
+    config_path = folder / ("settings.json" if agent == "claude" else "hooks.json")
+    probe = folder / "probe"
+    probe.write_text("")
+    default_mode = probe.stat().st_mode & 0o777
+    wire(home=home, agent=agent, history_root=history[0])
+    assert config_path.stat().st_mode & 0o777 == default_mode
+    config_path.write_text("{}")
+    config_path.chmod(0o640)
+    wire(home=home, agent=agent, history_root=history[0])
+    assert json.loads(config_path.read_text())["hooks"]
+    assert config_path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])
+def test_rewiring_from_another_interpreter_replaces_the_capture_hook(history, tmp_path, monkeypatch, agent):
+    import sys
+    from agam.continuity_install import wire
+    home = tmp_path / "home"
+    folder = home / ("." + agent)
+    folder.mkdir(parents=True)
+    config_path = folder / ("settings.json" if agent == "claude" else "hooks.json")
+    events = ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse") if agent == "cursor" else ("SessionStart", "UserPromptSubmit", "Stop")
+    standard = "python3 " + str(folder / "hooks" / "session_start.py")
+    def entry(command):
+        return {"command": command} if agent == "cursor" else {"hooks": [{"type": "command", "command": command}]}
+    config_path.write_text(json.dumps({"hooks": {event: [entry("user-owned-hook"), entry(standard)] for event in events}}))
+    monkeypatch.setattr(sys, "executable", "/first/python")
+    wire(home=home, agent=agent, history_root=history[0])
+    config = json.loads(config_path.read_text())
+    if agent != "cursor":
+        # A user may have regrouped the capture hook next to one of their own.
+        for event in events:
+            capture_hook = config["hooks"][event].pop()["hooks"][0]
+            config["hooks"][event][0]["hooks"].append(capture_hook)
+        config_path.write_text(json.dumps(config))
+    monkeypatch.setattr(sys, "executable", "/second/python")
+    wire(home=home, agent=agent, history_root=history[0])
+    second = config_path.read_bytes()
+    wire(home=home, agent=agent, history_root=history[0])
+    assert config_path.read_bytes() == second
+    config = json.loads(second)
+    for event in events:
+        commands = [block["command"] for block in config["hooks"][event]] if agent == "cursor" else [
+            handler["command"] for block in config["hooks"][event] for handler in block["hooks"]]
+        continuity = [command for command in commands if "agam-continuity/conversation_capture.py" in command]
+        assert len(continuity) == 1, commands
+        assert continuity[0].startswith("/second/python ")
+        assert [command for command in commands if command not in continuity] == ["user-owned-hook", standard]
+
+
+def test_fresh_wire_under_group_writable_umask_can_be_wired_again(tmp_path):
+    import os
+
+    from agam.continuity_install import wire
+
+    history = tmp_path / "history"
+    history.mkdir()
+    (history / "config.json").write_text(json.dumps({
+        "version": 1,
+        "sources": {"proj": {"root": str(tmp_path / "proj"), "writers": ["claude"]}},
+        "profiles": {"p": {"sources": ["proj"], "readers": ["claude"]}},
+        "agents": {"claude": {"capture": True, "recall": True, "profile": "p"}},
+    }))
+    os.chmod(history / "config.json", 0o644)
+    previous = os.umask(0o002)
+    try:
+        wire(home=tmp_path, agent="claude", history_root=history)
+        settings = tmp_path / ".claude" / "settings.json"
+        assert settings.stat().st_mode & 0o022 == 0
+        assert wire(home=tmp_path, agent="claude", history_root=history)["configured"] is True
+    finally:
+        os.umask(previous)

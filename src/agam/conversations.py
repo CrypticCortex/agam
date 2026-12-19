@@ -136,8 +136,11 @@ def _source(policy, agent, cwd):
 def redact(text):
     text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", text, flags=re.DOTALL)
     text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16})\b", "[REDACTED]", text)
-    text = re.sub(r"(?i)\b(authorization\s*:\s*bearer\s+)[^\s,;]+", r"\1[REDACTED]", text)
-    return re.sub(r"(?i)\b(password|passwd|token|api[_-]?key|secret)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", lambda match: match.group(1) + "=[REDACTED]", text)
+    text = re.sub(r"(?i)\b(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(://[^\s/:@]+:)[^\s/@]+@", r"\1[REDACTED]@", text)
+    # No word boundary before the keyword (DB_PASSWORD, GITHUB_TOKEN); the name may
+    # continue with _SUFFIX (SECRET_ACCESS_KEY) and close a quote before the separator.
+    return re.sub(r"(?i)((?:password|passwd|token|api[_-]?key|secret)(?:[_-][A-Za-z0-9_-]{0,40})?[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1[REDACTED]", text)
 
 
 def _connect(path, *, write=False, indexed=False):

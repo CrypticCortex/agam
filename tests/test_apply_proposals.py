@@ -393,3 +393,33 @@ def test_memory_destination_rejects_symlink_file_and_directory(tmp_path):
     with pytest.raises(mod.ApplyError):
         mod._write_memory_file(alias, "other.md", "feedback", "description", "body")
     assert not (directory / "other.md").exists()
+
+
+def test_memory_destination_allows_symlinked_ancestor_above_memory_dir(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    target = mod._write_memory_file(tmp_path / "link" / "memory", "feedback.md", "feedback", "description", "body")
+    assert (tmp_path / "real" / "memory" / "feedback.md").read_text().endswith("body\n")
+    assert target.name == "feedback.md"
+
+
+def test_one_invalid_memory_filename_is_reported_and_the_rest_still_apply(tmp_path):
+    paths = _seed_agam(tmp_path)
+    proposals = {
+        "memory": [
+            {"filename": "good_one.md", "type": "feedback", "description": "d", "content": "c"},
+            {"filename": "feedback/sub dir.md", "type": "feedback", "description": "d", "content": "c"},
+            {"filename": "also_good.md", "type": "feedback", "description": "d", "content": "c"},
+        ],
+        "lesson": [{"title": "L", "body": "[lesson] **Kept-lesson.** body"}],
+    }
+    applied = mod.apply_proposals(
+        proposals,
+        agam_md=paths["agam"], thisai_md=paths["thisai"],
+        suvadu_md=paths["suvadu"], memory_dir=paths["memdir"],
+        today="2026-05-20",
+    )
+    assert applied["memory"] == 2 and applied["lessons"] == 1
+    assert applied["errors"] == ["memory 'feedback/sub dir.md': invalid memory filename"]
+    assert sorted(p.name for p in paths["memdir"].rglob("*")) == ["also_good.md", "good_one.md"]
+    assert "Kept-lesson" in paths["agam"].read_text()

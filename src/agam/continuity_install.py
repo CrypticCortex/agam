@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shlex
 import shutil
+import stat
 import sys
-import tempfile
 import uuid
 from pathlib import Path
 
 from . import conversations
 from .agents import _copy
+
+
+_MARKER = "agam-continuity/conversation_capture.py"
 
 
 def _atomic_update(path, data):
@@ -27,13 +31,42 @@ def _atomic_update(path, data):
     else:
         backup = None
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=".agam-", dir=path.parent)
+    # mkstemp would force 0600. A new file is never group/world writable, so the
+    # next wire can still read it back through the trusted-file check.
+    name = path.with_name(".agam-" + uuid.uuid4().hex)
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     with os.fdopen(descriptor, "wb") as handle:
+        if backup:
+            os.fchmod(handle.fileno(), stat.S_IMODE(path.stat().st_mode))
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(name, path)
     return backup
+
+
+def _without_stale_capture(existing, entries, command):
+    """Drop earlier continuity capture hooks (e.g. another interpreter path) for our events."""
+    def stale(handler):
+        return (isinstance(handler, dict) and isinstance(handler.get("command"), str)
+                and _MARKER in handler["command"] and handler["command"] != command)
+    result = copy.deepcopy(existing)
+    section = result.get("hooks") if isinstance(result, dict) else None
+    for event in entries if isinstance(section, dict) else ():
+        blocks = section.get(event)
+        if not isinstance(blocks, list):
+            continue
+        kept = []
+        for block in blocks:
+            if stale(block):
+                continue
+            if isinstance(block, dict) and isinstance(block.get("hooks"), list) and any(stale(handler) for handler in block["hooks"]):
+                block["hooks"] = [handler for handler in block["hooks"] if not stale(handler)]
+                if not block["hooks"]:
+                    continue
+            kept.append(block)
+        section[event] = kept
+    return result
 
 
 def wire(*, home, agent, history_root):
@@ -57,7 +90,7 @@ def wire(*, home, agent, history_root):
         else:
             from .codex_hooks_merger import merge_hooks
         entries = {event: [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}
-    merged = merge_hooks(existing, entries)
+    merged = merge_hooks(_without_stale_capture(existing, entries, command), entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     _copy.copy_files(["conversation_capture.py"], _copy.hooks_src(), hooks_dir, executable=True)
     _copy.copy_files(["conversations.py", "continuity.py"], Path(__file__).parent, hooks_dir, executable=False)

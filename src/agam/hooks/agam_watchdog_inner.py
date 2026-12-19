@@ -757,12 +757,25 @@ def main() -> int:
             if appended:
                 _record_work_log_written(sid, transcript)
             work_log_ok = True
+        elif r.returncode == 0 and not is_codex:
+            # Haiku completed cleanly but skipped writing OUTPUT_PATH. Treat as implicit SKIP
+            # so the session marks processed instead of looping in the retry queue forever.
+            log(sid, "work-log-skip", reason="no-output-file")
+            work_log_ok = True
         elif r.returncode == 0:
             log(sid, "work-log-invalid-output")
     except subprocess.TimeoutExpired:
         log(sid, "work-log-timeout")
     finally:
         wlog_out.unlink(missing_ok=True)
+
+    # A failed work-log step makes this attempt return 1 whatever happens next,
+    # and the shell retries the entry. Stop before sync/apply so the retry is
+    # the only attempt that applies proposals (applying is not idempotent).
+    if not work_log_ok:
+        log(sid, "partial", graph_update_ok=graph_update_ok,
+            work_log_ok=False, sync_ok=False, apply_ok=False)
+        return 1
 
     # Step c: agam-sync (sonnet) -> proposals JSON
     # Slice the transcript first. Big transcripts exceed sonnet's context and
@@ -825,7 +838,8 @@ def main() -> int:
         if is_codex:
             sync_details["structured_output_ok"] = codex_output_ok
         log(sid, "agam-sync-done", **sync_details)
-        sync_ok = r.returncode == 0 and codex_output_ok and proposals_written
+        # Exit 0 with no proposals file is a clean "nothing to propose".
+        sync_ok = r.returncode == 0 and codex_output_ok
     except subprocess.TimeoutExpired:
         log(sid, "agam-sync-timeout")
 
@@ -849,6 +863,9 @@ def main() -> int:
             )
             apply_ok = r.returncode == 0
             log(sid, "apply-done", rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip())
+        elif sync_ok:
+            log(sid, "apply-skip", reason="no-proposals")
+            apply_ok = True
     finally:
         proposals_path.unlink(missing_ok=True)
 

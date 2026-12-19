@@ -16,7 +16,9 @@ def enqueue_file(queue_dir: pathlib.Path, *, session_id: str, transcript_path: s
     if type(captured_through) is not int or captured_through < 0:
         raise ValueError("invalid_capture_watermark")
     queue_dir = pathlib.Path(queue_dir).absolute()
-    if any(parent.is_symlink() for parent in reversed(queue_dir.parents)) or queue_dir.is_symlink():
+    # Only the queue directory itself: ancestors (a symlinked home, macOS /tmp)
+    # sit above the agam root and are the user's own layout.
+    if queue_dir.is_symlink():
         raise OSError("unsafe_queue_directory")
     queue_dir.mkdir(parents=True, exist_ok=True)
     identity = hashlib.sha256(json.dumps([agent, session_id], separators=(",", ":")).encode()).hexdigest()
@@ -26,11 +28,13 @@ def enqueue_file(queue_dir: pathlib.Path, *, session_id: str, transcript_path: s
         fcntl.flock(lock, fcntl.LOCK_EX)
         if target.is_symlink():
             raise OSError("unsafe_queue_entry")
+        # An empty, corrupt or non-object entry counts as absent and is replaced.
         try:
             previous = json.loads(target.read_text())
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             previous = {}
-        if previous.get("captured_through", 0) > captured_through:
+        watermark = previous.get("captured_through", 0) if isinstance(previous, dict) else 0
+        if type(watermark) is int and watermark > captured_through:
             return target
         entry = {"session_id": session_id, "transcript_path": transcript_path, "cwd": cwd,
                  "context": context, "agent": agent, "ts": time.time(), "captured_through": captured_through}

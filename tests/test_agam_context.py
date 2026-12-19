@@ -186,3 +186,23 @@ def test_boot_missing_kg_still_works(tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr
+
+
+def test_history_without_agam_package_fails_soft(tmp_path):
+    """Installed copy run by a Python that cannot import `agam`: one line, no traceback."""
+    import shutil
+    import sys
+
+    standalone = tmp_path / "tools" / "agam_context.py"
+    standalone.parent.mkdir()
+    shutil.copy(TOOL, standalone)
+    r = subprocess.run(
+        [sys.executable, "-I", "-S", str(standalone), "history", "search", "x"],
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=30, cwd=str(tmp_path),
+    )
+    assert "Traceback" not in r.stderr
+    assert r.returncode == 1
+    assert r.stdout == ""
+    assert len(r.stderr.strip().splitlines()) == 1
+    assert "agam history" in r.stderr

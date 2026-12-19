@@ -123,7 +123,7 @@ def _write_memory_file(memory_dir: pathlib.Path, filename: str, mem_type: str, d
         raise ApplyError("invalid memory content")
     memory_dir = pathlib.Path(memory_dir).absolute()
     target = memory_dir / filename
-    if any(parent.is_symlink() for parent in reversed(target.parents)) or target.is_symlink():
+    if memory_dir.is_symlink() or target.is_symlink():
         raise ApplyError("unsafe memory destination")
     if target.exists() and not target.is_file():
         raise ApplyError("unsafe memory destination")
@@ -142,7 +142,7 @@ def _write_memory_file(memory_dir: pathlib.Path, filename: str, mem_type: str, d
         handle.write(frontmatter)
         handle.flush()
         os.fsync(handle.fileno())
-    if any(parent.is_symlink() for parent in reversed(target.parents)) or target.is_symlink():
+    if memory_dir.is_symlink() or target.is_symlink():
         raise ApplyError("unsafe memory destination")
     os.replace(temporary, target)
     return target
@@ -354,7 +354,7 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                 _write_memory_file(memory_dir, m["filename"], m["type"], m.get("description", ""), m["content"])
                 applied["memory"] += 1
                 suvadu_lines.append(f"{today} | memory/{m['filename']} | {m.get('description', '')}")
-            except (OSError, KeyError) as e:
+            except (ApplyError, OSError, KeyError) as e:
                 errors.append(f"memory '{m.get('filename')}': {e}")
 
         if needs_agam:
