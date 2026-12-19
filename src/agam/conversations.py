@@ -133,35 +133,203 @@ def _source(policy, agent, cwd):
     return matches[0][1]
 
 
-_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+# Rule 5: a BEGIN ... PRIVATE KEY... line opens a key block (RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK).
+_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+_KEY_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+# Rule 7: known-prefix tokens (sk-, ghp_, github_pat_, xox?-, AKIA) are redacted wherever they appear.
+_KNOWN_TOKEN = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16})\b")
+# Rule 1: <name><optional quote><optional spaces>[:=]<optional spaces>, then the value (decided in _named_values).
+_NAMED = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)[\"']?\s*[:=]\s*")
+# Rule 1: the secret keywords; a keyword followed by more letters is part of an ordinary word (tokens, secretary).
+_KEYWORD = re.compile(r"(?i)password|passwd|pwd|token|secret|api[_-]?key|private[_-]?key|access[_-]?key")
+# Rule 1a: a name whose last word part is one of these describes a setting, not a secret.
+_EXEMPT_LAST_PART = frozenset("count counts length len limit size budget usage type name env header id".split())
+_NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+# Rule 1: a quoted value runs to its closing quote; a backslash-escaped quote does not close it.
+_CLOSED = {'"': re.compile(r'"(?:[^"\\]|\\[\s\S])*"'), "'": re.compile(r"'(?:[^'\\]|\\[\s\S])*'")}
+# Rule 1: a quoted value with no closing quote runs to the end of the line.
+_UNCLOSED = {'"': re.compile(r'"(?:[^"\\\n]|\\[^\n])*\\?'), "'": re.compile(r"'(?:[^'\\\n]|\\[^\n])*\\?")}
+# Rule 1: an unquoted value runs to whitespace , or ; and keeps closing ) ] } only at its end.
+_BARE = re.compile(r"[^\s,;]+")
+# Rule 1c: a bare integer of at most six digits is a number, not a secret.
+_SMALL_INTEGER = re.compile(r"[0-9]{1,6}\Z")
+# Rule 1: a scheme word as the value (x-auth-token: Bearer abc) is followed by the secret itself.
+_VALUE_SCHEME = re.compile(r"(?i)(?:bearer|basic|token|digest)\Z")
+_GAP = re.compile(r"[ \t]+")
+# Rule 3: --<name containing a secret keyword> followed by a space or '=' and a value.
+_FLAG = re.compile(r"(?<![A-Za-z0-9_-])--([A-Za-z0-9_.-]+)(?:[ \t]+|=)")
+# Rule 2: authorization, optional quote, ':' or '='; then optional quote, optional scheme word, value (see _authorization).
+_AUTHORIZATION = re.compile(r"(?i)\bauthorization[\"']?\s*[:=]\s*")
+_SCHEME_WORD = re.compile(r"([A-Za-z][A-Za-z0-9_.-]*)[ \t]+(?=[^\s,;])")
+_AUTH_SCHEMES = frozenset(("bearer", "basic", "token", "digest"))
+# Rule 2: a bare Bearer followed by a value of at least 16 non-space characters.
+_BEARER = re.compile(r"(?i)\bbearer[ \t]+")
+# Rule 4: the userinfo user part ends at the first of these; a ':' there starts a password.
 _USER_END = re.compile(r"[\s/:@?#]")
-_USERINFO_END = re.compile(r"[\s?]")
-# Rule: a value is secret when the name before ':' or '=' ends in a secret keyword
-# (DB_PASSWORD, GITHUB_TOKEN, PGPASSWORD, AWS_SECRET_ACCESS_KEY; not token_count, secretary
-# or a whole-word max_/min_ limit), or, with only a space between, when that name is a
-# compound name or flag (client_secret, --password) that is not itself another name's value.
-_KEYWORD = r"(?<!(?<![^\W_])max[_-])(?<!(?<![^\W_])min[_-])(?:password|passwd|token|secret(?:[_-]access)?(?:[_-]key)?|api[_-]?key)(?![\w-])"
-_VALUE = r"(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-_CREDENTIAL = re.compile(r"(?i)(" + _KEYWORD + r"[\"']?\s*[:=]\s*)" + _VALUE)
-_SPACED_CREDENTIAL = re.compile(r"(?i)(?<![\w-])(?<![:=])(?<![:=] )([\w-]*[_-]" + _KEYWORD + r"[ \t]+)(?![:=])" + _VALUE)
+_PORT_END = re.compile(r"[\s/?#]")
+_WHITESPACE = re.compile(r"\s")
 
 
 def _private_keys(text):
-    # Leftmost BEGIN to its nearest END; a BEGIN without an END ends the scan (linear time).
+    # Rule 5: each BEGIN through its nearest END; a BEGIN with no END is redacted to the end (linear time).
     parts, position = [], 0
     while True:
         begin = _KEY_BEGIN.search(text, position)
-        end = _KEY_END.search(text, begin.end()) if begin else None
-        if not end:
+        if not begin:
             break
+        end = _KEY_END.search(text, begin.end())
         parts += [text[position:begin.start()], "[REDACTED PRIVATE KEY]"]
+        if not end:
+            return "".join(parts)
         position = end.end()
     return "".join(parts) + text[position:]
 
 
+def _secret_name(name):
+    # Rule 1b: a keyword counts only when not followed by a letter, or at a camelCase boundary (accessToken).
+    for found in _KEYWORD.finditer(name):
+        after = name[found.end():found.end() + 1]
+        if not after.isalpha() or (after.isupper() and name[found.end() - 1].islower()):
+            return True
+    return False
+
+
+def _quoted_end(text, start, unclosed):
+    # Rules 1-3: (end, closed) of the quoted string at start; an escaped quote does not close it.
+    quote = text[start]
+    # A failed closed scan from an earlier quote proves none closes later (linear time).
+    if unclosed.get(quote, len(text) + 1) > start:
+        closed = _CLOSED[quote].match(text, start)
+        if closed:
+            return closed.end(), True
+        unclosed[quote] = start
+    return _UNCLOSED[quote].match(text, start).end(), False
+
+
+def _value_end(text, start, unclosed):
+    # Rules 1-3: where the value starting at start ends, or None when there is no value.
+    if text[start:start + 1] in _CLOSED:
+        return _quoted_end(text, start, unclosed)[0]
+    bare = _BARE.match(text, start)
+    if not bare:
+        return None
+    end = start + len(bare.group().rstrip(")]}"))
+    return end if end > start else None
+
+
+def _value_span(text, start, unclosed, outer=None):
+    # Rule 2: (begin, end) of a value; a quoted value keeps its quotes, and a value inside an
+    # outer quote ("Bearer x") ends at that quote's closing quote.
+    if text[start:start + 1] in _CLOSED:
+        end, closed = _quoted_end(text, start, unclosed)
+        return start + 1, end - 1 if closed else end
+    if outer is not None:
+        end, closed = _quoted_end(text, outer, unclosed)
+        if closed and end - 1 > start:
+            return start, end - 1
+    return start, _value_end(text, start, unclosed)
+
+
+def _named_values(text):
+    # Rule 1: redact the value after a secret name; an exempt name's value is scanned again for inner pairs.
+    parts, position, start, unclosed = [], 0, 0, {}
+    while True:
+        match = _NAMED.search(text, start)
+        if not match:
+            break
+        start = match.end()
+        name = match.group(1)
+        if not _secret_name(name):
+            continue
+        words = _NAME_PART.findall(name)
+        if words and words[-1].lower() in _EXEMPT_LAST_PART:
+            continue  # Rule 1a.
+        if text.startswith(("{", "["), start):
+            continue  # Rule 1d.
+        # Only a secret name's value is measured; a long one is consumed, so the scan stays linear.
+        end = _value_end(text, start, unclosed)
+        if end is None or _SMALL_INTEGER.match(text[start:end]):
+            continue  # Rule 1c.
+        gap = _GAP.match(text, end)
+        if _VALUE_SCHEME.match(text[start:end]) and gap and gap.end() < len(text) and not text[gap.end()].isspace():
+            if text.startswith("[REDACTED]", gap.end()):
+                continue
+            token_end = _value_end(text, gap.end(), unclosed)
+            if token_end is not None:
+                parts += [text[position:gap.end()], "[REDACTED]"]
+                position = start = token_end
+                continue
+        parts += [text[position:match.end()], "[REDACTED]"]
+        position = start = end
+    return "".join(parts) + text[position:]
+
+
+def _flags(text):
+    # Rule 3: redact the value of a --flag whose name contains a secret keyword.
+    parts, position, start, unclosed = [], 0, 0, {}
+    while True:
+        match = _FLAG.search(text, start)
+        if not match:
+            break
+        start = match.end()
+        if not _secret_name(match.group(1)) or text.startswith("[REDACTED]", start):
+            continue
+        end = _value_end(text, start, unclosed)
+        if end is None:
+            continue
+        parts += [text[position:match.end()], "[REDACTED]"]
+        position = start = end
+    return "".join(parts) + text[position:]
+
+
+def _authorization(text):
+    # Rule 2: keep a known scheme word; an unknown word may be the secret itself, so it is redacted too.
+    parts, position, start, unclosed = [], 0, 0, {}
+    while True:
+        match = _AUTHORIZATION.search(text, start)
+        if not match:
+            break
+        start = cursor = match.end()
+        outer = cursor if text[cursor:cursor + 1] in _CLOSED else None
+        cursor += outer is not None
+        scheme = _SCHEME_WORD.match(text, cursor)
+        begin, end = _value_span(text, scheme.end() if scheme else cursor, unclosed, outer)
+        if end is None or end <= begin or text.startswith("[REDACTED]", begin):
+            continue
+        if scheme and scheme.group(1).lower() not in _AUTH_SCHEMES:
+            parts += [text[position:cursor], "[REDACTED]", text[scheme.end(1):begin], "[REDACTED]"]
+        else:
+            parts += [text[position:begin], "[REDACTED]"]
+        position = start = end
+    return "".join(parts) + text[position:]
+
+
+_MARKER_TEXT = re.compile(r"\[REDACTED(?: PRIVATE KEY)?\]?|PRIVATE KEY\]|\s")
+
+
+def _token_length(value):
+    # Rule 2: non-space characters, not counting redaction markers or pieces of them.
+    return len(_MARKER_TEXT.sub("", value))
+
+
+def _bearers(text):
+    # Rule 2: a bare Bearer value of at least 16 non-space characters, ending like a named value.
+    parts, position, start, unclosed = [], 0, 0, {}
+    while True:
+        match = _BEARER.search(text, start)
+        if not match:
+            break
+        start = match.end()
+        begin, end = _value_span(text, start, unclosed)
+        if end is None or text.startswith("[REDACTED]", begin) or _token_length(text[begin:end]) < 16:
+            continue
+        parts += [text[position:begin], "[REDACTED]"]
+        position = start = end
+    return "".join(parts) + text[position:]
+
+
 def _url_passwords(text):
-    # scheme://[user]:password@host: the password runs to the last @ before ? or whitespace.
+    # Rule 4: scheme://[user]:password@host, redacted to the last @ before whitespace, unless all digits up to / ? # (a port).
     parts, position, start = [], 0, text.find("://")
     while start != -1:
         stop = _USER_END.search(text, start + 3)
@@ -169,7 +337,12 @@ def _url_passwords(text):
             start = text.find("://", start + 3)
             continue
         colon = stop.start()
-        limit = _USERINFO_END.search(text, colon + 1)
+        port_end = _PORT_END.search(text, colon + 1)
+        port = text[colon + 1:port_end.start() if port_end else len(text)]
+        if port.isdigit() and port.isascii():
+            start = text.find("://", colon + 1)
+            continue
+        limit = _WHITESPACE.search(text, colon + 1)
         limit = limit.start() if limit else len(text)
         at = text.rfind("@", colon + 1, limit)
         if at == -1:
@@ -182,12 +355,15 @@ def _url_passwords(text):
 
 
 def redact(text):
+    # Fail closed: when a rule must choose between leaking a possible secret and damaging text, it redacts.
     text = _private_keys(text)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16})\b", "[REDACTED]", text)
-    text = re.sub(r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)(?!\[REDACTED\])[^\s,;\"']+", r"\1[REDACTED]", text)
+    text = _KNOWN_TOKEN.sub("[REDACTED]", text)
+    text = _flags(text)
+    text = _named_values(text)
+    text = _authorization(text)
+    # URL and bare Bearer run last: earlier rules shorten quoted values, which would change what they see.
     text = _url_passwords(text)
-    text = _CREDENTIAL.sub(r"\1[REDACTED]", text)
-    return _SPACED_CREDENTIAL.sub(r"\1[REDACTED]", text)
+    return _bearers(text)
 
 
 def _connect(path, *, write=False, indexed=False):

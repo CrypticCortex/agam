@@ -239,104 +239,205 @@ def test_evidence_identifier_retrieves_complete_omitted_message(history):
     assert len(records) == 1 and records[0]["text"] == body
 
 
-@pytest.mark.parametrize("text,secret", [
-    ("GITHUB_TOKEN=abcdef123456", "abcdef123456"),
-    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY", "wJalrXUtnFEMI"),
-    ("export DB_PASSWORD=pw123", "pw123"),
+
+
+PEM_BLOCK = "-----BEGIN RSA PRIVATE KEY-----\nMIIsyntheticBODY\n-----END RSA PRIVATE KEY-----"
+PGP_BLOCK = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBsyntheticPGP\n-----END PGP PRIVATE KEY BLOCK-----"
+UNTERMINATED_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsynthetic"
+
+# (text, secret): every piece of the secret must be gone after redaction.
+MUST_REDACT = [
+    ("password=hunter2", "hunter2"),
+    ("PASSWORD: hunter2", "hunter2"),
+    ('"password":"hunter2x"', "hunter2x"),
     ('{"password": "hunter2secret"}', "hunter2secret"),
-    ("{'api_key': 'abc def'}", "abc def"),
-    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ("pwd=hunter2", "hunter2"),
+    ("passwd: hunter2", "hunter2"),
+    ("api_key=abc123", "abc123"),
+    ("apikey: abc123", "abc123"),
+    ("API-KEY: abc123", "abc123"),
+    ("X-Api-Key: abc123", "abc123"),
+    ("x-auth-token: abc123", "abc123"),
+    ("token=abc123", "abc123"),
+    ("access_token=abc123", "abc123"),
+    ("refresh_token: abc123", "abc123"),
+    ('ACCESS_TOKEN="abc def"', "abc def"),
+    ("SECRET_KEY='abc'", "abc"),
+    ("private_key: abc123", "abc123"),
+    ("aws_secret_access_key = abc123", "abc123"),
+    ("AWS_SECRET_ACCESS_KEY=abc123", "abc123"),
+    ("client_secret=abc123", "abc123"),
+    ("export FOO_SECRET=abc123", "abc123"),
+    ("export DB_PASSWORD=pw123", "pw123"),
+    ("GITHUB_TOKEN=abcdef123456", "abcdef123456"),
+    ("SECRET_KEY_BASE=abc", "abc"),
+    ("STRIPE_SECRET_KEY_LIVE=abc", "abc"),
+    ("GITHUB_TOKEN_2=abc", "abc"),
+    ("PASSWORD_PROD=abc", "abc"),
+    ("TOKEN_PROD=abc", "abc"),
+    ("API_KEY_PROD=abc", "abc"),
+    ("AUTH_TOKEN_V2=abc", "abc"),
+    ("DATABASE_PASSWORD_ENCRYPTED=abc", "abc"),
+    ("password_confirmation: abc", "abc"),
+    ("password_digest=abc", "abc"),
+    ("password_hash=abc", "abc"),
+    ("ADMIN_PASSWORD=x9", "x9"),
+    ("MIN_PASSWORD=x9", "x9"),
+    ("min_password=abc", "abc"),
+    ("max-password=abc", "abc"),
+    ("my_max_token=abc", "abc"),
+    ("MAX_TOKEN_SECRET=x9", "x9"),
     ("Authorization: Bearer abc.def.ghi", "abc.def.ghi"),
-    ("postgres://user:pw123@host/db", "pw123"),
-])
-def test_common_credential_shapes_are_redacted(text, secret):
-    from agam import conversations
-    redacted = conversations.redact("before " + text + " after")
-    assert secret not in redacted
-    assert "[REDACTED]" in redacted
-    assert redacted.startswith("before ") and redacted.endswith(" after")
-
-
-@pytest.mark.parametrize("text", [
-    "max_tokens: 4096 and tokens=5",
-    "see https://example.com/a:b and mail me@example.com",
-    "my password is hunter2",
-    "the secretary: Bob",
-])
-def test_redaction_leaves_lookalike_prose_alone(text):
-    from agam import conversations
-    assert conversations.redact(text) == text
-
-
-REDACTED_SHAPES = [
     ('{"Authorization": "Bearer sekrit"}', "sekrit"),
     ("{'Authorization': 'Bearer sekrit'}", "sekrit"),
     ("Authorization: Token sekrit", "sekrit"),
-    ("redis://:sekritpass@cache:6379", "sekritpass"),
-    ("postgres://user:ab/cd+ef@host", "ab/cd+ef"),
+    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ('authorization: bearer "abc"', "abc"),
+    ("Authorization: Bearer 'abc'", "abc"),
     ("--password sekrit", "sekrit"),
-    ("client_secret sekrit", "sekrit"),
+    ("--admin-password=x9", "x9"),
+    ("mysql://root:pw@db", "pw"),
+    ("https://user:pw@host/path?x=1", "pw"),
+    ("postgres://user:pw123@host/db", "pw123"),
+    ("postgres://user:ab/cd+ef@host", "ab/cd+ef"),
+    ("postgres://user:p@ss@host/db", "p@ss"),
+    ("mysql://u:pa?ss@h/db", "pa?ss"),
+    ("postgres://user:p#ss@host/db", "p#ss"),
+    ("redis://:sekritpass@cache:6379", "sekritpass"),
+    ('{"token":"abc123","n":1}', "abc123"),
+    (PEM_BLOCK, "MIIsyntheticBODY"),
+    (UNTERMINATED_KEY, "b3BlbnNzaC1rZXktdjEsynthetic"),
+    (PGP_BLOCK, "lQOYBsyntheticPGP"),
+    # Kept from earlier suites.
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY", "wJalrXUtnFEMI"),
+    ("{'api_key': 'abc def'}", "abc def"),
     ("PGPASSWORD=sekrit psql", "sekrit"),
-    ("ADMIN_PASSWORD=sekrit", "sekrit"),
     ("ADMIN_TOKEN=sekrit", "sekrit"),
     ("--admin-password sekrit", "sekrit"),
-    ("postgres://user:p#ss@host/db", "p#ss"),
+    ("--api-key abc", "abc"),
+    ("Authorization: sekrit", "sekrit"),
+    ("Authorization: Negotiate sekrit", "sekrit"),
+    ("Bearer eyJhbGciOiJIUzI1NiJ9.synthetic", "eyJhbGciOiJIUzI1NiJ9.synthetic"),
+    # A quoted value runs to its closing quote, across lines.
+    ('password="line1\nline2"', "line1\nline2"),
+    ("SECRET_KEY='a1\nb2'", "a1\nb2"),
+    ('--password "a1\nb2"', "a1\nb2"),
+    # An unquoted value ends only at whitespace , ; and keeps closing brackets only at its end.
+    ("password=p)ss", "p)ss"),
+    # A backslash-escaped quote does not close a quoted value.
+    ('"password": "ab\\"cd"', 'ab\\"cd'),
+    # A scheme word inside a named value does not end it.
+    ("x-auth-token: Bearer abc", "abc"),
+    ("token: Basic dXNlcg==", "dXNlcg=="),
+    ("api_key = Token abc", "abc"),
+    # Authorization and bare Bearer values end the same way as named values.
+    ("Authorization: Bearer p)ss", "p)ss"),
+    ("Authorization: Basic ab)cd==", "ab)cd=="),
+    ("call(Authorization: Bearer abcdefghijklmnop)", "abcdefghijklmnop"),
 ]
 
-UNCHANGED_SHAPES = [
-    "token_count: 4096",
-    "max_token=4096",
-    "prompt_token_budget = 8192",
-    "password_min_length: 12",
-    "secret_name: my-app-secret",
-    "api_key_env: OPENAI_API_KEY",
-    "csrf_token_header: X-CSRF-Token",
-    '{"token_usage":{"input":10,"output":20}}',
-    "http://host:8080?u=@x",
-    "max_tokens: 4096",
-    "tokens=5",
-    "secretary: Bob",
-    "admin@example.com",
-    "http://example.com/a@b",
+# These legitimately consume the text that follows them.
+_CONSUMES_TAIL = {UNTERMINATED_KEY, "Authorization: sekrit"}
+
+MUST_NOT_CHANGE = [
+    "token_count: 4096", "max_token=4096", "max_tokens: 4096", "tokens=5", "prompt_token_budget = 8192",
+    "password_min_length: 12", "secret_name: my-app-secret", "api_key_env: OPENAI_API_KEY",
+    "csrf_token_header: X-CSRF-Token", '{"token_usage":{"input":10,"output":20}}', "api_key_id=abc",
+    "secretary: Bob", "tokenizer: bpe", "passport: x", "monkey=1", "keyboard: us", "primary_key: id", "key: value",
+    "admin@example.com", "http://example.com/a@b", "http://host:8080?u=@x", "http://localhost:3000/@vite/client",
+    "https://registry.npmjs.org:443/@types/node", "http://127.0.0.1:8000/users/@me", "git@github.com:org/repo.git",
+    "ssh://git@host:22/repo.git", "12:30:45", "def get_token(self):", "foo_token bar", "client_secret rotation",
+    "the user_token value", "def fn(auth_token str)", "access_token is valid",
+    # Kept from earlier suites.
+    "max_tokens: 4096 and tokens=5", "see https://example.com/a:b and mail me@example.com", "my password is hunter2",
+    "the secretary: Bob",
+    # Documented gap: a non-flag name and value separated only by a space are not redacted.
+    "client_secret sekrit",
+]
+
+ACCEPTED_OVER_REDACTION = [
+    "token = tokens[i]", "token: str", "secret: bool", "password: Optional[str] = None", 'if password == "":',
+    "the token: it expires hourly", "id-token: write",
 ]
 
 
-@pytest.mark.parametrize("text,secret", REDACTED_SHAPES)
-def test_more_credential_shapes_are_redacted(text, secret):
+@pytest.mark.parametrize("text,secret", MUST_REDACT)
+def test_secret_values_are_redacted_completely(text, secret):
     from agam import conversations
-    redacted = conversations.redact("before " + text + " after")
-    assert secret not in redacted
-    assert "[REDACTED]" in redacted
-    assert redacted.startswith("before ") and redacted.endswith(" after")
+    for sample in (text, "before " + text + " after"):
+        redacted = conversations.redact(sample)
+        assert "[REDACTED" in redacted, redacted
+        for piece in secret.split():
+            assert piece not in redacted, redacted
+    assert conversations.redact("before " + text).startswith("before ")
+    if text not in _CONSUMES_TAIL:
+        assert conversations.redact("before " + text + " after").endswith(" after")
 
 
-def test_url_password_containing_at_sign_is_redacted_completely():
-    from agam import conversations
-    assert conversations.redact("postgres://user:p@ss@host/db") == "postgres://user:[REDACTED]@host/db"
-
-
-@pytest.mark.parametrize("text", UNCHANGED_SHAPES)
-def test_configuration_names_and_addresses_are_not_redacted(text):
+@pytest.mark.parametrize("text", MUST_NOT_CHANGE)
+def test_ordinary_text_is_not_changed(text):
     from agam import conversations
     assert conversations.redact(text) == text
     assert conversations.redact("before " + text + " after") == "before " + text + " after"
 
 
-@pytest.mark.parametrize("text", [text for text, _ in REDACTED_SHAPES] + UNCHANGED_SHAPES + [
-    '{"password": "hunter2secret"}', "GITHUB_TOKEN=abcdef123456", "postgres://user:p@ss@host/db"])
+@pytest.mark.parametrize("text,expected", [
+    ('{"token":"abc123","n":1}', '{"token":[REDACTED],"n":1}'),
+    ("postgres://user:p@ss@host/db", "postgres://user:[REDACTED]@host/db"),
+    ("mysql://u:pa?ss@h/db", "mysql://u:[REDACTED]@h/db"),
+    ("redis://:sekritpass@cache:6379", "redis://:[REDACTED]@cache:6379"),
+    ("a " + PEM_BLOCK + " b", "a [REDACTED PRIVATE KEY] b"),
+    ("a " + UNTERMINATED_KEY + " tail", "a [REDACTED PRIVATE KEY]"),
+    ("a " + PGP_BLOCK + " b", "a [REDACTED PRIVATE KEY] b"),
+    ("Authorization: Bearer abc.def.ghi", "Authorization: Bearer [REDACTED]"),
+    ('authorization: bearer "abc"', 'authorization: bearer "[REDACTED]"'),
+    ("--password sekrit next", "--password [REDACTED] next"),
+    ("x=password=abc", "x=password=[REDACTED]"),
+    ('{"token_usage":{"password":"abc"}}', '{"token_usage":{"password":[REDACTED]}}'),
+    ("password=p)ss", "password=[REDACTED]"),
+    ("fn(password=x)", "fn(password=[REDACTED])"),
+    ("{token:abc}", "{token:[REDACTED]}"),
+    ('"password": "ab\\"cd", "n": 1', '"password": [REDACTED], "n": 1'),
+    ("x-auth-token: Bearer abc", "x-auth-token: Bearer [REDACTED]"),
+    ("token: Basic dXNlcg== next", "token: Basic [REDACTED] next"),
+    ("Authorization: Bearer p)ss", "Authorization: Bearer [REDACTED]"),
+    ("Authorization: Basic ab)cd==", "Authorization: Basic [REDACTED]"),
+    ("call(Authorization: Bearer abcdefghijklmnop)", "call(Authorization: Bearer [REDACTED])"),
+    ("call(Bearer abcdefghijklmnop)", "call(Bearer [REDACTED])"),
+    ("Bearer abcdefgh)ijklmnop", "Bearer [REDACTED]"),
+    ('Authorization: "Bearer a\\"b"', 'Authorization: "Bearer [REDACTED]"'),
+])
+def test_redaction_keeps_the_surrounding_structure(text, expected):
+    from agam import conversations
+    assert conversations.redact(text) == expected
+
+
+_ALL_SHAPES = [text for text, _ in MUST_REDACT] + MUST_NOT_CHANGE + ACCEPTED_OVER_REDACTION
+_PAIR_SOURCE = ["password=hunter2", '{"password": "hunter2secret"}', "--password sekrit", "Authorization: Bearer abc.def.ghi",
+                "postgres://user:p@ss@host/db", UNTERMINATED_KEY, "token_count: 4096", "http://localhost:3000/@vite/client",
+                "token = tokens[i]", 'if password == "":']
+# Found by fuzzing: a later Bearer's [REDACTED] inside an earlier Bearer's quoted value.
+_FUZZ_FOUND = ['\'Bearer "a_secret\tBearer ?"@@Authorization: "',
+               ']Bearer "Bearer password=-----BEGIN PRIVATE KEY-----;password=)',
+               '://Bearer "Bearer 1234567-----BEGIN PRIVATE KEY-----token -----BEGIN PRIVATE KEY-----),']
+
+
+@pytest.mark.parametrize("text", _ALL_SHAPES + _FUZZ_FOUND + [a + " " + b for a in _PAIR_SOURCE for b in _PAIR_SOURCE])
 def test_redaction_is_stable_when_applied_again(text):
     from agam import conversations
     once = conversations.redact(text)
     assert conversations.redact(once) == once
 
 
-def test_private_key_redaction_is_linear_and_keeps_block_semantics():
+@pytest.mark.parametrize("unit", ["-----BEGIN ", "-----BEGIN RSA PRIVATE KEY-----", "://", "://a:", "@", ":", "=", "_", "--",
+                                  "token_", "password ", '"', " ", "\n", "Bearer ", 'password="\\"\n', "password=\\\"",
+                                  "token: Bearer \n", "password=)", "Authorization: Bearer ",
+                                  'Authorization: "', 'Authorization: Bearer "\\"\n', "Bearer a)",
+                                  'Bearer "', 'Bearer "\\"', 'Bearer "a\n'])
+def test_redaction_of_adversarial_input_is_linear(unit):
     import time
     from agam import conversations
-    block = "-----BEGIN RSA PRIVATE KEY-----\nMIIsynthetic\n-----END RSA PRIVATE KEY-----"
-    assert conversations.redact("a " + block + " b") == "a [REDACTED PRIVATE KEY] b"
-    unterminated = "a -----BEGIN RSA PRIVATE KEY-----\nMIIsynthetic tail"
-    assert conversations.redact(unterminated) == unterminated
+    text = (unit * (1024 * 1024 // len(unit) + 1))[:1024 * 1024]
     started = time.perf_counter()
-    conversations.redact("-----BEGIN RSA PRIVATE KEY-----" * 33825)
+    conversations.redact(text)
     assert time.perf_counter() - started < 5

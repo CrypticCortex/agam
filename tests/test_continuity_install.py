@@ -181,3 +181,27 @@ def test_wire_accepts_an_existing_group_writable_settings_file(tmp_path):
     assert merged["theme"] == "dark"
     assert user_hook in merged["hooks"]["Stop"]
     assert settings.stat().st_mode & 0o777 == 0o664
+
+
+def test_rewiring_replaces_only_this_agents_capture_hook(history, tmp_path):
+    import sys
+    from agam.continuity_install import wire
+    home = tmp_path / "home"
+    folder = home / ".claude"
+    folder.mkdir(parents=True)
+    other_root = tmp_path / "other-history"
+    claude_script = str(folder / "hooks" / "agam-continuity" / "conversation_capture.py")
+    codex_script = str(home / ".codex" / "hooks" / "agam-continuity" / "conversation_capture.py")
+    codex_hook = shlex.join([sys.executable, "-I", codex_script, "--agent", "codex", "--history-root", str(history[0])])
+    old_root_hook = shlex.join([sys.executable, "-I", claude_script, "--agent", "claude", "--history-root", str(other_root)])
+    def entry(command):
+        return {"hooks": [{"type": "command", "command": command}]}
+    (folder / "settings.json").write_text(json.dumps({"hooks": {"Stop": [entry(codex_hook), entry(old_root_hook)]}}))
+    (folder / "settings.json").chmod(0o644)  # not group-writable whatever the host umask
+    wire(home=home, agent="claude", history_root=history[0])
+    commands = [handler["command"] for block in json.loads((folder / "settings.json").read_text())["hooks"]["Stop"]
+                for handler in block["hooks"]]
+    assert codex_hook in commands, "another agent's capture hook must be kept"
+    assert old_root_hook not in commands, "this agent's hook for an earlier history root is replaced"
+    assert [shlex.split(command)[4] for command in commands] == ["codex", "claude"]
+    assert shlex.split(commands[1])[6] == str(history[0])

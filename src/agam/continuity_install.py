@@ -46,19 +46,24 @@ def _atomic_update(path, data):
 
 
 def _without_stale_capture(existing, entries, command):
-    """Drop earlier continuity capture hooks (e.g. another interpreter path) for our events."""
+    """Drop this agent's earlier continuity capture hooks (another interpreter or history
+    root) for our events; capture hooks generated for other agents are kept."""
     def generated(text):
         # Only the shape wire() writes: <interpreter> -I <.../marker> --agent A --history-root R.
         try:
             words = shlex.split(text)
         except ValueError:
-            return False
-        return (len(words) == 7 and words[1] == "-I" and words[2].endswith("/" + _MARKER)
-                and words[3] == "--agent" and words[5] == "--history-root")
+            return None
+        if (len(words) == 7 and words[1] == "-I" and words[2].endswith("/" + _MARKER)
+                and words[3] == "--agent" and words[5] == "--history-root"):
+            return words[4]
+        return None
+
+    agent = generated(command)
 
     def stale(handler):
         return (isinstance(handler, dict) and isinstance(handler.get("command"), str)
-                and handler["command"] != command and generated(handler["command"]))
+                and handler["command"] != command and agent is not None and generated(handler["command"]) == agent)
     result = copy.deepcopy(existing)
     section = result.get("hooks") if isinstance(result, dict) else None
     for event in entries if isinstance(section, dict) else ():

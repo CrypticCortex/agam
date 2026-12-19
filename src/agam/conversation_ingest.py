@@ -167,8 +167,10 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
                         (source, agent, session_id, role, counts[role]),
                     ).fetchone()
                     if existing:
-                        # Re-apply the current rules to the stored side: a row kept under
-                        # older redaction rules still matches the same visible message.
+                        # Re-apply the current rules to the stored side: this only helps when the
+                        # current rules redact MORE than the rules the row was stored under. Rows
+                        # stored under rules that redacted differently or less, or rows the current
+                        # import filters out, still need manual reconciliation.
                         redacted = store.redact(message["text"])
                         if existing["text"] != redacted and store.redact(existing["text"]) != redacted:
                             status = "reconciliation_required"
