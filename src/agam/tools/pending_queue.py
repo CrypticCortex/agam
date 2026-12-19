@@ -1,136 +1,44 @@
-"""Pending-queue helpers shared by the session-close hook and watchdog.
+"""Atomic per-agent/session queue entries for the existing watchdog."""
 
-Provides line-oriented JSONL queue I/O with fcntl-based exclusive locking so
-multiple hook invocations (host + devcontainer) can enqueue safely.
-
-No environment variables here -- callers pass absolute `queue_path`
-(`pathlib.Path`) values derived from `AGAM_HOME` or equivalent.
-"""
-
-import json
-import time
-import pathlib
 import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import tempfile
+import time
 
 
-def enqueue(
-    queue_path: pathlib.Path,
-    *,
-    session_id: str,
-    transcript_path: str,
-    cwd: str,
-    context: str,
-    agent: str = "unknown",
-):
-    queue_path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "context": context,
-        "agent": agent,
-        "ts": time.time(),
-    }
-    with open(queue_path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps(entry) + "\n")
-        fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def enqueue_file(
-    queue_dir: pathlib.Path,
-    *,
-    session_id: str,
-    transcript_path: str,
-    cwd: str,
-    context: str,
-    agent: str = "unknown",
-):
-    """Write a single ``<queue_dir>/<session_id>.json`` entry.
-
-    This is the file-per-session queue that ``agam_watchdog.sh`` drains (it
-    globs ``queue/*.json``, pipes each into the inner script, then moves it to
-    ``processed/``). Cursor uses this host-mode path so it can enrich the graph
-    standalone without the container-only ``.pending-closes.jsonl`` flow.
-
-    Idempotent per session: re-enqueuing the same session_id overwrites its
-    pending entry rather than piling up duplicates.
-    """
+def enqueue_file(queue_dir: pathlib.Path, *, session_id: str, transcript_path: str,
+                 cwd: str, context: str, agent: str = "unknown", captured_through: int = 0):
+    if not isinstance(session_id, str) or not session_id or not isinstance(agent, str):
+        raise ValueError("invalid_queue_identity")
+    if type(captured_through) is not int or captured_through < 0:
+        raise ValueError("invalid_capture_watermark")
+    queue_dir = pathlib.Path(queue_dir).absolute()
+    if any(parent.is_symlink() for parent in reversed(queue_dir.parents)) or queue_dir.is_symlink():
+        raise OSError("unsafe_queue_directory")
     queue_dir.mkdir(parents=True, exist_ok=True)
-    safe_id = (session_id or "unknown").replace("/", "_").replace("\\", "_")[:80]
-    entry = {
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "context": context,
-        "agent": agent,
-        "ts": time.time(),
-    }
-    target = queue_dir / f"{safe_id}.json"
-    tmp = queue_dir / f".{safe_id}.json.tmp"
-    tmp.write_text(json.dumps(entry) + "\n")
-    tmp.replace(target)
-    return target
-
-
-def read_and_prune(queue_path: pathlib.Path, *, max_age_seconds: int):
-    if not queue_path.exists():
-        return []
-    cutoff = time.time() - max_age_seconds
-    kept = []
-    for line in queue_path.read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    identity = hashlib.sha256(json.dumps([agent, session_id], separators=(",", ":")).encode()).hexdigest()
+    target = queue_dir / (identity + ".json")
+    descriptor = os.open(queue_dir / ("." + identity + ".lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if target.is_symlink():
+            raise OSError("unsafe_queue_entry")
         try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("ts", 0) >= cutoff:
-            kept.append(e)
-    return kept
-
-
-def replace_for_session(
-    queue_path: pathlib.Path,
-    *,
-    session_id: str,
-    transcript_path: str,
-    cwd: str,
-    context: str,
-    agent: str = "unknown",
-):
-    """Remove any existing queue rows for this session_id, then append one fresh row.
-    Atomic: holds an exclusive lock on the queue for the entire read-filter-write.
-    """
-    queue_path.parent.mkdir(parents=True, exist_ok=True)
-    new_entry = {
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "context": context,
-        "agent": agent,
-        "ts": time.time(),
-    }
-    with open(queue_path, "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            f.seek(0)
-            kept = []
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    e = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if e.get("session_id") != session_id:
-                    kept.append(e)
-            kept.append(new_entry)
-            f.seek(0)
-            f.truncate()
-            for e in kept:
-                f.write(json.dumps(e) + "\n")
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            previous = json.loads(target.read_text())
+        except FileNotFoundError:
+            previous = {}
+        if previous.get("captured_through", 0) > captured_through:
+            return target
+        entry = {"session_id": session_id, "transcript_path": transcript_path, "cwd": cwd,
+                 "context": context, "agent": agent, "ts": time.time(), "captured_through": captured_through}
+        temporary_fd, temporary = tempfile.mkstemp(prefix="." + identity + ".", suffix=".tmp", dir=queue_dir)
+        with os.fdopen(temporary_fd, "w") as handle:
+            json.dump(entry, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        return target

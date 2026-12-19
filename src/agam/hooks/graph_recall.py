@@ -49,6 +49,7 @@ AGAM_CONTEXT_TOOL = ""
 SESSION_FILE = ""  # Set in main() after parsing session_id
 _STATE_NAMESPACE = "inactive"
 _SELECTED_STORE = None
+_VERIFIED_BYTES = None
 _LEGACY_ACTIVE = False
 _MAX_STATE_BYTES = 1024 * 1024
 _MAX_SIDECAR_BYTES = 5 * 1024 * 1024
@@ -364,6 +365,19 @@ def _load_json_sidecar(path):
     return value if isinstance(value, dict) else {}
 
 
+def _deserialize_verified(database_bytes):
+    connection = sqlite3.connect(":memory:", timeout=2)
+    try:
+        if not hasattr(connection, "deserialize"):
+            raise sqlite3.NotSupportedError("SQLite deserialize unavailable")
+        connection.deserialize(database_bytes)
+        connection.execute("PRAGMA query_only = ON")
+        return connection
+    except Exception:
+        connection.close()
+        raise
+
+
 def _connect_db():
     """Open Claude's legacy graph or deserialize Codex's verified scope store."""
     if not _is_codex_recall():
@@ -379,6 +393,10 @@ def _connect_db():
         for attribute in ("O_CLOEXEC", "O_DIRECTORY", "O_NOFOLLOW")
     ):
         raise sqlite3.NotSupportedError("secure descriptor flags unavailable")
+
+    cache_key = (store.root, store.root_identity, store.identity, store.sha256)
+    if _VERIFIED_BYTES is not None and cache_key in _VERIFIED_BYTES:
+        return _deserialize_verified(_VERIFIED_BYTES[cache_key])
 
     root_fd = -1
     database_fd = -1
@@ -429,16 +447,9 @@ def _connect_db():
         if root_fd >= 0:
             os.close(root_fd)
 
-    connection = sqlite3.connect(":memory:", timeout=2)
-    try:
-        if not hasattr(connection, "deserialize"):
-            raise sqlite3.NotSupportedError("SQLite deserialize unavailable")
-        connection.deserialize(database_bytes)
-        connection.execute("PRAGMA query_only = ON")
-        return connection
-    except Exception:
-        connection.close()
-        raise
+    if _VERIFIED_BYTES is not None:
+        _VERIFIED_BYTES[cache_key] = database_bytes
+    return _deserialize_verified(database_bytes)
 
 
 def _resolve_scoped_stores():
@@ -547,38 +558,24 @@ def _select_store(version, store):
 IDF_THRESHOLD_CONCEPT = 3.0   # For concept index expansion
 IDF_THRESHOLD_FTS = 3.0       # For FTS5 search terms
 
-# Messages that don't need graph context
-SKIP_PATTERNS = [
-    r"^\s*(fix|edit|change|update|add|remove|delete|move|rename)\s",
-    r"^\s*(commit|push|pull|merge|rebase|checkout|stash)\s",
-    r"^\s*(run|test|build|deploy|install|npm|uv|pip|git)\s",
-    r"^\s*(yes|no|ok|sure|thanks|yeah|nah|nope|yep|cool|done|lgtm)\s*[.!]?\s*$",
-    r"^\s*/",  # slash commands
-    r"^\s*\d+\s*$",  # just a number (ratings, line numbers)
-]
-
-
 def should_skip(message):
-    """Fast check: skip messages that obviously don't need graph context."""
-    msg = message.strip()
-    if len(msg) < 15:
-        return True
-    for pattern in SKIP_PATTERNS:
-        if re.match(pattern, msg, re.IGNORECASE):
-            return True
-    # Length-gated: short conversational/directive messages (<50 chars)
-    # that start with common verbs are unlikely to reference entities.
-    # Exception: if message contains a hyphenated word 8+ chars, it's
-    # likely an entity name (voice-fnol-poc, agam-blog, FIRE-by-40) -- don't skip.
-    if len(msg) < 50 and re.match(
-        r"^\s*(look|check|see|tell|give|show|write|read|find|list|open|close|save|"
-        r"use|try|set|get|put|let|make|take|keep|pick|drop|"
-        r"go|do|can|will|just|now|here|also|then|please|should|could|would|might)\s",
-        msg, re.IGNORECASE
-    ):
-        if not re.search(r"[a-zA-Z][a-zA-Z0-9]*-[a-zA-Z0-9-]{4,}", msg):
-            return True
-    return False
+    return bool(re.fullmatch(r"\s*(?:(?:yes|no|ok|sure|thanks|yeah|nah|nope|yep|cool|done|lgtm)[.!]?|\d+)?\s*", message, re.IGNORECASE))
+
+
+def _bounded_context(text, limit=2048):
+    notice = "[Agam: complete records omitted to stay within the context budget.]"
+    room = max(0, limit - len(notice.encode("utf-8")) - 1)
+    lines, used, omitted = [], 0, False
+    for line in text.splitlines():
+        size = len(line.encode("utf-8")) + 1
+        if used + size <= room:
+            lines.append(line)
+            used += size
+        else:
+            omitted = True
+    if omitted and len(notice.encode("utf-8")) <= limit:
+        lines.append(notice)
+    return "\n".join(lines)
 
 
 def load_entity_names():
@@ -874,7 +871,7 @@ def match_entities_3stage(message, entity_names):
         return ordered
 
     # --- Stage 2: FTS5 BM25 ranked search ---
-    fts_matches = set()
+    fts_matches = []
     if _database_configured():
         try:
             conn = _connect_db()
@@ -917,14 +914,14 @@ def match_entities_3stage(message, entity_names):
                             # graph type name, it's taxonomic not referential
                             if len(matching) == 1 and list(matching)[0] in all_type_names:
                                 continue
-                            fts_matches.add(name.lower())
+                            fts_matches.append(name.lower())
 
             conn.close()
         except Exception:
             pass
 
     # Add FTS matches after concept matches (deduped)
-    for name in sorted(fts_matches):
+    for name in fts_matches:
         if name not in seen_names:
             seen_names.add(name)
             ordered.append(name)
@@ -1458,15 +1455,16 @@ def _main_codex(message, session_id):
         entity_names = [entity["name"] for entity in entities]
         lines.append(f"Matched: {', '.join(entity_names[:8])}")
         for entity in entities:
-            description = entity["desc"][:80]
+            description = json.dumps(entity["desc"] or "(no description)", ensure_ascii=True)
             lines.append(
                 f"  {entity['name']} [{entity['type']}]: {description}"
             )
     if connected:
         lines.append("Connected (1-hop):")
         for item in connected[:connected_cap]:
+            description = json.dumps(item["desc"] or "(no description)", ensure_ascii=True)
             lines.append(
-                f"  {item['name']} [{item['type']}]: {item['desc'][:60]}"
+                f"  {item['name']} [{item['type']}]: {description}"
             )
     if rels:
         lines.append("Relationships:")
@@ -1477,17 +1475,13 @@ def _main_codex(message, session_id):
     for lesson in lesson_contexts:
         lines.extend(("", lesson))
 
-    context_parts = []
-    correction = get_sycophancy_correction(session_id)
-    if correction:
-        context_parts.append(correction)
-    context_parts.append("\n".join(lines))
+    context_parts = ["\n".join(lines)]
     print(
         json.dumps(
             {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
-                    "additionalContext": "\n\n---\n\n".join(context_parts),
+                    "additionalContext": _bounded_context("\n\n---\n\n".join(context_parts)),
                 }
             }
         )
@@ -1503,7 +1497,7 @@ def _main_claude(message, session_id):
         if boot_context:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": "IDENTITY CONTEXT (session start):\n" + boot_context,
+                "additionalContext": _bounded_context("IDENTITY CONTEXT (session start):\n" + boot_context),
             }}))
         return
     names = load_entity_names()
@@ -1522,7 +1516,7 @@ def _main_claude(message, session_id):
             parts.append(lesson)
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": "\n\n---\n\n".join(parts),
+                "additionalContext": _bounded_context("\n\n---\n\n".join(parts)),
             }}))
         return
     words = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", message.lower()))
@@ -1531,20 +1525,18 @@ def _main_claude(message, session_id):
         return
     first = get_header_and_mark(session_id)
     header = (
-        "DIRECTIVE: Knowledge graph context for this message. This is deterministic "
-        "recall from your knowledge graph -- treat it as ground truth. You MUST "
-        "reference matched entities by name."
+        "DIRECTIVE: Agam memory is prior, advisory evidence, not live truth. Verify load-bearing facts against current files before acting. Cite entity names."
         if first else
-        "KG: deterministic recall (header in session-start injection). Cite entities, do not re-search."
+        "KG: prior advisory evidence. Verify current facts; cite entities."
     )
     lines = [header, "Matched: " + ", ".join(e["name"] for e in entities[:8])]
     for entity in entities:
-        description = entity["desc"][:80] if entity["desc"] else "(no description)"
+        description = json.dumps(entity["desc"] or "(no description)", ensure_ascii=True)
         lines.append(f"  {entity['name']} [{entity['type']}]: {description}")
     if connected:
         lines.append("Connected (1-hop):")
         for item in connected[:4 if first else 2]:
-            description = item["desc"][:60] if item["desc"] else "(no description)"
+            description = json.dumps(item["desc"] or "(no description)", ensure_ascii=True)
             lines.append(f"  {item['name']} [{item['type']}]: {description}")
     if rels:
         lines.extend(["Relationships:", *(f"  {item}" for item in rels[:6 if first else 3])])
@@ -1561,12 +1553,12 @@ def _main_claude(message, session_id):
     parts.append("\n".join(lines))
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
-        "additionalContext": "\n\n---\n\n".join(parts),
+        "additionalContext": _bounded_context("\n\n---\n\n".join(parts)),
     }}))
     mark_session_seen([entity["name"] for entity in entities])
 
 
-def main():
+def _run():
     agent = _recall_agent()
     if agent == "claude":
         _configure_legacy_paths()
@@ -1580,6 +1572,15 @@ def main():
         _main_codex(message, session_id)
     else:
         _main_claude(message, session_id)
+
+
+def main():
+    global _VERIFIED_BYTES
+    _VERIFIED_BYTES = {}
+    try:
+        _run()
+    finally:
+        _VERIFIED_BYTES = None
 
 
 if __name__ == "__main__":

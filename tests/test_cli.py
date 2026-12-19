@@ -1690,3 +1690,24 @@ def test_cli_wire_show_is_read_only_and_content_free(
     assert output["hook-trust"] in {"unknown", "not-configured"}
     assert "graph.db" not in rendered
     assert str(root) not in rendered
+
+
+def test_cli_history_is_listed_and_dispatched_to_history_cli(tmp_path, capsys):
+    """`agam history` bypasses the main parser and runs agam.history_cli."""
+    import json
+
+    from agam import cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    assert "history" in capsys.readouterr().out
+
+    rc = cli.main(
+        ["history", "status", "--agent", "claude", "--root", str(tmp_path / "none")]
+    )
+    assert rc == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["policy_available"] is False
+    assert status["capture_enabled"] is False
+    assert status["recall_enabled"] is False

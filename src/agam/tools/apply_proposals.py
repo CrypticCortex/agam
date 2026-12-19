@@ -11,6 +11,7 @@ import sys
 import os
 import pathlib
 import re
+import tempfile
 from datetime import date
 
 
@@ -116,6 +117,16 @@ def _append_insight_or_correction(agam_text: str, body: str) -> str:
 
 
 def _write_memory_file(memory_dir: pathlib.Path, filename: str, mem_type: str, description: str, content: str) -> pathlib.Path:
+    if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,180}\.md", filename):
+        raise ApplyError("invalid memory filename")
+    if not all(isinstance(value, str) for value in (mem_type, description, content)):
+        raise ApplyError("invalid memory content")
+    memory_dir = pathlib.Path(memory_dir).absolute()
+    target = memory_dir / filename
+    if any(parent.is_symlink() for parent in reversed(target.parents)) or target.is_symlink():
+        raise ApplyError("unsafe memory destination")
+    if target.exists() and not target.is_file():
+        raise ApplyError("unsafe memory destination")
     memory_dir.mkdir(parents=True, exist_ok=True)
     name = filename.removesuffix(".md")
     frontmatter = (
@@ -126,8 +137,14 @@ def _write_memory_file(memory_dir: pathlib.Path, filename: str, mem_type: str, d
         "---\n\n"
         f"{content.strip()}\n"
     )
-    target = memory_dir / filename
-    target.write_text(frontmatter)
+    descriptor, temporary = tempfile.mkstemp(prefix=".memory-", dir=memory_dir)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(frontmatter)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if any(parent.is_symlink() for parent in reversed(target.parents)) or target.is_symlink():
+        raise ApplyError("unsafe memory destination")
+    os.replace(temporary, target)
     return target
 
 
@@ -200,16 +217,7 @@ def _normalize_name(name: str) -> str:
 
 def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                            agent: str, today: str, *, conn=None) -> int:
-    """Upsert lesson/insight/correction proposals as graph entities.
-
-    THIS is what makes lessons symbiotic across agents: a lesson written to the
-    shared graph (not just an agent-local AGAM.md) is surfaced by the other
-    agent's recall/digest. Each entity is tagged source-agent so provenance is
-    clear and the write is reversible. Best-effort: never raises.
-
-    Pass an open ``conn`` to reuse a single connection across several calls
-    (the caller commits/closes); otherwise one is opened and committed here.
-    """
+    """Upsert attributed lessons and refresh their search indexes; reuse a supplied transaction."""
     if not items:
         return 0
     import sqlite3
@@ -233,7 +241,7 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                 continue
             severity = (item.get("severity") or "medium").strip()
             try:
-                row = conn.execute("SELECT id FROM entities WHERE name=?", (name,)).fetchone()
+                row = conn.execute("SELECT id,name,type,description FROM entities WHERE name=?", (name,)).fetchone()
                 if row:
                     eid = row[0]
                     conn.execute(
@@ -248,21 +256,13 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                             (name, etype, body[:500], today, today),
                         )
                         eid = cur.lastrowid
-                        try:
-                            conn.execute(
-                                "INSERT INTO entities_fts(rowid, name, type, description) "
-                                "VALUES (?, ?, ?, ?)",
-                                (eid, name, etype, body[:500]),
-                            )
-                        except sqlite3.Error:
-                            pass
                     except sqlite3.IntegrityError:
                         # A concurrent enrichment run inserted this name between
                         # our SELECT and INSERT. Re-fetch and treat as an update
                         # so the provenance/severity properties below still land
                         # (mirrors graph_update.ensure_entity).
                         row = conn.execute(
-                            "SELECT id FROM entities WHERE name=?", (name,)
+                            "SELECT id,name,type,description FROM entities WHERE name=?", (name,)
                         ).fetchone()
                         if not row:
                             continue
@@ -271,6 +271,19 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                             "UPDATE entities SET description=?, updated=? WHERE id=?",
                             (body[:500], today, eid),
                         )
+                for index in ("entities_fts", "entities_fts_v2"):
+                    try:
+                        if row is not None:
+                            conn.execute(f"INSERT INTO {index}({index},rowid,name,type,description) VALUES('delete',?,?,?,?)", tuple(row))
+                        conn.execute(
+                            f"INSERT INTO {index}(rowid,name,type,description) SELECT id,name,type,description FROM entities WHERE id=?",
+                            (eid,),
+                        )
+                    except sqlite3.Error:
+                        try:
+                            conn.execute(f"INSERT INTO {index}({index}) VALUES('rebuild')")
+                        except sqlite3.Error:
+                            pass
                 for k, v in (("source-agent", agent), ("severity", severity)):
                     if v and v != "unknown":
                         conn.execute(

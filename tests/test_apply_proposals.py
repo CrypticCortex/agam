@@ -5,6 +5,7 @@ All tests operate on tempdir-backed identity files. The real files at
 """
 
 import pathlib
+import pytest
 import sys
 import tempfile
 
@@ -65,8 +66,8 @@ def test_applies_thisai_project_bullet():
         assert "- 2026-04-10: Earlier note." in text
 
 
-def test_creates_memory_file():
-    with tempfile.TemporaryDirectory() as d:
+def test_creates_memory_file(tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as d:
         paths = _seed_agam(pathlib.Path(d))
         props = {
             "memory": [{
@@ -367,3 +368,28 @@ def test_apply_obsolete_silently_skips_missing_entity(tmp_path):
         today="2026-05-20",
     )
     assert applied["obsoleted"] == 0
+
+
+@pytest.mark.parametrize("filename", ["../escape.md", "ABSOLUTE", "sub/file.md", "..\\escape.md", "", None, ["name.md"], "file.txt"])
+def test_memory_destination_rejects_unsafe_names_before_writing(tmp_path, filename):
+    directory = tmp_path / "memory"
+    if filename == 'ABSOLUTE': filename = str(tmp_path / 'absolute.md')
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(directory, filename, "feedback", "description", "body")
+    assert not directory.exists()
+
+
+def test_memory_destination_rejects_symlink_file_and_directory(tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("preserve")
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    (directory / "feedback.md").symlink_to(outside)
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(directory, "feedback.md", "feedback", "description", "body")
+    assert outside.read_text() == "preserve"
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(alias, "other.md", "feedback", "description", "body")
+    assert not (directory / "other.md").exists()

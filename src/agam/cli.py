@@ -2323,6 +2323,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    # Listed for --help only; main() dispatches it to agam.history_cli.
+    sub.add_parser(
+        "history",
+        help="Search permitted conversations, recover transcripts, or configure continuity.",
+    )
 
     # -- init
     p_init = sub.add_parser(
@@ -2619,6 +2624,11 @@ def _cmd_tui(_args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "history":
+        from .history_cli import main as history_main
+
+        return history_main(arguments[1:])
     parser = _build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

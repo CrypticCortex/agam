@@ -572,6 +572,9 @@ def main():
         sys.exit(1)
 
     cmd = sys.argv[1]
+    if cmd == 'history':
+        from agam.history_cli import main as history_main
+        raise SystemExit(history_main(sys.argv[2:]))
 
     if cmd == "boot":
         cmd_boot()

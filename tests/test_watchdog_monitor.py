@@ -253,7 +253,7 @@ def test_status_does_not_touch_real_agam_dir(monitor_env):
     """Regression: confirm no write under ~/.claude/agam when AGAM_HOME is
     redirected to tmpdir."""
     env, home, _bin = monitor_env
-    real_agam_dir = pathlib.Path.home() / ".claude" / "agam"
+    real_agam_dir = REAL_AGAM_MD.parent
     before = {}
     if real_agam_dir.exists():
         for p in real_agam_dir.rglob("*"):

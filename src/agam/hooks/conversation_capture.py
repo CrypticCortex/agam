@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Capture visible lifecycle messages; recall permitted history before a reply."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+try:
+    from agam import conversations
+    from agam.continuity import context_for
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import conversations
+    from continuity import context_for
+
+
+_EVENTS = {
+    "claude": ("SessionStart", "UserPromptSubmit", "Stop", "prompt_id", "session_id"),
+    "codex": ("SessionStart", "UserPromptSubmit", "Stop", "turn_id", "session_id"),
+    "cursor": ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse", "generation_id", "conversation_id"),
+}
+
+
+def handle(payload, *, agent, root):
+    if agent not in _EVENTS or not isinstance(payload, dict):
+        return {}
+    start, prompt_event, response_event, turn_key, session_key = _EVENTS[agent]
+    event = payload.get("hook_event_name")
+    if event not in (start, prompt_event, response_event):
+        return {}
+    policy = conversations.load_policy(root)
+    if policy is None:
+        return {}
+    settings = policy["agents"].get(agent, {})
+    session = payload.get(session_key, "")
+    cwd = payload.get("cwd", "")
+    if agent == "cursor" and not cwd:
+        roots = payload.get("workspace_roots", [])
+        cwd = roots[0] if isinstance(roots, list) and len(roots) == 1 else ""
+    output = {}
+    if event in (prompt_event, response_event) and settings.get("capture"):
+        turn = payload.get(turn_key)
+        body = payload.get("prompt") if event == prompt_event else payload.get("text" if agent == "cursor" else "last_assistant_message")
+        if not isinstance(turn, str) or not turn:
+            output["systemMessage"] = "Agam capture incomplete: stable_turn_id_missing. Retain the source transcript for recovery."
+        else:
+            result = conversations.capture(root, agent=agent, session_id=session, turn_id=turn,
+                                           role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
+            if result["status"] not in ("ready", "disabled"):
+                output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
+    if event in (start, prompt_event):
+        packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)
+        if agent == "cursor":
+            if event == start and packet:
+                output["additional_context"] = packet
+            if event == prompt_event:
+                output["continue"] = True
+                if "systemMessage" in output:
+                    output["user_message"] = output.pop("systemMessage")
+        elif packet:
+            output["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": packet}
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--agent", choices=sorted(_EVENTS), required=True)
+    parser.add_argument("--history-root", type=Path, required=True)
+    arguments = parser.parse_args()
+    try:
+        raw = sys.stdin.buffer.read(conversations.MAX_TEXT_BYTES + 65537)
+        if len(raw) > conversations.MAX_TEXT_BYTES + 65536:
+            raise ValueError("payload_too_large")
+        result = handle(json.loads(raw), agent=arguments.agent, root=arguments.history_root)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        print("Agam continuity incomplete: capture or recall unavailable.", file=sys.stderr)
+        result = {"systemMessage": "Agam continuity unavailable; do not assume this turn was remembered."}
+    print(json.dumps(result, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()

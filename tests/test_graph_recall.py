@@ -1150,3 +1150,17 @@ print(json.dumps(result))
 
     expected = ["alphaone-item", "betatwo-item", "gammathree-item"]
     assert outputs == [expected, expected, expected]
+
+
+@pytest.mark.parametrize("prompt", ["continue Agam", "fix Agam", "use memory", "what next?"])
+def test_meaningful_short_prompts_are_not_skipped(prompt):
+    assert not graph_recall.should_skip(prompt)
+
+
+def test_bounded_graph_context_keeps_complete_lines_and_qualifiers():
+    text = "KG: prior advisory evidence.\n" + "Do this " + "only after approval " * 200 + "\nA short complete fact."
+    packet = graph_recall._bounded_context(text, limit=256)
+    assert len(packet.encode("utf-8")) <= 256
+    assert "Do this" not in packet
+    assert "short complete fact" in packet
+    assert "omitted" in packet

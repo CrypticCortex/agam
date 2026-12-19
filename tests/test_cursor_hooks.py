@@ -29,7 +29,7 @@ def tools_dir(tmp_path):
 
 def _run(hook, stdin_obj, env_extra):
     import os
-    env = {"PATH": os.environ.get("PATH", ""), **env_extra}
+    env = {"PATH": os.defpath, **env_extra}
     return subprocess.run(
         [sys.executable, str(HOOKS / hook)],
         input=json.dumps(stdin_obj),
@@ -50,8 +50,9 @@ def test_session_end_enqueues_real_work(tmp_path, tools_dir):
         {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
     )
     assert r.returncode == 0, r.stderr
-    queue_file = data_home / "queue" / "sess-1.json"
-    assert queue_file.exists()
+    entries = list((data_home / 'queue').glob('*.json'))
+    assert len(entries) == 1
+    queue_file = entries[0]
     entry = json.loads(queue_file.read_text().strip())
     assert entry["session_id"] == "sess-1"
     assert entry["context"] == "cursor"

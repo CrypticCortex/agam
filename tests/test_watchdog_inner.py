@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 
+import pytest
+
 
 INNER_PATH = (
     pathlib.Path(__file__).resolve().parent.parent
@@ -54,6 +56,11 @@ def _assert_real_untouched(snapshots):
     assert _mtime(REAL_KG) == snapshots["kg"], "Real graph.db was modified"
     assert _mtime(REAL_AGAM_MD) == snapshots["agam_md"], "Real AGAM.md was modified"
     assert _mtime(REAL_WORK_LOG) == snapshots["work_log"], "Real work-log.md was modified"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_watchdog_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGAM_HOME", str(tmp_path / "watchdog-home"))
 
 
 def _load_inner():
