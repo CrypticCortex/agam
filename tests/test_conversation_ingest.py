@@ -89,16 +89,16 @@ def test_changed_consumed_prefix_is_reported_without_overwriting_evidence(histor
 # Trimmed from a real Claude Code 2.1.314 transcript (synthetic content): user
 # records carry promptId, assistant records do not, each content block is its
 # own record, and tool results arrive as user records with the same promptId.
-REAL_PROMPT = "84157dcd-ae97-4bd2-893b-726d2b45e5f0"
+REAL_PROMPT = "00000000-0000-4000-8000-00000000a001"
 REAL_TRANSCRIPT = """\
-{"type": "queue-operation", "operation": "enqueue", "sessionId": "f9208359-aae0-4e30-9b5f-09887800c251"}
+{"type": "queue-operation", "operation": "enqueue", "sessionId": "00000000-0000-4000-8000-00000000b001"}
 {"type": "attachment", "isSidechain": false, "attachment": {"type": "hook_success"}}
-{"type": "user", "uuid": "6e1696c1-e000-480a-a333-4165326b15da", "promptId": "84157dcd-ae97-4bd2-893b-726d2b45e5f0", "isSidechain": false, "message": {"role": "user", "content": "Also for this project: the release owner is Mira Okonkwo-Vale. Reply with exactly: noted"}}
+{"type": "user", "uuid": "00000000-0000-4000-8000-00000000c001", "promptId": "00000000-0000-4000-8000-00000000a001", "isSidechain": false, "message": {"role": "user", "content": "Also for this project: the release owner is Mira Okonkwo-Vale. Reply with exactly: noted"}}
 {"type": "api-request-blob", "message": {"content": [{"type": "text", "text": "request context that was never a visible message"}]}}
-{"type": "assistant", "uuid": "b28a1d68-9252-4513-979e-88d6e3c65b43", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]}}
-{"type": "assistant", "uuid": "ba3cbfff-30d7-4d88-9c97-8e75cbb6dec6", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_014ptVf4YPCCqr1Yw3fSajW8", "name": "Write", "input": {}}]}}
-{"type": "user", "uuid": "4e93783a-e069-45f6-aed1-77e36a2e0ae3", "promptId": "84157dcd-ae97-4bd2-893b-726d2b45e5f0", "isSidechain": false, "message": {"role": "user", "content": [{"tool_use_id": "toolu_014ptVf4YPCCqr1Yw3fSajW8", "type": "tool_result", "content": ""}]}}
-{"type": "assistant", "uuid": "96706b7c-c2ab-46a9-9fe4-a56dc5d4ef87", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "noted"}]}}
+{"type": "assistant", "uuid": "00000000-0000-4000-8000-00000000c002", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]}}
+{"type": "assistant", "uuid": "00000000-0000-4000-8000-00000000c003", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_synthetic0001", "name": "Write", "input": {}}]}}
+{"type": "user", "uuid": "00000000-0000-4000-8000-00000000c004", "promptId": "00000000-0000-4000-8000-00000000a001", "isSidechain": false, "message": {"role": "user", "content": [{"tool_use_id": "toolu_synthetic0001", "type": "tool_result", "content": ""}]}}
+{"type": "assistant", "uuid": "00000000-0000-4000-8000-00000000c005", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "noted"}]}}
 {"type": "system", "isSidechain": false, "subtype": "turn_duration"}
 """
 REAL_USER = "Also for this project: the release owner is Mira Okonkwo-Vale. Reply with exactly: noted"
