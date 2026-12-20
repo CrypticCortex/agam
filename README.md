@@ -282,8 +282,12 @@ the OSS code.
 
 ### Migrate an older fixed vault layout
 
-Migration is copy-only and defaults to a dry run. Agam retains the original
-stores and backs up the old metadata before activation.
+Migration defaults to a dry run. It never opens or changes the original
+stores: Agam copies each store, and in the copy only it replaces the older
+privacy label at the start of each description with the new vault's
+`[VAULT:<id>]` label so the vault readers accept it. A label that cannot be
+mapped stops the migration before anything is activated. Agam retains the
+original stores and backs up the old metadata before activation.
 
 Installer reruns detect this migration automatically, including the recovery
 case where an earlier upgrade created `registry.json` before copying the old

@@ -278,6 +278,74 @@ def test_codex_install_is_idempotent(tmp_path):
     assert set(config["hooks"]) == {"UserPromptSubmit", "PreToolUse"}
 
 
+def _codex_scope_wiring(home):
+    import shlex
+
+    config = json.loads((home / ".codex" / "hooks.json").read_text())
+    commands = [
+        handler["command"]
+        for groups in config["hooks"].values()
+        for group in groups
+        for handler in group["hooks"]
+    ]
+    filesystem = tomllib.loads((home / ".codex" / "config.toml").read_text())[
+        "permissions"
+    ][PERMISSION_PROFILE]["filesystem"]
+    return commands, filesystem, shlex
+
+
+def _assert_codex_scope_root(home, scope_root, other_knowledge):
+    commands, filesystem, shlex = _codex_scope_wiring(home)
+    scope_root = scope_root.resolve()
+    expected = {
+        "AGAM_KNOWLEDGE_SCOPE_ROOT": scope_root,
+        "AGAM_KNOWLEDGE_CONFIG": scope_root / "config.json",
+        "AGAM_ACTIVE_MANIFEST": scope_root / "active.json",
+    }
+    assert commands
+    for command in commands:
+        for name, value in expected.items():
+            assert f"{name}={shlex.quote(str(value))}" in command
+        assert str(other_knowledge.resolve()) not in command
+    assert filesystem[str(scope_root.parent)] == "deny"
+    vault_rules = {path for path, mode in filesystem.items() if mode == "read"}
+    assert vault_rules
+    assert all(path.startswith(str(scope_root) + os.sep) for path in vault_rules)
+    assert not any(path.startswith(str(other_knowledge.resolve())) for path in filesystem)
+
+
+def test_codex_install_uses_given_data_home(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    data_home = tmp_path / "elsewhere" / "agam-data"
+    scope_root = data_home / "knowledge" / "scopes"
+    initialize_registry(
+        scope_root / "registry.json",
+        guidance_name="Craft",
+        solutions_name="Repairs",
+        agents=("codex",),
+    )
+
+    CodexAgent().install(home, data_home=data_home)
+
+    _assert_codex_scope_root(home, scope_root, home / ".agam" / "knowledge")
+
+
+def test_codex_install_without_data_home_override_uses_home(monkeypatch, tmp_path):
+    monkeypatch.delenv("AGAM_DATA_HOME", raising=False)
+    scope_root = tmp_path / ".agam" / "knowledge" / "scopes"
+    initialize_registry(
+        scope_root / "registry.json",
+        guidance_name="Craft",
+        solutions_name="Repairs",
+        agents=("codex",),
+    )
+
+    CodexAgent().install(tmp_path)
+
+    _assert_codex_scope_root(tmp_path, scope_root, tmp_path / "unused")
+
+
 def test_claude_install_writes_hooks_and_settings(tmp_path):
     ClaudeAgent().install(tmp_path)
     hooks = tmp_path / ".claude" / "hooks"

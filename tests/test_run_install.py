@@ -100,6 +100,38 @@ def test_codex_only(tmp_path):
     assert res.targets == ["codex"]
 
 
+def test_codex_install_wires_where_installer_writes_despite_data_home_override(
+    monkeypatch, tmp_path
+):
+    import shlex
+
+    home = tmp_path / "home"
+    home.mkdir()
+    other = tmp_path / "other-data-home"
+    monkeypatch.setenv("AGAM_DATA_HOME", str(other))
+
+    run_install(_answers(home), targets=["codex"], home=home, write_plist=False)
+
+    scopes = (home / ".agam" / "knowledge" / "scopes").resolve()
+    assert (scopes / "registry.json").exists()
+    config = json.loads((home / ".codex" / "hooks.json").read_text())
+    commands = [
+        handler["command"]
+        for groups in config["hooks"].values()
+        for group in groups
+        for handler in group["hooks"]
+    ]
+    assert commands
+    for command in commands:
+        assert f"AGAM_KNOWLEDGE_SCOPE_ROOT={shlex.quote(str(scopes))}" in command
+        assert str(other) not in command
+    filesystem = tomllib.loads((home / ".codex" / "config.toml").read_text())[
+        "permissions"
+    ][PERMISSION_PROFILE]["filesystem"]
+    assert filesystem[str(scopes.parent)] == "deny"
+    assert not any(str(other) in path for path in filesystem)
+
+
 def test_install_preserves_existing_scope_policy(tmp_path):
     scopes = tmp_path / ".agam" / "knowledge" / "scopes"
     scopes.mkdir(parents=True)

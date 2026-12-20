@@ -757,6 +757,17 @@ def _cmd_vault(args: argparse.Namespace) -> int:
     return 0
 
 
+def _codex_data_home(home: Path) -> Path:
+    """Data home Codex was wired against: ``paths.data_home()`` when
+    ``AGAM_DATA_HOME`` overrides it (``agam wire``), else ``home/.agam``
+    (installer default)."""
+    from agam import paths as agam_paths
+
+    if os.environ.get("AGAM_DATA_HOME"):
+        return agam_paths.data_home()
+    return home / ".agam"
+
+
 def _agent_wiring_configured(agent: str, home: Path) -> bool:
     expected = {
         "codex": (
@@ -793,7 +804,7 @@ def _agent_wiring_configured(agent: str, home: Path) -> bool:
 
     permission = inspect_permission_profile(
         home / ".codex" / "config.toml",
-        home / ".agam" / "knowledge",
+        _codex_data_home(home) / "knowledge",
     )
     return permission.configured
 
@@ -913,7 +924,9 @@ def _cmd_wire(args: argparse.Namespace) -> int:
     }:
         return _content_free_error("knowledge_policy_unavailable")
     try:
-        permission = CodexAgent().install(_home())
+        permission = CodexAgent().install(
+            _home(), data_home=agam_paths.data_home()
+        )
     except Exception as error:
         from agam.codex_permissions_merger import PermissionProfileError
 

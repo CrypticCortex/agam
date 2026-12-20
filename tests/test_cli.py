@@ -1588,8 +1588,8 @@ def test_cli_wire_codex_safe_is_configured_but_requires_hook_review(
     monkeypatch.setenv("AGAM_DATA_HOME", str(tmp_path / ".agam"))
     monkeypatch.setattr(
         "agam.agents.CodexAgent.install",
-        lambda self, home: (
-            installed.append(home)
+        lambda self, home, *, data_home=None: (
+            installed.append((home, data_home))
             or PermissionProfileStatus(True, True, False)
         ),
     )
@@ -1598,7 +1598,7 @@ def test_cli_wire_codex_safe_is_configured_but_requires_hook_review(
     output = json.loads(capsys.readouterr().out)
 
     assert rc == 0
-    assert installed == [tmp_path]
+    assert installed == [(tmp_path, tmp_path / ".agam")]
     assert output == {
         "status": "configured",
         "agent": "codex",
@@ -1612,6 +1612,27 @@ def test_cli_wire_codex_safe_is_configured_but_requires_hook_review(
         "permission-profile-state": "select-required",
         "next-actions": ["/hooks", "/permissions"],
     }
+
+
+def test_cli_wire_codex_then_show_agree_under_custom_data_home(
+    monkeypatch, tmp_path, capsys
+):
+    from agam import cli
+
+    home = tmp_path / "home"
+    home.mkdir()
+    data_root = tmp_path / "data"
+    _write_synthetic_scope_policy(data_root)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AGAM_DATA_HOME", str(data_root / ".agam"))
+
+    assert cli.main(["wire", "codex"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "configured"
+    assert cli.main(["wire", "codex", "--show"]) == 0
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["configured"] is True
+    assert report["permission-profile"]["configured"] is True
 
 
 def test_cli_wire_codex_refuses_missing_policy(

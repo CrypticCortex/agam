@@ -40,10 +40,13 @@ class CodexAgent(AgentTarget):
     def hook_config_path(self, home: Path) -> Path:
         return home / ".codex" / "hooks.json"
 
-    def install(self, home: Path):
+    def install(self, home: Path, *, data_home: Path | None = None):
         codex_dir = home / ".codex"
         hooks_dir = codex_dir / "hooks" / "agam"
-        scope_root = home / ".agam" / "knowledge" / "scopes"
+        # `agam wire` passes the data home it validated; the installer passes
+        # nothing because it writes knowledge under home/.agam.
+        agam_home = data_home if data_home is not None else home / ".agam"
+        scope_root = Path(agam_home) / "knowledge" / "scopes"
 
         # Do not let an existing alias redirect Agam-owned hook writes outside
         # Codex's namespace. The user's .codex root may itself be intentionally
