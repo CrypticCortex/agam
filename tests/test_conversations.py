@@ -108,6 +108,65 @@ def test_source_policy_prevents_cross_project_release(history, tmp_path):
     assert capture(history, cwd=str(tmp_path / "unknown"))["status"] == "denied"
 
 
+@pytest.fixture
+def nested(history, tmp_path):
+    """A broad source shared by claude and codex, with a claude-only source nested inside it."""
+    root, _, config = history
+    projects = tmp_path / "projects"
+    (projects / "private" / "x").mkdir(parents=True)
+    (projects / "other").mkdir()
+    config["sources"] = {
+        "shared": {"root": str(projects), "writers": ["claude", "codex"]},
+        "private": {"root": str(projects / "private"), "writers": ["claude"]},
+    }
+    config["profiles"] = {
+        "team": {"sources": ["shared"], "readers": ["claude", "codex", "cursor"]},
+        "solo": {"sources": ["shared", "private"], "readers": ["claude"]},
+    }
+    config["agents"]["claude"]["profile"] = "solo"
+    config["agents"]["codex"]["profile"] = "team"
+    config["agents"]["cursor"]["profile"] = "team"
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return projects
+
+
+def test_nested_source_without_writer_denies_instead_of_falling_back_to_broader_source(history, nested):
+    from agam import conversations
+
+    result = capture(history, agent="codex", cwd=str(nested / "private" / "x"), text="nested-private-sentinel")
+    assert result["status"] == "denied"
+    assert conversations.search(history[0], agent="codex", query="nested-private-sentinel") == []
+    assert conversations.search(history[0], agent="claude", query="nested-private-sentinel") == []
+
+
+def test_nested_source_still_resolves_for_its_writer(history, nested):
+    from agam import conversations
+
+    assert capture(history, agent="claude", cwd=str(nested / "private" / "x"), text="nested-claude-sentinel")["status"] == "ready"
+    records = conversations.search(history[0], agent="claude", query="nested-claude-sentinel")
+    assert [record["source_id"] for record in records] == ["private"]
+    assert conversations.search(history[0], agent="codex", query="nested-claude-sentinel") == []
+
+
+def test_broader_source_still_resolves_outside_the_nested_source(history, nested):
+    from agam import conversations
+
+    assert capture(history, agent="codex", cwd=str(nested / "other"), text="broad-codex-sentinel")["status"] == "ready"
+    records = conversations.search(history[0], agent="codex", query="broad-codex-sentinel")
+    assert [record["source_id"] for record in records] == ["shared"]
+
+
+@pytest.mark.parametrize("second_writers", [["claude", "codex"], ["claude"]])
+def test_equally_specific_sources_are_ambiguous(tmp_path, second_writers):
+    from agam import conversations
+
+    policy = {"sources": {
+        "first": {"root": str(tmp_path), "writers": ["codex"]},
+        "second": {"root": str(tmp_path), "writers": second_writers},
+    }}
+    assert conversations._source(policy, "codex", str(tmp_path / "x")) is None
+
+
 def test_credentials_are_redacted_before_persistence(history):
     from agam import conversations
 

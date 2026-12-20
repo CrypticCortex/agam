@@ -123,14 +123,15 @@ def _source(policy, agent, cwd):
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         return None
     cwd = os.path.normpath(cwd)
+    # The most specific source owns the directory; a broader source never stands in for one the agent may not write.
     matches = [(len(source["root"]), name) for name, source in policy["sources"].items()
-               if agent in source["writers"] and (cwd == source["root"] or cwd.startswith(source["root"].rstrip(os.sep) + os.sep))]
+               if cwd == source["root"] or cwd.startswith(source["root"].rstrip(os.sep) + os.sep)]
     if not matches:
         return None
     matches.sort(reverse=True)
     if len(matches) > 1 and matches[0][0] == matches[1][0]:
         return None
-    return matches[0][1]
+    return matches[0][1] if agent in policy["sources"][matches[0][1]]["writers"] else None
 
 
 # Rule 5: a BEGIN ... PRIVATE KEY... line opens a key block (RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK).

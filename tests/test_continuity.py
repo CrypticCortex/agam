@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from tests.test_conversations import history, capture
+from tests.test_conversations import history, capture, nested
 
 
 def context(history, **changes):
@@ -127,3 +127,13 @@ def test_non_ascii_message_is_quoted_within_the_byte_budget(history):
     assert len(packet.encode("utf-8")) <= 6144
     assert "text omitted" not in packet
     assert json.loads(packet.splitlines()[1])["text"] == text
+
+
+def test_broader_source_is_not_recalled_inside_a_nested_source_the_reader_lacks(history, nested):
+    capture(history, agent="codex", cwd=str(nested / "other"), text="broad-codex-sentinel")
+    capture(history, cwd=str(nested / "private" / "x"), text="nested-claude-sentinel")
+    inside = str(nested / "private" / "x")
+    assert context(history, cwd=inside, prompt="") == ""
+    assert context(history, cwd=inside, prompt="what next") == ""
+    assert "nested-claude-sentinel" in context(history, agent="claude", cwd=inside, prompt="")
+    assert "broad-codex-sentinel" in context(history, cwd=str(nested / "other"), prompt="")

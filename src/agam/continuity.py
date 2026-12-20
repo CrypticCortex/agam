@@ -28,14 +28,17 @@ def _project(policy, agent, cwd, prompt):
     if len(explicit) == 1:
         return explicit[0], []
     cwd = os.path.normpath(cwd) if cwd and os.path.isabs(cwd) else ""
-    matches = [(len(policy["sources"][name]["root"]), name) for name in names
-               if cwd == policy["sources"][name]["root"] or cwd.startswith(policy["sources"][name]["root"].rstrip(os.sep) + os.sep)]
+    # Rank every source, as capture does: a broader readable source never stands in for a nested one the reader lacks.
+    matches = [(len(source["root"]), name) for name, source in policy["sources"].items()
+               if cwd == source["root"] or cwd.startswith(source["root"].rstrip(os.sep) + os.sep)]
     matches.sort(reverse=True)
     current = matches[0][1] if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]) else None
     if explicit:
         return (current, []) if current in explicit else (None, explicit)
+    if current is not None:
+        return (current, []) if current in names else (None, [])
     # Outside every source with nothing named: no candidates, so no packet at all.
-    return (current, []) if current else (None, [name for _, name in matches])
+    return None, [name for _, name in matches if name in names]
 
 
 def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192):
