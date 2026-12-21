@@ -270,3 +270,24 @@ def test_installed_hooks_share_traces_across_agents(history, tmp_path):
     note = run(claude_block, {"hook_event_name": "PreToolUse", "session_id": "cl", "cwd": str(project), "tool_name": "Edit",
                               "tool_input": {"file_path": str(project / "api.py")}})
     assert "Agam overlap note" in note["hookSpecificOutput"]["additionalContext"]
+
+
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse"])
+def test_large_write_payload_is_traced_without_a_false_warning(history, event):
+    from agam.hooks import conversation_capture
+    root, project, _ = history
+    payload = {"hook_event_name": event, "session_id": "big", "cwd": str(project), "tool_name": "Write",
+               "tool_input": {"file_path": str(project / "big.txt"), "content": "a" * 1_200_000},
+               "tool_response": {"filePath": str(project / "big.txt")}}
+    result = subprocess.run([sys.executable, "-I", conversation_capture.__file__, "--agent", "claude", "--history-root", str(root)],
+                            input=json.dumps(payload), text=True, capture_output=True, check=True)
+    assert json.loads(result.stdout) == {}
+
+
+def test_large_prompt_payload_still_reports_unavailable(history):
+    from agam.hooks import conversation_capture
+    root, project, _ = history
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": "big", "prompt_id": "p", "cwd": str(project), "prompt": "a" * 1_200_000}
+    result = subprocess.run([sys.executable, "-I", conversation_capture.__file__, "--agent", "claude", "--history-root", str(root)],
+                            input=json.dumps(payload), text=True, capture_output=True, check=True)
+    assert "unavailable" in json.loads(result.stdout)["systemMessage"]

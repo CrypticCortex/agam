@@ -35,6 +35,8 @@ _EVENTS = {
 # Agents whose edit events record activity traces and whose start/prompt events read them.
 # Cursor is absent: its hook injection is unreliable (see cursor_stop.py).
 _ACTIVITY_AGENTS = ("claude", "codex")
+# A Write or patch payload holds the whole new file (and PostToolUse adds the tool response).
+_MAX_EDIT_PAYLOAD_BYTES = 64 * 1024 * 1024
 
 
 def _edit(payload, *, event, agent, root, session, cwd):
@@ -129,10 +131,15 @@ def main():
     parser.add_argument("--history-root", type=Path, required=True)
     arguments = parser.parse_args()
     try:
-        raw = sys.stdin.buffer.read(conversations.MAX_TEXT_BYTES + 65537)
-        if len(raw) > conversations.MAX_TEXT_BYTES + 65536:
+        raw = sys.stdin.buffer.read(_MAX_EDIT_PAYLOAD_BYTES + 1)
+        if len(raw) > _MAX_EDIT_PAYLOAD_BYTES:
             raise ValueError("payload_too_large")
-        result = handle(json.loads(raw), agent=arguments.agent, root=arguments.history_root)
+        payload = json.loads(raw)
+        # Edit payloads carry file content, so only they may exceed the conversation limit.
+        edit = isinstance(payload, dict) and payload.get("hook_event_name") in ("PreToolUse", "PostToolUse")
+        if not edit and len(raw) > conversations.MAX_TEXT_BYTES + 65536:
+            raise ValueError("payload_too_large")
+        result = handle(payload, agent=arguments.agent, root=arguments.history_root)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         print("Agam continuity incomplete: capture or recall unavailable.", file=sys.stderr)
         result = {"systemMessage": "Agam continuity unavailable; do not assume this turn was remembered."}

@@ -278,6 +278,12 @@ Once wired:
     two hours, and a policy change discards them.
   - Cursor does not record or receive traces yet, because its hook injection
     is unreliable (see `cursor_stop.py`).
+  - Only edit tools leave traces (Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit`,
+    Codex `apply_patch`). A file changed through a shell command (`sed`, a
+    heredoc, a formatter) leaves none.
+  - If you wired continuity before this feature, run `agam history wire` again
+    for each agent and restart it. Codex may ask you to trust the new hooks in
+    `/hooks`.
 
 ## Multi-vault TUI
 

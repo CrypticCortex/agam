@@ -60,12 +60,16 @@ command/file/error-triggered lessons, classifier review queue.
      under an evidence header with a byte cap. Traces expire by TTL.
    - Gate: active only where the user ran `agam history wire` (opt-in
      continuity policy). A default install is unchanged.
+   - Limits: edits made through shell commands (`sed`, heredocs, formatters)
+     leave no trace. Existing continuity users must re-run
+     `agam history wire` and restart the agent (Codex may need `/hooks` trust).
    - Cursor fallback: none in this slice. Cursor hook injection is unreliable
      (`cursor_stop.py`); the rule-file digest is the follow-up channel.
    - Payload shapes: checked against the official hook docs
      (https://learn.chatgpt.com/docs/hooks, https://code.claude.com/docs/en/hooks)
-     and run through the installed hooks in a container. Not yet run under a
-     live Claude Code or Codex binary.
+     and run through the installed hooks in a container. A live Claude Code
+     2.1.353 run in a container recorded a real Write and a second real session
+     reported it. No live Codex binary run (no Codex credentials in the container).
 
 ## Tier 2: next, high value
 
