@@ -12,6 +12,8 @@ substantive completed sessions back into the graph in the background.
 - Claude Code and Codex use `UserPromptSubmit` hooks for prompt-specific recall. Cursor receives a refreshed always-on rule digest.
 - Agent stop/session-end hooks enqueue substantive work for a launchd-managed watchdog, with `source-agent` provenance preserved.
 - `agam bootstrap` can seed the graph from existing Claude Code transcripts in `~/.claude/projects/`.
+- Opt-in conversation continuity (`agam history wire`) gives a new session the recent turns of earlier sessions in the same project, across agents.
+- With continuity wired, live activity traces tell Claude Code and Codex sessions which files other sessions are editing, with no tool call from the agent. See [Conversation continuity and live activity](#conversation-continuity-and-live-activity-opt-in).
 
 No provider API key is required by Agam. Background enrichment reuses the
 authentication of an installed agent CLI. Claude Code remains the current
@@ -246,6 +248,48 @@ Use the doctor output together with `~/.agam/logs/watchdog.log` as the first sto
 when automatic learning pauses. Each selected CLI owns and reports its own
 authentication failures.
 
+## Conversation continuity and live activity (opt-in)
+
+Continuity is off until you write a policy and wire it. The policy at
+`<history-root>/config.json` (mode 0644 or stricter) names *sources* (project
+roots and which agents may write them), *profiles* (which sources a reader
+sees) and per-agent `capture` / `recall` switches. Then wire each agent:
+
+```bash
+agam history wire --agent claude --root ~/.agam-history
+agam history wire --agent codex  --root ~/.agam-history
+```
+
+Once wired:
+
+- **Conversation continuity.** Visible prompts and replies are captured per
+  source. A new session in the same source gets the recent turns of earlier
+  sessions as quoted evidence. `agam history search` finds older turns.
+- **Live activity traces (Claude Code and Codex).** Edit hooks record which
+  files each session touches. Agents call nothing. Other sessions in the same
+  source get a short "who edited what" packet at session start and on a
+  prompt, but only when something changed since they last saw it. Before an
+  edit, a file that another session changed more recently gets a one-line
+  overlap note. A trace is recorded only after the edit runs (PostToolUse), so
+  an edit that a permission prompt or another hook stops is never announced.
+  The hook never blocks an edit.
+  - Each trace belongs to the source that owns the *file*, not the session's
+    working directory. A path under a source the agent may not write is
+    dropped. Readers see only the sources in their profile.
+  - Only relative paths are stored, never file content. Traces expire after
+    two hours, and a policy change discards them.
+  - The packet is capped at 1536 bytes. Sessions that do not fit are shown on
+    the next prompt, oldest first. A broken store for one profile does not
+    stop traces from reaching the others.
+  - Cursor does not record or receive traces yet, because its hook injection
+    is unreliable (see `cursor_stop.py`).
+  - Only edit tools leave traces (Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit`,
+    Codex `apply_patch`). A file changed through a shell command (`sed`, a
+    heredoc, a formatter) leaves none.
+  - If you wired continuity before this feature, run `agam history wire` again
+    for each agent and restart it. Codex may ask you to trust the new hooks in
+    `/hooks`.
+
 ## Multi-vault TUI
 
 Run the local dashboard with:
@@ -353,6 +397,7 @@ The repo at `~/coding/agam` is independent; remove it separately if you no longe
 | `agam bootstrap` | Scan transcripts, estimate cost, extract + reconcile into the knowledge graph. Resumable. |
 | `agam status` | Print install health: paths, graph size, queue depth, container detection, resume state. |
 | `agam doctor` | Run deeper installation and invoker diagnostics. |
+| `agam history` | Opt-in conversation continuity and live activity: `wire`, `search`, `context`, `status`, `import`, `publish`. |
 | `agam tui` | Open the multi-vault operator console for vaults, session ingestion, sealed reviews, activity, and health. |
 | `agam uninstall` | Preview or remove selected agent wiring and, when no agents remain, the shared data home. |
 | `agam reset` | Remove bootstrap scratch state (`~/.claude/.agam-bootstrap-state.json` and candidates). Dry-run by default; pass `--confirm` to actually delete. Never touches identity files or the graph. |
@@ -368,16 +413,29 @@ agam/
     bootstrap.py          -- scan, extract (Haiku), reconcile (Sonnet), durable state.
     agents/               -- Claude, Cursor, and Codex installation adapters.
     *_hooks_merger.py     -- non-destructive per-agent hook config merging.
+    conversations.py      -- policy-bound conversation capture and authorized history views.
+    continuity.py         -- quoted history packet for a new session or prompt.
+    activity.py           -- live activity traces (who edited which file) under the same policy.
+    continuity_install.py -- `agam history wire`: per-agent continuity and activity hooks.
     tools/                -- shared graph, queue, context, and maintenance helpers.
     hooks/                -- PreToolUse / PostToolUse / Stop / UserPromptSubmit hook scripts.
   templates/              -- AGAM.md / THISAI.md / MUGAM.md / plist / CLAUDE.md snippet.
   prompts/                -- Bootstrap prompt templates (work-log, agam-sync).
   knowledge/
     graph-schema.sql      -- SQLite + FTS5 schema applied on first run.
+  docs/research/          -- agent-memory landscape research behind the roadmap.
+  tasks.md                -- ranked roadmap of memory and collaboration work.
   tests/                  -- pytest suite.
   scripts/
     test-container.sh     -- end-to-end container-mode smoke test.
 ```
+
+## Roadmap
+
+[tasks.md](tasks.md) ranks the next memory and collaboration work. The ranking
+favours features that work for at least two agents and need no agent
+cooperation. The evidence is in
+[docs/research/2026-12-21-agent-memory-landscape.md](docs/research/2026-12-21-agent-memory-landscape.md).
 
 ## License
 
