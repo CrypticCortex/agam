@@ -121,10 +121,13 @@ def wire(*, home, agent, history_root):
         else:
             from .codex_hooks_merger import merge_hooks
         entries = {event: [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}
+        # Edit events feed live activity traces (activity.py); the hook never blocks an edit.
+        edit_tools = "Edit|Write|MultiEdit|NotebookEdit" if agent == "claude" else "apply_patch"
+        entries["PreToolUse"] = [{"matcher": edit_tools, "hooks": [{"type": "command", "command": command, "timeout": 10}]}]
     merged = merge_hooks(_without_stale_capture(existing, entries, command), entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     _copy.copy_files(["conversation_capture.py"], _copy.hooks_src(), hooks_dir, executable=True)
-    _copy.copy_files(["conversations.py", "continuity.py"], Path(__file__).parent, hooks_dir, executable=False)
+    _copy.copy_files(["conversations.py", "continuity.py", "activity.py"], Path(__file__).parent, hooks_dir, executable=False)
     backup = _atomic_update(configuration, data)
     return {"agent": agent, "configured": True, "restart_required": True,
             "policy": policy["agents"][agent]["profile"], "backup": str(backup) if backup else None,

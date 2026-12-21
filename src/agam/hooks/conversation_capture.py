@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Capture visible lifecycle messages; recall permitted history before a reply."""
+"""Capture visible lifecycle messages; recall permitted history before a reply.
+
+Claude and Codex edit events (PreToolUse) also record live activity traces, and
+their start/prompt events receive other sessions' recent edits (see activity.py).
+"""
 
 from __future__ import annotations
 
@@ -11,10 +15,11 @@ import sys
 from pathlib import Path
 
 try:
-    from agam import conversations
+    from agam import activity, conversations
     from agam.continuity import context_for
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import activity
     import conversations
     from continuity import context_for
 
@@ -24,6 +29,35 @@ _EVENTS = {
     "codex": ("SessionStart", "UserPromptSubmit", "Stop", "turn_id", "session_id"),
     "cursor": ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse", "generation_id", "conversation_id"),
 }
+
+
+# Agents whose edit events record activity traces and whose start/prompt events read them.
+# Cursor is absent: its hook injection is unreliable (see cursor_stop.py).
+_ACTIVITY_AGENTS = ("claude", "codex")
+# Only Claude documents additionalContext on PreToolUse; Codex traces surface on its next prompt.
+_OVERLAP_AGENTS = ("claude",)
+
+
+def _edit(payload, *, agent, root, session, cwd):
+    """Record an edit trace; never block the edit, whatever fails."""
+    paths = activity.edited_paths(agent, payload)
+    if not paths:
+        return {}
+    try:
+        note = activity.overlap_for(root, agent=agent, session_id=session, cwd=cwd, paths=paths) if agent in _OVERLAP_AGENTS else ""
+        activity.record_edits(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}} if note else {}
+
+
+def _live(root, *, agent, session, cwd, prompt):
+    if agent not in _ACTIVITY_AGENTS:
+        return ""
+    try:
+        return activity.context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=prompt)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return ""
 
 
 def _outside_every_source(policy, cwd):
@@ -40,7 +74,8 @@ def handle(payload, *, agent, root):
         return {}
     start, prompt_event, response_event, turn_key, session_key = _EVENTS[agent]
     event = payload.get("hook_event_name")
-    if event not in (start, prompt_event, response_event):
+    edit = event == "PreToolUse" and agent in _ACTIVITY_AGENTS
+    if event not in (start, prompt_event, response_event) and not edit:
         return {}
     policy = conversations.load_policy(root)
     if policy is None:
@@ -51,6 +86,8 @@ def handle(payload, *, agent, root):
     if agent == "cursor" and not cwd:
         roots = payload.get("workspace_roots", [])
         cwd = roots[0] if isinstance(roots, list) and len(roots) == 1 else ""
+    if edit:
+        return _edit(payload, agent=agent, root=root, session=session, cwd=cwd)
     output = {}
     if event in (prompt_event, response_event) and settings.get("capture"):
         turn = payload.get(turn_key)
@@ -64,6 +101,8 @@ def handle(payload, *, agent, root):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
         packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)
+        live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""))
+        packet = "\n".join(part for part in (packet, live) if part)
         if agent == "cursor":
             if event == start and packet:
                 output["additional_context"] = packet

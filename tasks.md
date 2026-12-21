@@ -38,7 +38,7 @@ command/file/error-triggered lessons, classifier review queue.
 
 ## Tier 1: build now (this PR)
 
-1. **Live activity traces (stigmergy board).** [IN PROGRESS]
+1. **Live activity traces (stigmergy board).** [DONE in this PR]
    - What: edit hooks record which files each live session touches. Other
      sessions in the same continuity source get a short "who is touching what"
      packet on session start and on a prompt, only when it changed since they
