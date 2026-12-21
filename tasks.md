@@ -43,9 +43,10 @@ command/file/error-triggered lessons, classifier review queue.
      sessions in the same continuity source get a short "who is touching what"
      packet on session start and on a prompt, only when it changed since they
      last saw it.
-   - Overlap warning: in Claude, a PreToolUse edit on a file that another
-     session edited more recently than this one gets a one-line advisory note.
-     It never blocks.
+   - Overlap warning: a PreToolUse edit (Claude and Codex) on a file that
+     another session edited more recently than this one gets a one-line
+     advisory note. The trace itself is written on PostToolUse, after the edit
+     ran. It never blocks.
    - Difference from prior art: agent-coord also tracks edits passively through
      a PreToolUse hook, so passive tracking alone is not new. Agam's version
      spans Claude and Codex with no daemon, is bound to the vault policy, and
@@ -61,8 +62,10 @@ command/file/error-triggered lessons, classifier review queue.
      continuity policy). A default install is unchanged.
    - Cursor fallback: none in this slice. Cursor hook injection is unreliable
      (`cursor_stop.py`); the rule-file digest is the follow-up channel.
-   - Unverified: the Codex `apply_patch` payload shape comes from this repo's
-     own tests, not from a live Codex run.
+   - Payload shapes: checked against the official hook docs
+     (https://learn.chatgpt.com/docs/hooks, https://code.claude.com/docs/en/hooks)
+     and run through the installed hooks in a container. Not yet run under a
+     live Claude Code or Codex binary.
 
 ## Tier 2: next, high value
 

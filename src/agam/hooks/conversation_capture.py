@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Capture visible lifecycle messages; recall permitted history before a reply.
 
-Claude and Codex edit events (PreToolUse) also record live activity traces, and
-their start/prompt events receive other sessions' recent edits (see activity.py).
+Claude and Codex edit events also feed live activity traces: PreToolUse gives an
+overlap note, PostToolUse records the edit. Their start/prompt events receive
+other sessions' recent edits (see activity.py).
 """
 
 from __future__ import annotations
@@ -34,28 +35,35 @@ _EVENTS = {
 # Agents whose edit events record activity traces and whose start/prompt events read them.
 # Cursor is absent: its hook injection is unreliable (see cursor_stop.py).
 _ACTIVITY_AGENTS = ("claude", "codex")
-# Only Claude documents additionalContext on PreToolUse; Codex traces surface on its next prompt.
-_OVERLAP_AGENTS = ("claude",)
 
 
-def _edit(payload, *, agent, root, session, cwd):
-    """Record an edit trace; never block the edit, whatever fails."""
+def _edit(payload, *, event, agent, root, session, cwd):
+    """PreToolUse: advisory overlap note. PostToolUse: record the trace.
+
+    Recording waits for PostToolUse, so an edit that a permission prompt or
+    another hook stops is never announced. Nothing here blocks an edit.
+    """
     paths = activity.edited_paths(agent, payload)
     if not paths:
         return {}
+    if event == "PostToolUse":
+        try:
+            activity.record_edits(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            pass
+        return {}
     try:
-        note = activity.overlap_for(root, agent=agent, session_id=session, cwd=cwd, paths=paths) if agent in _OVERLAP_AGENTS else ""
-        activity.record_edits(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
+        note = activity.overlap_for(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}} if note else {}
 
 
-def _live(root, *, agent, session, cwd, prompt):
+def _live(root, *, agent, session, cwd, prompt, fresh):
     if agent not in _ACTIVITY_AGENTS:
         return ""
     try:
-        return activity.context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=prompt)
+        return activity.context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=prompt, fresh=fresh)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return ""
 
@@ -74,7 +82,7 @@ def handle(payload, *, agent, root):
         return {}
     start, prompt_event, response_event, turn_key, session_key = _EVENTS[agent]
     event = payload.get("hook_event_name")
-    edit = event == "PreToolUse" and agent in _ACTIVITY_AGENTS
+    edit = event in ("PreToolUse", "PostToolUse") and agent in _ACTIVITY_AGENTS
     if event not in (start, prompt_event, response_event) and not edit:
         return {}
     policy = conversations.load_policy(root)
@@ -87,7 +95,7 @@ def handle(payload, *, agent, root):
         roots = payload.get("workspace_roots", [])
         cwd = roots[0] if isinstance(roots, list) and len(roots) == 1 else ""
     if edit:
-        return _edit(payload, agent=agent, root=root, session=session, cwd=cwd)
+        return _edit(payload, event=event, agent=agent, root=root, session=session, cwd=cwd)
     output = {}
     if event in (prompt_event, response_event) and settings.get("capture"):
         turn = payload.get(turn_key)
@@ -101,7 +109,7 @@ def handle(payload, *, agent, root):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
         packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)
-        live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""))
+        live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""), fresh=event == start)
         packet = "\n".join(part for part in (packet, live) if part)
         if agent == "cursor":
             if event == start and packet:

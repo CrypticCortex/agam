@@ -19,15 +19,23 @@ def hook(root, agent, event, **fields):
     return handle(payload, agent=agent, root=root)
 
 
-def claude_edit(root, project, path, session="claude-1"):
-    return hook(root, "claude", "PreToolUse", session_id=session, cwd=str(project),
-                tool_name="Edit", tool_input={"file_path": str(project / path), "old_string": "a", "new_string": "b"})
+def edit(root, agent, cwd, session, tool_name, tool_input, ran=True):
+    """A real edit: PreToolUse, then PostToolUse only if the tool ran. Returns the PreToolUse output."""
+    fields = dict(session_id=session, cwd=str(cwd), tool_name=tool_name, tool_input=tool_input)
+    before = hook(root, agent, "PreToolUse", **fields)
+    if ran:
+        assert hook(root, agent, "PostToolUse", tool_response={"success": True}, **fields) == {}
+    return before
 
 
-def codex_patch(root, cwd, *paths, session="codex-1"):
+def claude_edit(root, project, path, session="claude-1", ran=True):
+    return edit(root, "claude", project, session, "Edit",
+                {"file_path": str(project / path), "old_string": "a", "new_string": "b"}, ran)
+
+
+def codex_patch(root, cwd, *paths, session="codex-1", ran=True):
     body = "*** Begin Patch\n" + "".join(f"*** Update File: {path}\n@@\n-a\n+b\n" for path in paths) + "*** End Patch\n"
-    return hook(root, "codex", "PreToolUse", session_id=session, cwd=str(cwd),
-                tool_name="apply_patch", tool_input={"command": body})
+    return edit(root, "codex", cwd, session, "apply_patch", {"command": body}, ran)
 
 
 def context(response):
@@ -83,17 +91,57 @@ def test_overlap_note_when_another_session_edited_after_this_one(history):
     assert claude_edit(root, project, "core.py") == {}
 
 
-def test_codex_gets_no_pre_tool_output(history):
+def test_codex_gets_the_overlap_note_too(history):
     root, project, _ = history
     claude_edit(root, project, "core.py")
-    assert codex_patch(root, project, "core.py") == {}
+    assert "Agam overlap note" in context(codex_patch(root, project, "core.py"))
+
+
+def test_an_edit_that_never_ran_is_not_announced(history):
+    root, project, _ = history
+    claude_edit(root, project, "core.py", ran=False)   # user rejected it at the permission prompt
+    codex_patch(root, project, "lib.py", ran=False)    # another hook denied it
+    assert "Agam live activity" not in context(hook(root, "claude", "SessionStart", session_id="c9", cwd=str(project)))
+    assert "Agam live activity" not in context(hook(root, "codex", "SessionStart", session_id="c8", cwd=str(project)))
+
+
+def test_session_start_after_compaction_shows_the_board_again(history):
+    root, project, _ = history
+    codex_patch(root, project, "api.py")
+    prompt = dict(session_id="claude-1", cwd=str(project), prompt="go")
+    assert live_entries(context(hook(root, "claude", "UserPromptSubmit", **prompt)))
+    assert not live_entries(context(hook(root, "claude", "UserPromptSubmit", turn_id="t2", **prompt)))
+    again = context(hook(root, "claude", "SessionStart", session_id="claude-1", cwd=str(project), source="compact"))
+    assert live_entries(again)[0]["files"] == ["api.py"]
+
+
+def test_sessions_cut_by_the_budget_are_offered_next_time(history):
+    from agam import activity
+    root, project, _ = history
+    for index in range(6):
+        claude_edit(root, project, f"module_{index}.py", session=f"claude-{index}")
+    seen = set()
+    for turn in range(6):
+        text = activity.context_for(root, agent="codex", session_id="cx", cwd=str(project), prompt="p", limit_bytes=700)
+        seen.update(entry["session_id"] for entry in live_entries(text))
+    assert seen == {f"claude-{index}" for index in range(6)}
+
+
+def test_one_long_entry_does_not_blank_the_packet(history):
+    root, project, _ = history
+    deep = "/".join(["very_long_package_directory_name"] * 10)
+    codex_patch(root, project, *[f"{deep}/File{index}.java" for index in range(6)], session="java")
+    claude_edit(root, project, "small.py")
+    entries = live_entries(context(hook(root, "claude", "SessionStart", session_id="reader", cwd=str(project))))
+    by_session = {entry["session_id"]: entry for entry in entries}
+    assert by_session["claude-1"]["files"] == ["small.py"]
+    assert by_session["java"]["more_files"] >= 1
 
 
 def test_paths_outside_every_source_are_dropped(history, tmp_path):
     root, project, _ = history
     outside = tmp_path / "elsewhere" / "secret.py"
-    hook(root, "claude", "PreToolUse", session_id="claude-1", cwd=str(project),
-         tool_name="Write", tool_input={"file_path": str(outside), "content": "x"})
+    edit(root, "claude", project, "claude-1", "Write", {"file_path": str(outside), "content": "x"})
     codex_patch(root, project, "../elsewhere/other.py")
     assert "Agam live activity" not in context(hook(root, "codex", "SessionStart", session_id="c2", cwd=str(project)))
     assert "Agam live activity" not in context(hook(root, "claude", "SessionStart", session_id="c3", cwd=str(project)))
@@ -102,8 +150,7 @@ def test_paths_outside_every_source_are_dropped(history, tmp_path):
 def test_nested_restricted_source_never_leaks_through_broader_one(history, nested):
     root = history[0]
     # Claude works from the shared root but edits a file owned by the claude-only nested source.
-    hook(root, "claude", "PreToolUse", session_id="claude-1", cwd=str(nested),
-         tool_name="Edit", tool_input={"file_path": str(nested / "private" / "x" / "plan.md")})
+    edit(root, "claude", nested, "claude-1", "Edit", {"file_path": str(nested / "private" / "x" / "plan.md")})
     # Codex may not write the nested source, so its patch there is dropped too.
     codex_patch(root, nested, "private/x/codex.md")
     codex_view = context(hook(root, "codex", "SessionStart", session_id="c2", cwd=str(nested)))
@@ -167,10 +214,21 @@ def test_broken_store_never_blocks_an_edit(history):
     assert codex_patch(root, project, "a.py") == {}
 
 
+def test_broken_reader_store_does_not_stop_recording_for_others(history, nested):
+    root = history[0]
+    # Claude reads "solo"; break that store. Claude's edits must still reach the healthy "team" store.
+    store = root / "authorized" / "solo" / "activity.sqlite"
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"not a database" * 100)
+    edit(root, "claude", nested, "claude-1", "Edit", {"file_path": str(nested / "other" / "a.py")})
+    assert live_entries(context(hook(root, "codex", "SessionStart", session_id="cx", cwd=str(nested))))[0]["files"] == ["other/a.py"]
+
+
 def test_cursor_and_non_edit_tools_are_ignored(history):
     root, project, _ = history
-    assert hook(root, "cursor", "PreToolUse", session_id="k", cwd=str(project),
-                tool_name="Edit", tool_input={"file_path": str(project / "a.py")}) == {}
+    for event in ("PreToolUse", "PostToolUse"):
+        assert hook(root, "cursor", event, session_id="k", cwd=str(project),
+                    tool_name="Edit", tool_input={"file_path": str(project / "a.py")}) == {}
     assert hook(root, "claude", "PreToolUse", session_id="k", cwd=str(project),
                 tool_name="Bash", tool_input={"command": "rm -rf build"}) == {}
     assert not (root / "authorized" / "shared" / "activity.sqlite").exists()
@@ -199,8 +257,12 @@ def test_installed_hooks_share_traces_across_agents(history, tmp_path):
                                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), check=True)
         return json.loads(result.stdout)
 
-    run(codex_block, {"hook_event_name": "PreToolUse", "session_id": "cx", "cwd": str(project), "tool_name": "apply_patch",
-                      "tool_input": {"command": "*** Begin Patch\n*** Update File: api.py\n*** End Patch\n"}})
+    patch = {"session_id": "cx", "cwd": str(project), "tool_name": "apply_patch",
+             "tool_input": {"command": "*** Begin Patch\n*** Update File: api.py\n*** End Patch\n"}}
+    [codex_post] = codex_cfg["hooks"]["PostToolUse"]
+    assert codex_post["matcher"] == "apply_patch"
+    assert run(codex_block, dict(patch, hook_event_name="PreToolUse")) == {}
+    assert run(codex_post, dict(patch, hook_event_name="PostToolUse", tool_response={})) == {}
     [prompt_block] = claude_cfg["hooks"]["UserPromptSubmit"]
     out = run(prompt_block, {"hook_event_name": "UserPromptSubmit", "session_id": "cl", "prompt_id": "p1",
                              "cwd": str(project), "prompt": "what changed?"})

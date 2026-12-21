@@ -213,8 +213,12 @@ def overlap_for(root, *, agent, session_id, cwd, paths, limit_bytes=1024):
     return packet
 
 
-def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536):
-    """Other sessions' recent edits in the current source, once per change."""
+def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536, fresh=False):
+    """Other sessions' recent edits in the current source, once per change.
+
+    ``fresh`` ignores what this session was already shown: a SessionStart after
+    compaction, resume, clear or fork starts from a context that lost the packet.
+    """
     policy = conversations.load_policy(root)
     if policy is None or agent not in conversations.AGENTS or not _valid_session(session_id):
         return ""
@@ -232,7 +236,7 @@ def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536)
         shown = connection.execute(
             "SELECT through FROM shown WHERE agent=? AND session_id=? AND source_id=?", (agent, session_id, source)
         ).fetchone()
-        through = shown[0] if shown else 0
+        through = shown[0] if shown and not fresh else 0
         latest = connection.execute(
             "SELECT COALESCE(MAX(seq),0) FROM traces WHERE source_id=? AND NOT (session_id=? AND source_agent=?)",
             (source, session_id, agent),
@@ -241,30 +245,45 @@ def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536)
             connection.commit()
             return ""
         changed = connection.execute(
-            "SELECT source_agent,session_id,MAX(seq) AS seq,MAX(recorded_at) AS at FROM traces "
+            # Oldest unseen first: when the budget cuts the packet, the next one starts at the first
+            # session left out, so every session is shown in turn instead of the newest starving the rest.
+            "SELECT source_agent,session_id,MIN(seq) AS first,MAX(seq) AS seq,MAX(recorded_at) AS at FROM traces "
             "WHERE source_id=? AND seq>? AND NOT (session_id=? AND source_agent=?) "
-            "GROUP BY source_agent,session_id ORDER BY seq DESC",
+            "GROUP BY source_agent,session_id ORDER BY first",
             (source, through, session_id, agent),
         ).fetchall()
         packet = _HEADER.format(hours=int(TTL.total_seconds() // 3600))
-        emitted = 0
-        for row in changed:
+        emitted, skipped = 0, []
+        for index, row in enumerate(changed):
+            # Each remaining session gets an equal share of the remaining bytes, so one session
+            # with long paths cannot crowd the others out.
+            remaining = limit_bytes - len(packet.encode("utf-8"))
+            share = remaining // (len(changed) - index)
             files = [item[0] for item in connection.execute(
                 "SELECT path,MAX(seq) AS seq FROM traces WHERE source_id=? AND source_agent=? AND session_id=? "
                 "GROUP BY path ORDER BY seq DESC", (source, row["source_agent"], row["session_id"]))]
-            entry = {"source": source, "source_agent": row["source_agent"], "session_id": row["session_id"],
-                     "last_edit_at": row["at"], "minutes_ago": _minutes_ago(row["at"]),
-                     "files": files[:MAX_FILES_PER_SESSION]}
-            if len(files) > MAX_FILES_PER_SESSION:
-                entry["more_files"] = len(files) - MAX_FILES_PER_SESSION
-            line = json.dumps(entry, ensure_ascii=False) + "\n"
-            if len((packet + line).encode("utf-8")) > limit_bytes:
-                break
+            line = None
+            # Drop file names until the entry fits its share (or, with no names left, the whole remainder).
+            for keep in range(min(len(files), MAX_FILES_PER_SESSION), -1, -1):
+                entry = {"source": source, "source_agent": row["source_agent"], "session_id": row["session_id"],
+                         "last_edit_at": row["at"], "minutes_ago": _minutes_ago(row["at"]), "files": files[:keep]}
+                if len(files) > keep:
+                    entry["more_files"] = len(files) - keep
+                candidate = json.dumps(entry, ensure_ascii=False) + "\n"
+                size = len(candidate.encode("utf-8"))
+                if size <= share or (keep == 0 and size <= remaining):
+                    line = candidate
+                    break
+            if line is None:
+                skipped.append(row["first"])
+                continue
             packet += line
             emitted += 1
         if not emitted or conversations.load_policy(root) != policy:
             connection.rollback()
             return ""
+        # A session left out for lack of room stays unseen, so it is offered again next time.
+        latest = min(skipped) - 1 if skipped else latest
         connection.execute(
             "INSERT INTO shown(agent,session_id,source_id,through) VALUES(?,?,?,?) "
             "ON CONFLICT(agent,session_id,source_id) DO UPDATE SET through=excluded.through",

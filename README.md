@@ -266,9 +266,11 @@ Once wired:
 - **Live activity traces (Claude Code and Codex).** Edit hooks record which
   files each session touches. Agents call nothing. Other sessions in the same
   source get a short "who edited what" packet at session start and on a
-  prompt, but only when something changed since they last saw it. In Claude
-  Code, editing a file that another session changed more recently adds a
-  one-line overlap note. The hook never blocks an edit.
+  prompt, but only when something changed since they last saw it. Before an
+  edit, a file that another session changed more recently gets a one-line
+  overlap note. A trace is recorded only after the edit runs (PostToolUse), so
+  an edit that a permission prompt or another hook stops is never announced.
+  The hook never blocks an edit.
   - Each trace belongs to the source that owns the *file*, not the session's
     working directory. A path under a source the agent may not write is
     dropped. Readers see only the sources in their profile.
