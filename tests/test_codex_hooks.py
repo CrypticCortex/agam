@@ -49,6 +49,12 @@ def _snapshots(data_home: Path):
     return list((data_home / "transcripts" / "codex").glob("*.jsonl"))
 
 
+def _pending(data_home: Path):
+    entries = list((data_home / "queue").glob("*.json"))
+    assert len(entries) == 1
+    return entries[0]
+
+
 def _load_hook_module():
     spec = importlib.util.spec_from_file_location("agam_test_codex_stop", HOOK)
     assert spec is not None and spec.loader is not None
@@ -72,7 +78,7 @@ def test_stop_normalizes_and_enqueues_codex_session(tmp_path, tools_dir):
     )
 
     assert result.returncode == 0, result.stderr
-    queue_file = data_home / "queue" / "codex-session-1.json"
+    queue_file = _pending(data_home)
     assert queue_file.is_file()
 
     entry = json.loads(queue_file.read_text())
@@ -122,7 +128,7 @@ def test_stop_keeps_claimed_snapshot_immutable_across_generations(tmp_path, tool
 
     first = _run(payload, data_home=data_home, tools_dir=tools_dir)
     assert first.returncode == 0, first.stderr
-    pending = data_home / "queue" / "same-session.json"
+    pending = _pending(data_home)
     first_entry = json.loads(pending.read_text())
     first_snapshot = Path(first_entry["transcript_path"])
     first_contents = first_snapshot.read_bytes()
@@ -181,7 +187,7 @@ def test_stop_bounds_repeated_superseded_snapshots(tmp_path, tools_dir):
         result = _run(payload, data_home=data_home, tools_dir=tools_dir)
         assert result.returncode == 0, result.stderr
 
-    pending = json.loads((data_home / "queue" / "long-session.json").read_text())
+    pending = json.loads(_pending(data_home).read_text())
     snapshots = _snapshots(data_home)
     assert len(snapshots) == 3  # pending generation + two recent predecessors
     assert Path(pending["transcript_path"]) in snapshots
@@ -204,7 +210,7 @@ def test_stop_retires_old_completed_snapshot_links_but_keeps_audit_rows(
     for generation in range(5):
         result = _run(payload, data_home=data_home, tools_dir=tools_dir)
         assert result.returncode == 0, result.stderr
-        pending = data_home / "queue" / "completed-session.json"
+        pending = _pending(data_home)
         entry = json.loads(pending.read_text())
         if generation == 0:
             first_snapshot = Path(entry["transcript_path"])
@@ -313,7 +319,7 @@ def test_overlapping_stop_skips_before_creating_unreferenced_generation(
 
     assert result.returncode == 0
     assert _snapshots(data_home) == []
-    assert not (data_home / "queue" / "concurrent.json").exists()
+    assert list((data_home / "queue").glob("*.json")) == []
 
 
 def test_stop_skips_trivial_rollout(tmp_path, tools_dir):

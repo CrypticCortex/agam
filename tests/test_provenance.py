@@ -16,21 +16,21 @@ GRAPH_UPDATE = REPO / "src" / "agam" / "hooks" / "graph_update.py"
 def test_pending_queue_includes_agent(tmp_path):
     from agam.tools import pending_queue as pq
 
-    q = tmp_path / "q.jsonl"
-    pq.replace_for_session(
+    q = tmp_path / "queue"
+    target = pq.enqueue_file(
         q, session_id="s", transcript_path="/t.jsonl", cwd="/w",
         context="cursor", agent="cursor",
     )
-    entry = json.loads(q.read_text().strip())
+    entry = json.loads(target.read_text().strip())
     assert entry["agent"] == "cursor"
 
 
 def test_pending_queue_default_agent(tmp_path):
     from agam.tools import pending_queue as pq
 
-    q = tmp_path / "q.jsonl"
-    pq.enqueue(q, session_id="s", transcript_path="/t", cwd="/w", context="host")
-    entry = json.loads(q.read_text().strip())
+    q = tmp_path / "queue"
+    target = pq.enqueue_file(q, session_id="s", transcript_path="/t", cwd="/w", context="host")
+    entry = json.loads(target.read_text().strip())
     assert entry["agent"] == "unknown"
 
 
@@ -42,7 +42,7 @@ def test_enqueue_file_writes_per_session(tmp_path):
         qdir, session_id="abc-123", transcript_path="/t.jsonl", cwd="/w",
         context="cursor", agent="cursor",
     )
-    assert target == qdir / "abc-123.json"
+    assert target.parent == qdir and target.suffix == ".json"
     entry = json.loads(target.read_text().strip())
     assert entry["agent"] == "cursor"
     assert entry["session_id"] == "abc-123"
@@ -181,3 +181,15 @@ def test_graph_update_stamps_source_agent(tmp_path):
     ).fetchall()
     conn.close()
     assert any(name == "myproj" and val == "cursor" for name, val in rows), rows
+
+
+
+def test_updated_lesson_refreshes_search_terms(tmp_path):
+    from agam.tools import apply_proposals as ap
+    kg = tmp_path / "graph.db"
+    _make_full_kg(kg)
+    ap._write_lesson_entities(kg, [{"title": "Stable lesson", "body": "outdatedsentinel"}], "lesson", "claude", "2026-09-05")
+    ap._write_lesson_entities(kg, [{"title": "Stable lesson", "body": "correctedsentinel"}], "lesson", "claude", "2026-09-05")
+    with sqlite3.connect(kg) as connection:
+        assert connection.execute("SELECT name FROM entities_fts WHERE entities_fts MATCH 'correctedsentinel'").fetchall()
+        assert not connection.execute("SELECT name FROM entities_fts WHERE entities_fts MATCH 'outdatedsentinel'").fetchall()

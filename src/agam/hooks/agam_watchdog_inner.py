@@ -752,7 +752,7 @@ def main() -> int:
         if is_codex:
             work_log_details["structured_output_ok"] = codex_output_ok
         log(sid, "work-log-done", **work_log_details)
-        if has_body:
+        if has_body and r.returncode == 0 and codex_output_ok:
             appended = _append_work_log(wlog_out, project, today, now, sid, mode=cutoff_mode)
             if appended:
                 _record_work_log_written(sid, transcript)
@@ -774,7 +774,8 @@ def main() -> int:
     # burn the timeout budget on tool reads. Continuation runs preserve a
     # sliding window of pre-cutoff context alongside the delta so cross-turn
     # lesson linkage survives.
-    sliced_path, window_n, delta_n = _slice_transcript_for_sonnet(transcript, since_iso, sid)
+    sync_since_iso, _ = _compute_cutoff(sid, processed_path=PROCESSED, work_log_path=PROCESSED)
+    sliced_path, window_n, delta_n = _slice_transcript_for_sonnet(transcript, sync_since_iso, sid)
     if sliced_path != transcript:
         try:
             orig_size = os.path.getsize(transcript)
@@ -829,6 +830,7 @@ def main() -> int:
         if is_codex:
             sync_details["structured_output_ok"] = codex_output_ok
         log(sid, "agam-sync-done", **sync_details)
+        # Exit 0 with no proposals file is a clean "nothing to propose".
         sync_ok = r.returncode == 0 and codex_output_ok
     except subprocess.TimeoutExpired:
         log(sid, "agam-sync-timeout")
@@ -842,15 +844,24 @@ def main() -> int:
 
     # Step d: apply (only if sonnet actually wrote proposals; mkstemp pre-creates
     # an empty file, so gate on size).
+    apply_ok = False
+    # True only when the applier ran and exited 0 on real proposals, as distinct
+    # from apply_ok=True for "nothing to apply".
+    proposals_applied = False
     try:
-        if proposals_path.exists() and proposals_path.stat().st_size > 0:
+        if sync_ok and proposals_path.exists() and proposals_path.stat().st_size > 0:
             applier = TOOLS / "apply_proposals.py"
             r = subprocess.run(
                 [str(applier), str(proposals_path)],
                 timeout=30, capture_output=True, text=True,
                 env=dict(os.environ, AGAM_SOURCE_AGENT=agent),
             )
+            apply_ok = r.returncode == 0
+            proposals_applied = apply_ok
             log(sid, "apply-done", rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip())
+        elif sync_ok:
+            log(sid, "apply-skip", reason="no-proposals")
+            apply_ok = True
     finally:
         proposals_path.unlink(missing_ok=True)
 
@@ -860,15 +871,16 @@ def main() -> int:
         subprocess.Popen([str(lint), "--quick"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log(sid, "lint-fired")
 
-    # Graph enrichment is the floor: if it succeeded, the session is processed
-    # even when the LLM layer (work-log / agam-sync) could not run (e.g. host
-    # claude -p without file-write tools). The LLM layer is best-effort on top.
-    if graph_update_ok or (work_log_ok and sync_ok):
+    # Inventory discovery does not prove proposals were applied.
+    # Applying is not idempotent: once proposals are applied, a retry would
+    # duplicate them, so a failed work log alone (logged as work_log_ok=False)
+    # does not make the attempt partial. With nothing applied, a retry is safe.
+    if sync_ok and apply_ok and (work_log_ok or proposals_applied):
         log(sid, "done", graph_update_ok=graph_update_ok,
-            work_log_ok=work_log_ok, sync_ok=sync_ok)
+            work_log_ok=work_log_ok, sync_ok=sync_ok, apply_ok=apply_ok)
         return 0
     log(sid, "partial", graph_update_ok=graph_update_ok,
-        work_log_ok=work_log_ok, sync_ok=sync_ok)
+        work_log_ok=work_log_ok, sync_ok=sync_ok, apply_ok=apply_ok)
     return 1
 
 

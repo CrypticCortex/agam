@@ -268,3 +268,17 @@ def test_queue_path_independent_of_sessions_dir(tmp_path):
     assert r.returncode == 0, r.stderr
     assert _queue_entries(agam_home)
     _assert_real_untouched(snapshots)
+
+
+def test_enqueue_oserror_fails_soft_without_traceback(hook_env, tmp_path):
+    env, sessions, agam_home, snapshots = hook_env
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (agam_home / "queue").symlink_to(elsewhere, target_is_directory=True)
+    _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-unsafe")
+    r = _run_hook(env, {"session_id": "s-unsafe", "cwd": "/Users/test/coding/foo"}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert "Traceback" not in r.stderr
+    assert "session-close-hook: enqueue failed" in r.stderr
+    assert list(elsewhere.iterdir()) == []
+    _assert_real_untouched(snapshots)

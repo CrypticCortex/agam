@@ -5,6 +5,7 @@ All tests operate on tempdir-backed identity files. The real files at
 """
 
 import pathlib
+import pytest
 import sys
 import tempfile
 
@@ -65,8 +66,8 @@ def test_applies_thisai_project_bullet():
         assert "- 2026-04-10: Earlier note." in text
 
 
-def test_creates_memory_file():
-    with tempfile.TemporaryDirectory() as d:
+def test_creates_memory_file(tmp_path):
+    with tempfile.TemporaryDirectory(dir=tmp_path) as d:
         paths = _seed_agam(pathlib.Path(d))
         props = {
             "memory": [{
@@ -367,3 +368,58 @@ def test_apply_obsolete_silently_skips_missing_entity(tmp_path):
         today="2026-05-20",
     )
     assert applied["obsoleted"] == 0
+
+
+@pytest.mark.parametrize("filename", ["../escape.md", "ABSOLUTE", "sub/file.md", "..\\escape.md", "", None, ["name.md"], "file.txt"])
+def test_memory_destination_rejects_unsafe_names_before_writing(tmp_path, filename):
+    directory = tmp_path / "memory"
+    if filename == 'ABSOLUTE': filename = str(tmp_path / 'absolute.md')
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(directory, filename, "feedback", "description", "body")
+    assert not directory.exists()
+
+
+def test_memory_destination_rejects_symlink_file_and_directory(tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("preserve")
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    (directory / "feedback.md").symlink_to(outside)
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(directory, "feedback.md", "feedback", "description", "body")
+    assert outside.read_text() == "preserve"
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(mod.ApplyError):
+        mod._write_memory_file(alias, "other.md", "feedback", "description", "body")
+    assert not (directory / "other.md").exists()
+
+
+def test_memory_destination_allows_symlinked_ancestor_above_memory_dir(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    target = mod._write_memory_file(tmp_path / "link" / "memory", "feedback.md", "feedback", "description", "body")
+    assert (tmp_path / "real" / "memory" / "feedback.md").read_text().endswith("body\n")
+    assert target.name == "feedback.md"
+
+
+def test_one_invalid_memory_filename_is_reported_and_the_rest_still_apply(tmp_path):
+    paths = _seed_agam(tmp_path)
+    proposals = {
+        "memory": [
+            {"filename": "good_one.md", "type": "feedback", "description": "d", "content": "c"},
+            {"filename": "feedback/sub dir.md", "type": "feedback", "description": "d", "content": "c"},
+            {"filename": "also_good.md", "type": "feedback", "description": "d", "content": "c"},
+        ],
+        "lesson": [{"title": "L", "body": "[lesson] **Kept-lesson.** body"}],
+    }
+    applied = mod.apply_proposals(
+        proposals,
+        agam_md=paths["agam"], thisai_md=paths["thisai"],
+        suvadu_md=paths["suvadu"], memory_dir=paths["memdir"],
+        today="2026-05-20",
+    )
+    assert applied["memory"] == 2 and applied["lessons"] == 1
+    assert applied["errors"] == ["memory 'feedback/sub dir.md': invalid memory filename"]
+    assert sorted(p.name for p in paths["memdir"].rglob("*")) == ["also_good.md", "good_one.md"]
+    assert "Kept-lesson" in paths["agam"].read_text()

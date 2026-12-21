@@ -172,7 +172,7 @@ def test_lint_detects_decision_without_rationale(lint_env):
 def test_lint_does_not_touch_real_agam_dir(lint_env):
     """Regression: confirm no write to ~/.claude/agam when AGAM_HOME is redirected."""
     env, home, _kg, _wl = lint_env
-    real_agam_dir = pathlib.Path.home() / ".claude" / "agam"
+    real_agam_dir = REAL_AGAM_MD.parent
     # Snapshot mtime of every existing file under real AGAM_HOME
     before = {}
     if real_agam_dir.exists():

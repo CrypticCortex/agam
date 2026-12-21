@@ -131,23 +131,7 @@ def merge_hooks(
     existing_settings: dict[str, Any],
     new_hooks: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
-    """Fold ``new_hooks`` into ``existing_settings['hooks']``.
-
-    Parameters
-    ----------
-    existing_settings
-        Parsed settings.json. Not mutated.
-    new_hooks
-        Mapping of event name -> list of hook entries (either nested
-        Claude Code blocks or simplified ``{"command": ...}`` dicts).
-
-    Returns
-    -------
-    dict
-        A deep-copied settings dict with hooks merged. Non-hook keys are
-        preserved verbatim. Dedup is matcher-aware: the same command under
-        a different matcher counts as a distinct hook and is appended.
-    """
+    """Merge commands by event and matcher, preserving user settings."""
     result = copy.deepcopy(existing_settings)
     hooks_section = result.setdefault("hooks", {})
     if not isinstance(hooks_section, dict):
@@ -228,36 +212,13 @@ _AGAM_HOOKS: tuple[tuple[str, str, str], ...] = (
 
 
 def _guarded(script: Path) -> str:
-    """Wrap a hook script path so a missing file is a silent no-op.
-
-    Without this, a registered command that points at an absent script
-    errors on *every* matching event -- e.g. when a devcontainer inherits
-    the host's settings.json but not the host's ``~/.claude/hooks`` (agam
-    is host-only by design; the absolute host path simply doesn't exist
-    inside the container). The guard short-circuits to exit 0 in that case.
-
-    ``exec`` (not a plain call) is deliberate: when the script *is*
-    present it replaces the shell, so its real exit code propagates and
-    blocking hooks (PreToolUse) still block. The trailing ``|| true`` only
-    runs when ``exec`` was never reached -- i.e. the file is absent.
-
-    The path is run through ``shlex.quote`` so a path containing shell
-    metacharacters (``$VAR``, ``$(...)``, spaces) can't be expanded or
-    word-split by the shell that runs the hook.
-    """
+    """Skip absent scripts; exec preserves the exit code of blocking hooks."""
     p = shlex.quote(str(script))
     return f"[ -x {p} ] && exec {p} || true"
 
 
 def _agam_hook_entries(hooks_dir: Path) -> dict[str, list[dict[str, Any]]]:
-    """Return the canonical Agam hook registration map.
-
-    ``hooks_dir`` is the directory where the installer wrote the Agam
-    hook scripts (typically ``~/.claude/hooks``). Commands use absolute
-    host paths wrapped in an existence guard (see ``_guarded``) so a
-    partial install or a container that lacks the scripts degrades to a
-    no-op instead of erroring on every prompt.
-    """
+    """Canonical hook entries with quoted absolute paths."""
     hooks_dir = Path(hooks_dir)
     entries: dict[str, list[dict[str, Any]]] = {}
     for event, filename, matcher in _AGAM_HOOKS:
@@ -268,15 +229,7 @@ def _agam_hook_entries(hooks_dir: Path) -> dict[str, list[dict[str, Any]]]:
 
 
 def _legacy_agam_commands(hooks_dir: Path) -> set[str]:
-    """Bare (unguarded) command strings written by pre-guard installs.
-
-    Earlier versions registered each hook as the raw absolute script path.
-    Those entries error on every event when the file is absent (e.g. a
-    devcontainer that inherited the host settings.json). We strip them on
-    re-merge so the guarded form supersedes them instead of sitting beside
-    a still-broken duplicate. Derived from the same ``_AGAM_HOOKS`` source
-    as the live map, so the two can't drift.
-    """
+    """Bare commands from old installs, replaced by guarded commands during merge."""
     hooks_dir = Path(hooks_dir)
     return {str(hooks_dir / filename) for _event, filename, _matcher in _AGAM_HOOKS}
 

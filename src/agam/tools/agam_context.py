@@ -572,6 +572,16 @@ def main():
         sys.exit(1)
 
     cmd = sys.argv[1]
+    if cmd == 'history':
+        try:
+            from agam.history_cli import main as history_main
+        except ImportError:
+            # Installed standalone copy: the continuity modules are not shipped
+            # next to this tool, so history lives in the package CLI only.
+            print("agam_context.py history: the agam package is not importable here; "
+                  "use `agam history` instead.", file=sys.stderr)
+            sys.exit(1)
+        raise SystemExit(history_main(sys.argv[2:]))
 
     if cmd == "boot":
         cmd_boot()
