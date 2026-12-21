@@ -12,6 +12,8 @@ substantive completed sessions back into the graph in the background.
 - Claude Code and Codex use `UserPromptSubmit` hooks for prompt-specific recall. Cursor receives a refreshed always-on rule digest.
 - Agent stop/session-end hooks enqueue substantive work for a launchd-managed watchdog, with `source-agent` provenance preserved.
 - `agam bootstrap` can seed the graph from existing Claude Code transcripts in `~/.claude/projects/`.
+- Opt-in conversation continuity (`agam history wire`) gives a new session the recent turns of earlier sessions in the same project, across agents.
+- With continuity wired, live activity traces tell Claude Code and Codex sessions which files other sessions are editing, with no tool call from the agent. See [Conversation continuity and live activity](#conversation-continuity-and-live-activity-opt-in).
 
 No provider API key is required by Agam. Background enrichment reuses the
 authentication of an installed agent CLI. Claude Code remains the current
@@ -276,6 +278,9 @@ Once wired:
     dropped. Readers see only the sources in their profile.
   - Only relative paths are stored, never file content. Traces expire after
     two hours, and a policy change discards them.
+  - The packet is capped at 1536 bytes. Sessions that do not fit are shown on
+    the next prompt, oldest first. A broken store for one profile does not
+    stop traces from reaching the others.
   - Cursor does not record or receive traces yet, because its hook injection
     is unreliable (see `cursor_stop.py`).
   - Only edit tools leave traces (Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit`,
@@ -408,16 +413,29 @@ agam/
     bootstrap.py          -- scan, extract (Haiku), reconcile (Sonnet), durable state.
     agents/               -- Claude, Cursor, and Codex installation adapters.
     *_hooks_merger.py     -- non-destructive per-agent hook config merging.
+    conversations.py      -- policy-bound conversation capture and authorized history views.
+    continuity.py         -- quoted history packet for a new session or prompt.
+    activity.py           -- live activity traces (who edited which file) under the same policy.
+    continuity_install.py -- `agam history wire`: per-agent continuity and activity hooks.
     tools/                -- shared graph, queue, context, and maintenance helpers.
     hooks/                -- PreToolUse / PostToolUse / Stop / UserPromptSubmit hook scripts.
   templates/              -- AGAM.md / THISAI.md / MUGAM.md / plist / CLAUDE.md snippet.
   prompts/                -- Bootstrap prompt templates (work-log, agam-sync).
   knowledge/
     graph-schema.sql      -- SQLite + FTS5 schema applied on first run.
+  docs/research/          -- agent-memory landscape research behind the roadmap.
+  tasks.md                -- ranked roadmap of memory and collaboration work.
   tests/                  -- pytest suite.
   scripts/
     test-container.sh     -- end-to-end container-mode smoke test.
 ```
+
+## Roadmap
+
+[tasks.md](tasks.md) ranks the next memory and collaboration work. The ranking
+favours features that work for at least two agents and need no agent
+cooperation. The evidence is in
+[docs/research/2026-12-21-agent-memory-landscape.md](docs/research/2026-12-21-agent-memory-landscape.md).
 
 ## License
 

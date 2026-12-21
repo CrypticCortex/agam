@@ -291,3 +291,30 @@ def test_large_prompt_payload_still_reports_unavailable(history):
     result = subprocess.run([sys.executable, "-I", conversation_capture.__file__, "--agent", "claude", "--history-root", str(root)],
                             input=json.dumps(payload), text=True, capture_output=True, check=True)
     assert "unavailable" in json.loads(result.stdout)["systemMessage"]
+
+
+def test_many_sessions_never_exceed_the_packet_limit(history):
+    from agam import activity
+    root, project, _ = history
+    for index in range(30):
+        claude_edit(root, project, f"a{index}.py", session=f"claude-{index}")
+    seen = set()
+    for _ in range(10):
+        text = activity.context_for(root, agent="codex", session_id="cx", cwd=str(project), prompt="p")
+        assert len(text.encode("utf-8")) <= 1536
+        seen.update(entry["session_id"] for entry in live_entries(text))
+    assert seen == {f"claude-{index}" for index in range(30)}
+
+
+def test_broken_first_view_does_not_stop_later_views(history, nested):
+    root = history[0]
+    config = json.loads((root / "config.json").read_text())
+    # "solo" comes before "team" in the policy, and its store is broken.
+    config["profiles"] = {"solo": config["profiles"]["solo"], "team": config["profiles"]["team"]}
+    assert list(config["profiles"]) == ["solo", "team"]
+    (root / "config.json").write_text(json.dumps(config))
+    store = root / "authorized" / "solo" / "activity.sqlite"
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"not a database" * 100)
+    edit(root, "claude", nested, "claude-1", "Edit", {"file_path": str(nested / "other" / "a.py")})
+    assert live_entries(context(hook(root, "codex", "SessionStart", session_id="cx", cwd=str(nested))))[0]["files"] == ["other/a.py"]

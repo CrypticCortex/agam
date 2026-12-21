@@ -148,7 +148,11 @@ def record_edits(root, *, agent, session_id, cwd, paths):
         rows = [(source, relative) for source, relative in resolved if source in profile["sources"]]
         if not rows:
             continue
-        connection = _connect(_store(root, name, create=True), digest)
+        # A broken or locked view must not cost the other views this trace.
+        try:
+            connection = _connect(_store(root, name, create=True), digest)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
         try:
             connection.executemany(
                 "INSERT INTO traces(source_id,source_agent,session_id,path,recorded_at) VALUES(?,?,?,?,?)",
@@ -157,6 +161,8 @@ def record_edits(root, *, agent, session_id, cwd, paths):
             if conversations.load_policy(root) != policy:
                 raise ValueError("activity_policy_changed")
             connection.commit()
+        except sqlite3.Error:
+            continue
         finally:
             connection.close()
     return resolved
@@ -274,7 +280,8 @@ def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536,
                     entry["more_files"] = len(files) - keep
                 candidate = json.dumps(entry, ensure_ascii=False) + "\n"
                 size = len(candidate.encode("utf-8"))
-                if size <= share or (keep == 1 and size <= remaining):
+                # The packet limit is absolute; the share only decides how many names a session keeps.
+                if size <= remaining and (size <= share or keep == 1):
                     line = candidate
                     break
             if line is None:
