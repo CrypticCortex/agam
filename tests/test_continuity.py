@@ -137,3 +137,30 @@ def test_broader_source_is_not_recalled_inside_a_nested_source_the_reader_lacks(
     assert context(history, cwd=inside, prompt="what next") == ""
     assert "nested-claude-sentinel" in context(history, agent="claude", cwd=inside, prompt="")
     assert "broad-codex-sentinel" in context(history, cwd=str(nested / "other"), prompt="")
+
+
+def tied_policy(history, tmp_path, readable):
+    """A broad codex source with two claude sources tied on the same nested root; codex reads `readable`."""
+    root, _, policy = history
+    (tmp_path / "p" / "priv").mkdir(parents=True)
+    policy["sources"] = {
+        "shared": {"root": str(tmp_path / "p"), "writers": ["codex"]},
+        "pa": {"root": str(tmp_path / "p" / "priv"), "writers": ["claude"]},
+        "pb": {"root": str(tmp_path / "p" / "priv"), "writers": ["claude"]},
+    }
+    policy["profiles"]["shared"]["sources"] = readable
+    (root / "config.json").write_text(json.dumps(policy))
+    return str(tmp_path / "p" / "priv")
+
+
+@pytest.mark.parametrize("readable", [["shared"], ["shared", "pa"], ["pa"]])
+def test_tied_nested_sources_the_reader_does_not_fully_hold_give_no_packet(history, tmp_path, readable):
+    cwd = tied_policy(history, tmp_path, readable)
+    assert context(history, cwd=cwd, prompt="") == ""
+
+
+def test_tied_sources_the_reader_holds_list_only_the_tied_labels(history, tmp_path):
+    cwd = tied_policy(history, tmp_path, ["shared", "pa", "pb"])
+    packet = context(history, cwd=cwd, prompt="")
+    assert packet.startswith("Agam history: project is ambiguous; available authorized labels: ")
+    assert sorted(packet.rstrip(".").rsplit(": ", 1)[1].split(", ")) == ["pa", "pb"]

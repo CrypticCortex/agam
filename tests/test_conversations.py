@@ -167,6 +167,36 @@ def test_equally_specific_sources_are_ambiguous(tmp_path, second_writers):
     assert conversations._source(policy, "codex", str(tmp_path / "x")) is None
 
 
+@pytest.mark.parametrize("source_root", ["//", "//x", "///x"])
+def test_source_root_with_a_doubled_leading_slash_invalidates_the_policy(history, source_root):
+    from agam import conversations
+
+    root, _, config = history
+    config["sources"]["shadow"] = {"root": source_root, "writers": ["codex"]}
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert conversations.load_policy(root) is None
+
+
+def test_filesystem_root_source_covers_every_directory_below_more_specific_ones(history, tmp_path):
+    from agam import conversations
+    from agam.continuity import _project
+    from agam.hooks.conversation_capture import _outside_every_source
+
+    root, project, config = history
+    config["sources"]["everything"] = {"root": "/", "writers": ["codex"]}
+    config["profiles"]["shared"]["sources"].append("everything")
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    policy = conversations.load_policy(root)
+    assert policy is not None
+    outside = str(tmp_path / "unrelated")
+    assert conversations._source(policy, "codex", outside) == "everything"
+    assert conversations._source(policy, "codex", "/") == "everything"
+    assert conversations._source(policy, "codex", str(project / "x")) == "agam"
+    assert _project(policy, "codex", outside, "") == ("everything", [])
+    assert _project(policy, "codex", str(project), "") == ("agam", [])
+    assert not _outside_every_source(policy, outside) and not _outside_every_source(policy, "/")
+
+
 def test_credentials_are_redacted_before_persistence(history):
     from agam import conversations
 

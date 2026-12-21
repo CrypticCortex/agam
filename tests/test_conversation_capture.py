@@ -120,7 +120,7 @@ def test_agent_inside_a_source_it_may_not_write_is_warned(history):
     assert "denied" in response["systemMessage"]
 
 
-def test_agent_denied_by_a_nested_source_is_warned_and_given_no_broader_history(history, nested):
+def test_agent_denied_by_a_nested_source_is_warned_and_given_no_broader_history_when_the_prompt_names_no_source(history, nested):
     run_hook(history, "codex", "UserPromptSubmit", cwd=str(nested / "other"), prompt="broad-codex-sentinel")
     response = run_hook(history, "codex", "UserPromptSubmit", session_id="next-chat", turn_id="turn-2",
                         cwd=str(nested / "private" / "x"), prompt="nested-private-sentinel")

@@ -38,7 +38,9 @@ def _project(policy, agent, cwd, prompt):
     if current is not None:
         return (current, []) if current in names else (None, [])
     # Outside every source with nothing named: no candidates, so no packet at all.
-    return None, [name for _, name in matches if name in names]
+    # A tie names only the tied sources, and none if the reader lacks any of them, as for a nested source it lacks.
+    tied = [name for length, name in matches if length == matches[0][0]]
+    return None, tied if all(name in names for name in tied) else []
 
 
 def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192):

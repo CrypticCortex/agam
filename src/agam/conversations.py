@@ -100,6 +100,9 @@ def load_policy(root):
                 return None
             if not isinstance(source["root"], str) or not os.path.isabs(source["root"]) or os.path.normpath(source["root"]) != source["root"]:
                 return None
+            # normpath keeps a leading "//", which would prefix-match every path and outrank a "/" root.
+            if source["root"].startswith("//"):
+                return None
             if not isinstance(source["writers"], list) or not all(isinstance(agent, str) and agent in AGENTS for agent in source["writers"]):
                 return None
         for name, profile in profiles.items():
