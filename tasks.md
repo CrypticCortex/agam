@@ -33,7 +33,7 @@ Hook reach today (from the code on `main`):
 Already shipped, so not on this list: cross-session conversation continuity for
 all three agents (PR #12). It covers most of "automatic handoff": the next
 session in a source sees the last turns of the previous one. A structured
-handoff (state / next step / open loops) stays a Tier 3 add-on to it. Also shipped: soft `obsolete`, per-entity `source-agent`,
+handoff (state / next step / open loops) is item 7. Also shipped: soft `obsolete`, per-entity `source-agent`,
 command/file/error-triggered lessons, classifier review queue.
 
 ## Tier 1: build now (this PR)
@@ -84,18 +84,24 @@ command/file/error-triggered lessons, classifier review queue.
    to use `agam kg`, but no such subcommand exists (the tool is installed as
    `~/.claude/tools/agam/knowledge_graph.py`). Add the subcommand or fix the
    template.
+7. **Structured handoff keyed by work item.** Distilled state / next step /
+   open loops per *work item*, on top of continuity, each line citing its
+   session id and `event_id` (item 4). Needs a user-confirmed alias map
+   (closed item -> open items) and fork dedup (forked sessions repeat the same
+   prompts). Evidence: [use-case note](docs/research/2026-12-21-use-case-work-item-handoff.md),
+   a weekly status task that read ~100 MB of transcripts for a <5 KB result.
+   Moved up from Tier 3 because it is observed real use, not a guess.
 
 ## Tier 3: later
 
-7. **Open-question queue.** Unresolved questions from one session are matched
+8. **Open-question queue.** Unresolved questions from one session are matched
    (FTS) against later sessions' distillations and the answer is routed back.
-8. **Repo identity by git remote**, not absolute path, so worktrees and clones
-   share memory.
-9. **Decay / forgetting policy** driven by item 5's counters.
-10. **Periodic consolidation pass** with cited evidence (reflection, Letta-style
+9. **Repo identity by git remote**, not absolute path, so worktrees and clones
+   share memory. Not enough alone: the use-case note shows work in a non-git
+   parent folder, where the work item (item 7) is the real key.
+10. **Decay / forgetting policy** driven by item 5's counters.
+11. **Periodic consolidation pass** with cited evidence (reflection, Letta-style
     sleep-time).
-11. **Structured handoff** on top of continuity: distilled state / next step /
-    open loops per source, shown once to the next session.
 12. **Memory eval harness**: knowledge-update and abstention cases modelled on
     LongMemEval, plus coding-specific cases.
 
