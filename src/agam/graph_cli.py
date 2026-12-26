@@ -23,12 +23,18 @@ def _kg_path() -> Path:
     return neutral if neutral.exists() or not legacy.exists() else legacy
 
 
+def _operator_allowed() -> bool:
+    if os.environ.get("AGAM_RECALL_AGENT", "").strip().lower() not in ("", "claude"):
+        print("The operator graph tool is unavailable in scoped recall.", file=sys.stderr)
+        return False
+    return True
+
+
 def graph_command(args: list[str]) -> int:
     """Run the installed standalone graph tool with the operator's selected DB."""
     import subprocess
 
-    if os.environ.get("AGAM_RECALL_AGENT", "").lower() in {"codex", "cursor"}:
-        print("The operator graph tool is unavailable in scoped recall.", file=sys.stderr)
+    if not _operator_allowed():
         return 1
     if not args or args[0] in ("-h", "--help"):
         from .tools.knowledge_graph import __doc__ as usage
@@ -77,6 +83,8 @@ def backfill_source_agent(kg_path: Path, agent: str) -> int:
 
 def _cmd_tag_source(args: argparse.Namespace) -> int:
     """Backfill source-agent provenance on untagged entities."""
+    if not _operator_allowed():
+        return 1
     kg = _kg_path()
     if not kg.exists():
         print(f"[agam tag-source] no KG at {kg}.", file=sys.stderr)
@@ -99,9 +107,15 @@ def _cmd_obsolete(args: argparse.Namespace) -> int:
     from datetime import datetime, timezone
     from agam.tools.knowledge_graph import normalize_name
 
+    if not _operator_allowed():
+        return 1
     kg = _kg_path()
     if not kg.exists():
         print(f"[agam obsolete] no KG at {kg}. Run `agam init` first.", file=sys.stderr)
+        return 1
+
+    if hasattr(args, "replacement") and not normalize_name(args.replacement.strip()):
+        print("Choose a non-empty replacement entity.", file=sys.stderr)
         return 1
 
     # Entities are written through normalize_name() (PascalCase / camelCase /
@@ -198,6 +212,8 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     """
     import sqlite3
 
+    if not _operator_allowed():
+        return 1
     kg = _kg_path()
     if not kg.exists():
         print(f"[agam repair] no KG at {kg}. Nothing to repair.", file=sys.stderr)
@@ -270,6 +286,8 @@ def _cmd_digest(args: argparse.Namespace) -> int:
 
     from agam import paths as agam_paths
 
+    if not _operator_allowed():
+        return 1
     kg = _kg_path()
     print(f"Agam digest (last {since_days} day{'s' if since_days != 1 else ''})")
     print("=" * 60)

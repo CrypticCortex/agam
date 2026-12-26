@@ -275,3 +275,17 @@ def merge_permission_profile(
         select_required=not conflict,
         legacy_sandbox_conflict=conflict,
     )
+
+
+def remove_permission_profiles(config_path: Path, *, dry_run: bool = False) -> bool:
+    """Remove only Agam's marked block. Preserve unrelated TOML byte for byte."""
+    original = _read_regular_config(config_path)
+    remainder, owned = _without_owned_block(original)
+    if not owned:
+        return False
+    parsed = _parse_config(remainder)
+    if parsed.get("default_permissions") in (PERMISSION_PROFILE, LINUX_READER):
+        raise PermissionProfileError("select_another_default_permission_profile_first")
+    if not dry_run:
+        _atomic_write(config_path, remainder)
+    return True

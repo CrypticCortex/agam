@@ -413,6 +413,12 @@ def _copy_scope(
             f"WHERE entity_id IN ({placeholders}) ORDER BY id",
             entity_ids,
         ).fetchall()
+        # The successor is an edge encoded as a property. Only publish its
+        # name when both endpoints were assigned to this same physical store.
+        local_names = {row[1] for row in entities}
+        properties = [
+            row for row in properties if row[2] != "superseded-by" or row[3] in local_names
+        ]
         target.executemany(
             "INSERT INTO properties(id,entity_id,key,value,updated) VALUES(?,?,?,?,?)",
             properties,

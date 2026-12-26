@@ -243,6 +243,15 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         ):
             plan.append(("clean-cursor-hooks", cursor_hooks_path))
     if "codex" in target_set:
+        from .codex_permissions_merger import PermissionProfileError, remove_permission_profiles
+
+        config = codex / "config.toml"
+        try:
+            if remove_permission_profiles(config, dry_run=True):
+                plan.insert(0, ("clean-codex-permissions", config))
+        except PermissionProfileError as error:
+            print(f"[agam uninstall] {error.code}", file=sys.stderr)
+            return 1
         for h in codex_hook_files:
             if h.exists():
                 plan.append(("delete", h))
@@ -282,6 +291,7 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
                 "clean-settings": "remove Agam hook entries from settings.json",
                 "clean-cursor-hooks": "remove Agam hook entries from hooks.json",
                 "clean-codex-hooks": "remove Agam hook entries from hooks.json",
+                "clean-codex-permissions": "remove Agam permission profiles",
             }[action]
             print(f"  {verb}: {p}")
         if args.purge:
@@ -301,7 +311,10 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     errors: list[str] = []
     for action, p in plan:
         try:
-            if action == "move":
+            if action == "clean-codex-permissions":
+                remove_permission_profiles(p)
+                print(f"[agam uninstall] cleaned: {p}")
+            elif action == "move":
                 backup = p.parent / f"{p.name}.uninstalled-{timestamp}"
                 shutil.move(str(p), str(backup))
                 print(f"[agam uninstall] moved: {p} -> {backup}")

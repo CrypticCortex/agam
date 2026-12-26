@@ -269,3 +269,42 @@ def test_linux_reader_preserves_user_profiles_and_rejects_redirects(tmp_path):
     assert not inspect_permission_profile(config, knowledge).configured
     with pytest.raises(PermissionProfileError, match="unsafe_vault_grant"):
         merge_permission_profile(config, knowledge)
+
+
+def test_codex_uninstall_removes_managed_profiles_only(tmp_path, monkeypatch):
+    from agam.cli import main
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / ".codex/config.toml"
+    config.parent.mkdir()
+    original = '# own profile\n[permissions.personal]\nextends = ":workspace"\n'
+    config.write_text(original)
+    knowledge = tmp_path / ".agam/knowledge"
+    knowledge.mkdir(parents=True)
+    retained = tmp_path / ".claude/hooks/graph_recall.py"
+    retained.parent.mkdir(parents=True)
+    retained.touch()
+    codex_hook = config.parent / "hooks/agam/graph_recall.py"
+    codex_hook.parent.mkdir(parents=True)
+    codex_hook.touch()
+    merge_permission_profile(config, knowledge)
+    before = config.read_text()
+    assert main(["uninstall", "--target", "codex"]) == 0
+    assert config.read_text() == before
+    assert main(["uninstall", "--target", "codex", "--confirm"]) == 0
+    assert tomllib.loads(config.read_text()) == tomllib.loads(original)
+    assert config.read_text().startswith(original)
+    assert retained.exists() and knowledge.exists()
+    assert not codex_hook.exists()
+
+
+def test_configured_default_is_preserved_during_uninstall(tmp_path):
+    from agam.codex_permissions_merger import remove_permission_profiles
+
+    config = tmp_path / "config.toml"
+    config.write_text(f'default_permissions = "{PERMISSION_PROFILE}"\n')
+    merge_permission_profile(config, tmp_path / "knowledge")
+    before = config.read_bytes()
+    with pytest.raises(PermissionProfileError, match="select_another_default"):
+        remove_permission_profiles(config)
+    assert config.read_bytes() == before
