@@ -8,10 +8,11 @@ import sqlite3
 from contextlib import closing
 
 if __package__:
-    from . import conversations as store
+    from . import conversations as store, history_view
     from .continuity import _project
 else:
     import conversations as store
+    import history_view
     from continuity import _project
 
 
@@ -68,17 +69,27 @@ def feedback(root, *, agent, cwd, session_id, event_ids, outcome):
     policy = store.load_policy(root)
     if not policy or agent not in policy["agents"]:
         return {"status": "denied"}
-    project, _ = _project(policy, agent, cwd, "")
-    scope = _scope(policy, agent, project)
-    if not scope or store.load_policy(root) != policy:
+    # A prompt can explicitly select project B while the reader works in A.
+    # Resolve each event through the current authorized view, never from cwd.
+    try:
+        with history_view.reader(root, agent, policy) as view:
+            sources = view.cited_sources(event_ids)
+    except (ValueError, OSError, sqlite3.Error):
         return {"status": "denied"}
+    if not sources:
+        return {"status": "no_receipt"}
+    session_key = store._digest(session_id)
+    scopes = {source: _scope(policy, agent, source) for source in set(sources.values())}
     with closing(_open(root, agent)) as db, db:
         db.executemany(
             """UPDATE receipts SET outcome=? WHERE rowid=(
                SELECT rowid FROM receipts WHERE scope=? AND session=? AND event=?
                ORDER BY rowid DESC LIMIT 1)""",
-            ((outcome, scope, store._digest(session_id), event) for event in event_ids),
+            ((outcome, scopes[source], session_key, event) for event, source in sources.items()),
         )
+        if store.load_policy(root) != policy:
+            db.rollback()
+            return {"status": "denied"}
         return {"status": "recorded" if db.total_changes else "no_receipt"}
 
 

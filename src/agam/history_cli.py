@@ -60,10 +60,8 @@ def _run(options, parser):
         except ValueError:
             parser.error("provide --work and single-line fields: handoff --state STATE --next STEP [--open LOOPS], "
                          "decision TEXT, or failure ATTEMPT --reason REASON (max 1024 bytes per field)")
-        # A retry is idempotent, while a changed summary becomes new evidence.
-        turn = "note:" + conversations._digest(conversations.redact(text))
         result = conversations.capture(options.root, agent=options.agent, session_id=options.session,
-                                       turn_id=turn, role="assistant", text=text, cwd=options.cwd)
+                                       turn_id="note", role="assistant", text=text, cwd=options.cwd, note=True)
     elif options.action == "retract":
         result = conversations.retract(options.root, agent=options.agent, session_id=options.session, cwd=options.cwd)
     elif options.action == "metrics":

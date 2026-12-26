@@ -177,3 +177,36 @@ def test_invalid_summaries_never_reach_storage(history, capsys, args):
     with pytest.raises(SystemExit):
         command(history, capsys, *args)
     assert not (history[0] / "private").exists()
+
+
+@pytest.mark.parametrize("kind", ["decision", "handoff"])
+def test_intentional_reversion_is_current_and_retries_are_idempotent(history, capsys, kind):
+    def write(value):
+        fields = [value] if kind == "decision" else ["--state", value, "--next", "verify"]
+        return command(history, capsys, kind, *fields, "--work", "ticket")
+
+    first = write("before")
+    second = write("after")
+    final = write("before")
+    assert final["event_id"] != first["event_id"]
+    assert write("before") == final
+    (note,) = conversations.search(history[0], agent="codex", work="ticket")
+    assert note["supersedes"] == second["event_id"]
+    assert "before" in note["text"] and "after" not in note["text"]
+
+
+def test_citation_respects_prompt_selected_project(history, tmp_path):
+    root, here, policy = history
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    policy["sources"]["elsewhere"] = {"root": str(other), "writers": ["claude"]}
+    policy["profiles"]["shared"]["sources"].append("elsewhere")
+    (root / "config.json").write_text(json.dumps(policy))
+    eid = capture(history, cwd=str(other), text="other project")["event_id"]
+    reader = dict(agent="codex", session_id="session", cwd=str(here))
+    assert eid in context_for(root, prompt="review elsewhere", turn_id="t", **reader)
+    assert recall_receipts.feedback(root, **reader, event_ids=[eid], outcome="ignored")["status"] == "recorded"
+    assert recall_receipts.metrics(root, agent="codex", cwd=str(other))["ignored"] == 1
+    recall_receipts.record_citations(root, **reader, text=f"See {eid}.")
+    assert recall_receipts.metrics(root, agent="codex", cwd=str(other))["used"] == 1
+    assert recall_receipts.metrics(root, agent="codex", cwd=str(here))["injected"] == 0
