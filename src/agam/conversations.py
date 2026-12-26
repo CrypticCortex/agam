@@ -427,7 +427,7 @@ def _record(connection, *, source, agent, session_id, turn_id, role, text, withd
     return cursor.lastrowid, event_id
 
 
-def capture(root, *, agent, session_id, turn_id, role, text, cwd):
+def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False):
     policy = load_policy(root)
     if not isinstance(agent, str) or agent not in AGENTS or policy is None or policy["agents"].get(agent, {}).get("capture") is not True:
         return {"status": "disabled"}
@@ -444,6 +444,8 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd):
         connection.execute("BEGIN IMMEDIATE")
         if _meta(connection, _withdrawal_key(source, agent, session_id), ""):
             return {"status": "withdrawn"}
+        if note:
+            turn_id = work_memory.next_turn(connection, source, agent, session_id, redact(text))
         captured, event_id = _record(connection, source=source, agent=agent, session_id=session_id,
                                      turn_id=turn_id, role=role, text=text)
         if load_policy(root) != policy:

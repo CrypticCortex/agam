@@ -84,3 +84,15 @@ def index_event(db, row):
         "INSERT INTO work_notes(seq,source_id,work,kind,slot,current,previous) VALUES(?,?,?,?,?,1,?)",
         (row["seq"], source, work, kind, slot, prior[1] if prior else row["supersedes"]),
     )
+
+
+def next_turn(db, source, agent, session, redacted):
+    """Deduplicate consecutive CLI retries, but allow an intentional A → B → A."""
+    latest = db.execute(
+        """SELECT event_id,turn_id,source_agent,session_id,text FROM events
+           WHERE source_id=? ORDER BY seq DESC LIMIT 1""", (source,),
+    ).fetchone()
+    if (latest and latest["source_agent"] == agent and latest["session_id"] == session
+            and latest["turn_id"].startswith("note:") and latest["text"] == redacted):
+        return latest["turn_id"]
+    return "note:" + (latest["event_id"] if latest else "initial")

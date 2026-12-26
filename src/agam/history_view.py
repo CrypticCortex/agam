@@ -36,6 +36,15 @@ class HistoryView:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_notes'"
         ).fetchone())
 
+    def cited_sources(self, event_ids):
+        """Map citation IDs to the reader's actual sources, without reading bodies."""
+        ids = list(dict.fromkeys(event_ids))[:100]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        rows = self.db.execute(f"SELECT event_id,source_id FROM events WHERE event_id IN ({marks})", ids)
+        return {event: source for event, source in rows if source in self.sources}
+
     def search(self, *, query="", limit=12, project="", exclude_session="", event_id="", work="", kind=""):
         if project and project not in self.sources:
             return []
