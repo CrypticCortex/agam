@@ -143,17 +143,16 @@ def _find_resource(relpath: str) -> Path:
     for development checkouts where templates/prompts/knowledge live at
     the top level instead of inside the package.
 
-    This dual-lookup is a Task-16-internal compromise. Follow-up work can
-    move the files into the package and delete the repo-root branch.
+    The wheel includes an explicit list of resources in pyproject.toml.
     """
     here = Path(__file__).resolve().parent  # src/agam/
-    # Package layout (future): src/agam/templates/..., src/agam/prompts/...
+    # Installed package layout.
     pkg_candidate = here / relpath
     if pkg_candidate.exists():
         return pkg_candidate
-    # Repo-root layout (current): templates/..., prompts/..., knowledge/...
+    # Source checkout layout.
     root_candidate = here.parent.parent / relpath
-    if root_candidate.exists():
+    if here.parent.name == "src" and root_candidate.exists():
         return root_candidate
     raise FileNotFoundError(
         f"installer resource not found: {relpath} "

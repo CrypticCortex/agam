@@ -26,3 +26,16 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agam"]
+
+# Ship only the installer inputs. In particular, never bundle a local graph.
+[tool.hatch.build.targets.wheel.force-include]
+"knowledge/graph-schema.sql" = "agam/knowledge/graph-schema.sql"
+"prompts/agam-sync.txt" = "agam/prompts/agam-sync.txt"
+"prompts/work-log.txt" = "agam/prompts/work-log.txt"
+"templates/AGAM.md.template" = "agam/templates/AGAM.md.template"
+"templates/CLAUDE.md.template" = "agam/templates/CLAUDE.md.template"
+"templates/MUGAM.md.template" = "agam/templates/MUGAM.md.template"
+"templates/THISAI.md.template" = "agam/templates/THISAI.md.template"
+"templates/agam-watchdog.service" = "agam/templates/agam-watchdog.service"
+"templates/agam-watchdog.timer" = "agam/templates/agam-watchdog.timer"
+"templates/com.agam.watchdog.plist.template" = "agam/templates/com.agam.watchdog.plist.template"
