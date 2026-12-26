@@ -1,0 +1,313 @@
+"""Knowledge graph lifecycle, maintenance and digest commands."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from .cli_common import _format_size, _home
+
+
+def _kg_path() -> Path:
+    """Default KG path; overridable via AGAM_KG_PATH for tests."""
+    env = os.environ.get("AGAM_KG_PATH")
+    if env:
+        return Path(env)
+    neutral = _home() / ".agam" / "knowledge" / "graph.db"
+    legacy = _home() / ".claude" / "knowledge" / "graph.db"
+    # Prefer the agent-neutral graph. Fall back only for pre-migration installs
+    # so maintenance commands remain safe during an upgrade.
+    return neutral if neutral.exists() or not legacy.exists() else legacy
+
+
+def backfill_source_agent(kg_path: Path, agent: str) -> int:
+    """Stamp source-agent=<agent> on every entity that lacks the property.
+
+    Used to attribute the pre-existing graph (built before provenance existed)
+    to the incumbent agent, and idempotent thereafter -- already-tagged entities
+    (e.g. source-agent=cursor) are left alone. Returns the count tagged.
+    """
+    import sqlite3
+    from datetime import datetime, timezone
+
+    if not kg_path.exists():
+        return 0
+    ts = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(str(kg_path), timeout=10)
+    try:
+        cur = conn.execute(
+            """INSERT INTO properties (entity_id, key, value, updated)
+               SELECT e.id, 'source-agent', ?, ?
+               FROM entities e
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM properties p
+                   WHERE p.entity_id = e.id AND p.key = 'source-agent'
+               )""",
+            (agent, ts),
+        )
+        conn.commit()
+        return cur.rowcount if cur.rowcount is not None else 0
+    except sqlite3.OperationalError:
+        # Graph predates the expected schema (no entities/properties table).
+        # Nothing to backfill; don't fail the install.
+        return 0
+    finally:
+        conn.close()
+
+
+def _cmd_tag_source(args: argparse.Namespace) -> int:
+    """Backfill source-agent provenance on untagged entities."""
+    kg = _kg_path()
+    if not kg.exists():
+        print(f"[agam tag-source] no KG at {kg}.", file=sys.stderr)
+        return 1
+    n = backfill_source_agent(kg, args.agent)
+    print(f"[agam tag-source] tagged {n} untagged entit{'y' if n == 1 else 'ies'} as source-agent={args.agent}.")
+    return 0
+
+
+def _cmd_obsolete(args: argparse.Namespace) -> int:
+    """Mark an entity as obsolete so graph_recall stops surfacing it.
+
+    The entity stays in the database (forensic value) but carries
+    ``status=obsolete`` + ``obsoleted-at=<iso>`` + optional ``obsolete-reason``.
+    Pass ``--include-obsolete`` to graph_recall (via env) to surface it again.
+
+    Idempotent: re-marking the same entity refreshes the timestamp and reason.
+    """
+    import sqlite3
+    from datetime import datetime, timezone
+    from agam.tools.knowledge_graph import normalize_name
+
+    kg = _kg_path()
+    if not kg.exists():
+        print(f"[agam obsolete] no KG at {kg}. Run `agam init` first.", file=sys.stderr)
+        return 1
+
+    # Entities are written through normalize_name() (PascalCase / camelCase /
+    # snake_case -> kebab-case). The user can pass any form -- "VoiceFNOL",
+    # "voice_fnol", "voice-fnol" -- so normalize before the lookup. Without
+    # this, ``agam obsolete VoiceFNOL`` looks up "voicefnol" and finds nothing.
+    normalized = normalize_name(args.entity)
+
+    conn = sqlite3.connect(str(kg), timeout=5)
+    try:
+        row = conn.execute(
+            "SELECT id, name FROM entities WHERE name = ? LIMIT 1",
+            (normalized,),
+        ).fetchone()
+        if not row:
+            print(
+                f"[agam obsolete] no entity named {args.entity!r} "
+                f"(normalized: {normalized!r}).",
+                file=sys.stderr,
+            )
+            return 1
+        eid, canonical_name = row[0], row[1]
+
+        ts = datetime.now(timezone.utc).isoformat()
+        # Upsert three properties: status, obsoleted-at, obsolete-reason.
+        for key, value in (
+            ("status", "obsolete"),
+            ("obsoleted-at", ts),
+            ("obsolete-reason", args.reason or ""),
+        ):
+            if not value and key == "obsolete-reason":
+                continue  # don't bother storing an empty reason
+            conn.execute(
+                "INSERT INTO properties (entity_id, key, value, updated) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(entity_id, key) DO UPDATE SET "
+                "value=excluded.value, updated=excluded.updated",
+                (eid, key, value, ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    print(f"[agam obsolete] {canonical_name} marked obsolete.")
+    if args.reason:
+        print(f"[agam obsolete] reason: {args.reason}")
+    print(
+        "[agam obsolete] graph_recall will skip this entity. "
+        "Set AGAM_INCLUDE_OBSOLETE=1 to surface it for forensic queries."
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# repair -- SQLite integrity check + vacuum + reindex
+# ---------------------------------------------------------------------------
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    """Check + repair the knowledge graph SQLite database.
+
+    Three operations:
+      1. ``PRAGMA integrity_check`` -- detects corruption.
+      2. ``VACUUM`` -- reclaims unused space, rebuilds the file compactly.
+      3. ``REINDEX`` -- rebuilds all indexes including FTS5 tokens.
+
+    ``--dry-run`` runs only the integrity check.
+    """
+    import sqlite3
+
+    kg = _kg_path()
+    if not kg.exists():
+        print(f"[agam repair] no KG at {kg}. Nothing to repair.", file=sys.stderr)
+        return 1
+
+    size_before = kg.stat().st_size
+
+    conn = sqlite3.connect(str(kg), timeout=10)
+    try:
+        # Step 1: integrity check. ``ok`` is the only passing value.
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        result = [r[0] for r in rows] if rows else []
+        ok = len(result) == 1 and result[0] == "ok"
+        if ok:
+            print("[agam repair] integrity_check: OK")
+        else:
+            print("[agam repair] integrity_check FAILED:")
+            for line in result:
+                print(f"  {line}")
+            print(
+                "[agam repair] corruption detected. Restore from backup or "
+                "rebuild via `agam bootstrap`. VACUUM may make things worse "
+                "on a corrupt file, skipping.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.dry_run:
+            print("[agam repair] dry-run, skipping VACUUM + REINDEX.")
+            return 0
+
+        # Step 2: vacuum. Releases space; rebuilds the file. Cannot run
+        # inside a transaction, so close cleanly between ops.
+        conn.execute("VACUUM")
+        # Step 3: reindex.
+        conn.execute("REINDEX")
+        conn.commit()
+    finally:
+        conn.close()
+
+    size_after = kg.stat().st_size
+    reclaimed = size_before - size_after
+    print(
+        f"[agam repair] vacuum + reindex done. "
+        f"size: {_format_size(size_before)} -> {_format_size(size_after)} "
+        f"(reclaimed {_format_size(max(reclaimed, 0))})"
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# digest -- daily summary of what Agam has been doing
+# ---------------------------------------------------------------------------
+
+
+def _cmd_digest(args: argparse.Namespace) -> int:
+    """Print a summary of Agam activity in the last ``--since`` days (default 1).
+
+    Shows: new entities created, entities marked obsolete, work-log lines
+    added, watchdog sessions processed, doctor health snapshot. Useful as a
+    daily "what did Agam do for me" rollup.
+    """
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    since_days = max(int(args.since), 0)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=since_days)
+    cutoff_iso = cutoff.isoformat()
+    cutoff_naive = cutoff.replace(tzinfo=None).isoformat()
+
+    from agam import paths as agam_paths
+
+    kg = _kg_path()
+    print(f"Agam digest (last {since_days} day{'s' if since_days != 1 else ''})")
+    print("=" * 60)
+
+    # ----- KG growth -----------------------------------------------------
+    if kg.exists():
+        try:
+            conn = sqlite3.connect(str(kg), timeout=5)
+            new_ents = conn.execute(
+                "SELECT name, type FROM entities WHERE created >= ? OR created >= ? "
+                "ORDER BY created DESC LIMIT 20",
+                (cutoff_iso, cutoff_naive),
+            ).fetchall()
+            obs_ents = conn.execute(
+                """SELECT e.name, p.value FROM entities e
+                   JOIN properties p ON p.entity_id = e.id
+                   WHERE p.key = 'obsoleted-at' AND p.value >= ?
+                   ORDER BY p.value DESC LIMIT 20""",
+                (cutoff_iso,),
+            ).fetchall()
+            total = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+            conn.close()
+
+            print(f"\nKnowledge graph: {total} entities total")
+            if new_ents:
+                print(f"  New ({len(new_ents)}):")
+                for name, etype in new_ents[:10]:
+                    print(f"    + {name} ({etype})")
+                if len(new_ents) > 10:
+                    print(f"    ... and {len(new_ents) - 10} more")
+            else:
+                print("  No new entities.")
+            if obs_ents:
+                print(f"  Obsoleted ({len(obs_ents)}):")
+                for name, ts in obs_ents[:10]:
+                    print(f"    x {name} (at {ts[:10]})")
+        except Exception as exc:  # noqa: BLE001
+            print(f"\nKnowledge graph: error reading -- {exc}")
+    else:
+        print("\nKnowledge graph: not present (run `agam init`)")
+
+    # ----- AGAM.md learnings ---------------------------------------------
+    agam_md = agam_paths.identity_dir() / "AGAM.md"
+    if agam_md.exists():
+        try:
+            text = agam_md.read_text(encoding="utf-8")
+            # Heuristic: count [lesson] / [insight] / [correction] markers
+            # in the file. Doesn't track when each was added but does give a
+            # current snapshot count.
+            n_lesson = text.count("[lesson]")
+            n_insight = text.count("[insight]")
+            n_correction = text.count("[correction]")
+            print(
+                f"\nLearnings (cumulative): "
+                f"{n_lesson} lessons, {n_insight} insights, {n_correction} corrections"
+            )
+        except OSError:
+            pass
+
+    # ----- watchdog activity ---------------------------------------------
+    processed = agam_paths.identity_dir() / ".processed-sessions.jsonl"
+    if processed.exists():
+        try:
+            n_total = 0
+            n_recent = 0
+            cutoff_ts = cutoff.timestamp()
+            for line in processed.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                n_total += 1
+                # Each line has a ts field; cheap text-scan for the threshold
+                if '"ts":' in line:
+                    import re as _re
+                    m = _re.search(r'"ts":\s*([\d.]+)', line)
+                    if m and float(m.group(1)) >= cutoff_ts:
+                        n_recent += 1
+            print(
+                f"\nWatchdog: {n_recent} sessions processed in window "
+                f"({n_total} total all-time)"
+            )
+        except OSError:
+            pass
+
+    print("")
+    return 0
