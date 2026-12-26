@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ from agam.vault_registry import RegistryError, load_registry
 
 
 PERMISSION_PROFILE = "agam_scoped"
+LINUX_READER = "agam_vaults_readonly"
 
 _BEGIN = "# agam:scoped-knowledge:begin"
 _END = "# agam:scoped-knowledge:end"
@@ -68,19 +71,61 @@ def _filesystem_rules(knowledge_root: Path, agent: str) -> dict[str, str]:
     return rules
 
 
-def _render_block(knowledge_root: Path, agent: str) -> str:
-    lines = [
-        _BEGIN,
-        f"[permissions.{PERMISSION_PROFILE}]",
-        f"description = {_toml_string(_DESCRIPTION)}",
-        'extends = ":workspace"',
-        "",
-        f"[permissions.{PERMISSION_PROFILE}.filesystem]",
-    ]
-    lines.extend(
-        f"{_toml_string(path)} = {_toml_string(access)}"
-        for path, access in _filesystem_rules(knowledge_root, agent).items()
-    )
+def _codex_runtime() -> list[Path]:
+    """Bubblewrap has to re-exec the native CLI, including npm installations."""
+    command = shutil.which("codex")
+    if not command:
+        return []
+    binary = Path(command).resolve()
+    if binary.name == "codex.js":
+        # Only grant read access to the executable, never its containing tree.
+        return [p for p in binary.parent.parent.glob(
+            "node_modules/@openai/codex-linux-*/vendor/*/bin/codex"
+        ) if p.is_file() and p.resolve() == p]
+    return [binary] if binary.is_file() else []
+
+
+def _profiles(root: Path, agent: str) -> dict[str, dict[str, Any]]:
+    rules = _filesystem_rules(root, agent)
+    profiles = {PERMISSION_PROFILE: {
+        "description": _DESCRIPTION,
+        "extends": ":workspace",
+        "filesystem": rules,
+    }}
+    if sys.platform == "linux":
+        # openai/codex#54565: a denied parent masks even an explicit read
+        # grant. A separate reader starts with no workspace or global grant.
+        # Keep the workspace profile intact for normal editing.
+        knowledge = root.expanduser().resolve()
+        reader = {":minimal": "read"}
+        for path, access in rules.items():
+            if access != "read":
+                continue
+            if Path(path).resolve() != Path(path):
+                raise PermissionProfileError("unsafe_vault_grant")
+            reader[path] = "read"
+        for runtime in _codex_runtime():
+            if not runtime.is_relative_to(knowledge):
+                reader[str(runtime)] = "read"
+        profiles[LINUX_READER] = {
+            "description": "Read only the selected Agam vaults without workspace access.",
+            "filesystem": reader,
+        }
+    return profiles
+
+
+def _render_block(profiles: dict[str, dict[str, Any]]) -> str:
+    lines = [_BEGIN]
+    for name, profile in profiles.items():
+        lines.append(f"[permissions.{name}]")
+        for key, value in profile.items():
+            if key != "filesystem":
+                lines.append(f"{key} = {_toml_string(value)}")
+        lines.extend(("", f"[permissions.{name}.filesystem]"))
+        lines.extend(
+            f"{_toml_string(path)} = {_toml_string(access)}"
+            for path, access in profile["filesystem"].items()
+        )
     lines.append(_END)
     return "\n".join(lines) + "\n"
 
@@ -141,14 +186,6 @@ def _has_legacy_sandbox(parsed: dict[str, Any]) -> bool:
     return "sandbox_mode" in parsed or "sandbox_workspace_write" in parsed
 
 
-def _expected_profile(knowledge_root: Path, agent: str) -> dict[str, Any]:
-    return {
-        "description": _DESCRIPTION,
-        "extends": ":workspace",
-        "filesystem": _filesystem_rules(knowledge_root, agent),
-    }
-
-
 def _atomic_write(path: Path, text: str) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -190,15 +227,13 @@ def inspect_permission_profile(
     try:
         text = _read_regular_config(path)
         parsed = _parse_config(text)
-    except PermissionProfileError:
+        expected = _profiles(root, agent)
+    except (PermissionProfileError, OSError, RuntimeError):
         return PermissionProfileStatus(False, False, False)
     permissions = parsed.get("permissions")
-    profile = (
-        permissions.get(PERMISSION_PROFILE)
-        if isinstance(permissions, dict)
-        else None
+    configured = isinstance(permissions, dict) and all(
+        permissions.get(name) == profile for name, profile in expected.items()
     )
-    configured = profile == _expected_profile(root, agent)
     conflict = _has_legacy_sandbox(parsed)
     return PermissionProfileStatus(
         configured=configured,
@@ -217,23 +252,20 @@ def merge_permission_profile(
     path = Path(config_path)
     root = Path(knowledge_root)
     original = _read_regular_config(path)
-    base, owned = _without_owned_block(original)
+    base, _ = _without_owned_block(original)
     parsed_base = _parse_config(base)
     permissions = parsed_base.get("permissions")
-    if (
-        not owned
-        and isinstance(permissions, dict)
-        and PERMISSION_PROFILE in permissions
-    ):
+    expected = _profiles(root, agent)
+    if isinstance(permissions, dict) and expected.keys() & permissions.keys():
         raise PermissionProfileError("permission_profile_conflict")
 
     prefix = base.rstrip()
-    rendered = (prefix + "\n\n" if prefix else "") + _render_block(root, agent)
+    rendered = (prefix + "\n\n" if prefix else "") + _render_block(expected)
     # Parse before replacing the user's file; malformed generated TOML must
     # never become their active Codex configuration.
     parsed_rendered = _parse_config(rendered)
-    profile = parsed_rendered.get("permissions", {}).get(PERMISSION_PROFILE)
-    if profile != _expected_profile(root, agent):
+    generated = parsed_rendered.get("permissions", {})
+    if any(generated.get(name) != profile for name, profile in expected.items()):
         raise PermissionProfileError("invalid_generated_permission_profile")
     if rendered != original:
         _atomic_write(path, rendered)

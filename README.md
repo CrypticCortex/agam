@@ -127,8 +127,12 @@ worker and removes Agam's units. Use `uv run agam uninstall` to preview first.
 **Codex on Linux** can deny reads from a selected vault when the enclosing
 knowledge directory is restricted. This matches
 [Codex issue #54565](https://github.com/openai/codex/issues/54565).
-Agam keeps the parent restriction and requests only read access to selected
-vaults. A healthy timer does not verify access from inside the Codex sandbox.
+Run `agam wire codex` to install two selectable profiles on Linux. Keep
+`agam_scoped` for workspace editing. For a vault lookup, select
+`agam_vaults_readonly` in `/permissions`. That profile grants only the minimal
+runtime, the Codex executable, vault metadata and selected vaults. It grants
+no workspace or write access. Re-run wiring after changing the selection or
+moving the Codex binary. Restart Codex and check `agam wire codex --show`.
 
 ### Set up your vaults
 

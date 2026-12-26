@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tomllib
 import os
+import sys
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agam.codex_permissions_merger import (
+    LINUX_READER,
     PERMISSION_PROFILE,
     PermissionProfileError,
     inspect_permission_profile,
@@ -185,12 +187,15 @@ def test_profile_is_enforced_by_codex_sandbox(tmp_path: Path):
     merge_permission_profile(codex_home / "config.toml", knowledge)
     environment = {**os.environ, "CODEX_HOME": str(codex_home)}
 
+    # The Linux reader uses explicit grants because Bubblewrap masks
+    # read-only children within a denied workspace path.
+    reader = LINUX_READER if sys.platform == "linux" else PERMISSION_PROFILE
     denied = subprocess.run(
         [
             shutil.which("codex"),
             "sandbox",
             "--permission-profile",
-            PERMISSION_PROFILE,
+            reader,
             "--",
             "/bin/cat",
             str(restricted),
@@ -205,7 +210,7 @@ def test_profile_is_enforced_by_codex_sandbox(tmp_path: Path):
             shutil.which("codex"),
             "sandbox",
             "--permission-profile",
-            PERMISSION_PROFILE,
+            reader,
             "--",
             "/bin/cat",
             str(allowed),
@@ -226,3 +231,41 @@ def test_profile_is_enforced_by_codex_sandbox(tmp_path: Path):
     assert "SYNTHETIC_RESTRICTED_MARKER" not in denied.stdout
     assert readable.returncode == 0
     assert readable.stdout == "SYNTHETIC_ALLOWED_MARKER"
+
+    if sys.platform == "linux":
+        command = [shutil.which("codex"), "sandbox", "--permission-profile", reader, "--"]
+        for path in (knowledge / "graph.db", knowledge / "unregistered" / "new-file"):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("PRIVATE")
+            blocked = subprocess.run(command + ["/bin/cat", str(path)], capture_output=True,
+                                     env=environment, timeout=20)
+            assert blocked.returncode and b"PRIVATE" not in blocked.stdout
+        write = subprocess.run(command + ["/bin/touch", str(allowed.parent / "write")],
+                               capture_output=True, env=environment, timeout=20)
+        assert write.returncode and not (allowed.parent / "write").exists()
+        workspace = subprocess.run(
+            [shutil.which("codex"), "sandbox", "--permission-profile", PERMISSION_PROFILE,
+             "--", "/bin/cat", str(restricted)], capture_output=True, env=environment, timeout=20,
+        )
+        assert workspace.returncode and b"SYNTHETIC_RESTRICTED_MARKER" not in workspace.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-specific read-only profile")
+def test_linux_reader_preserves_user_profiles_and_rejects_redirects(tmp_path):
+    config = tmp_path / "config.toml"
+    knowledge = tmp_path / "knowledge"
+    original = f'[permissions.{LINUX_READER}]\nextends = ":workspace"\n'
+    config.write_text(original)
+    with pytest.raises(PermissionProfileError, match="permission_profile_conflict"):
+        merge_permission_profile(config, knowledge)
+    assert config.read_text() == original
+    config.unlink()
+    merge_permission_profile(config, knowledge)
+    rules = tomllib.loads(config.read_text())["permissions"][LINUX_READER]["filesystem"]
+    assert set(rules.values()) == {"read"}
+    assert ":root" not in rules and ":workspace_roots" not in rules
+    (knowledge / "scopes").mkdir(parents=True)
+    (knowledge / "scopes" / "manifests").symlink_to(tmp_path)
+    assert not inspect_permission_profile(config, knowledge).configured
+    with pytest.raises(PermissionProfileError, match="unsafe_vault_grant"):
+        merge_permission_profile(config, knowledge)
