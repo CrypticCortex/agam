@@ -71,7 +71,18 @@ command/file/error-triggered lessons, classifier review queue.
      2.1.353 run in a container recorded a real Write and a second real session
      reported it. No live Codex binary run (no Codex credentials in the container).
 
-## Tier 2: next, high value
+## Tier 2 implementation status
+
+- Structured failures, handoffs and decisions are indexed from full assistant
+  summaries or `agam history` commands. There is no model inference from free text.
+- `agam supersede` closes old graph entries. `agam kg` exposes the operator tool.
+- Session retraction covers conversation events and their work notes. Linking
+  separately distilled graph facts to those events remains open.
+- Receipt counts cover complete conversation events. Automatic citations and
+  explicit ratings are supported. Graph-level instrumentation, automatic pruning,
+  work aliases and fork detection remain future work.
+
+## Tier 2 design notes
 
 2. **Negative knowledge ("tried X, failed because Y").** The distiller extracts
    failed approaches and attaches them to an entity or command; lesson triggers
@@ -87,10 +98,8 @@ command/file/error-triggered lessons, classifier review queue.
    closes everything derived from a bad session (self-poisoning fix).
 5. **Recall receipts + used/ignored counters.** Log what each prompt injected;
    count when an injected entity is later cited or edited; rank and prune by it.
-6. **Agent write path mid-session.** `templates/CLAUDE.md.template` tells agents
-   to use `agam kg`, but no such subcommand exists (the tool is installed as
-   `~/.claude/tools/agam/knowledge_graph.py`). Add the subcommand or fix the
-   template.
+6. **Agent write path mid-session.** The operator CLI now exposes `agam kg`
+   and the Claude template points to the shared data home.
 7. **Structured handoff keyed by work item.** Distilled state / next step /
    open loops per *work item*, on top of continuity, each line citing its
    session id and `event_id` (item 4). Needs a user-confirmed alias map
