@@ -16,12 +16,13 @@ import sys
 from pathlib import Path
 
 try:
-    from agam import activity, conversations
+    from agam import activity, conversations, recall_receipts
     from agam.continuity import context_for
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import activity
     import conversations
+    import recall_receipts
     from continuity import context_for
 
 
@@ -107,10 +108,20 @@ def handle(payload, *, agent, root):
         else:
             result = conversations.capture(root, agent=agent, session_id=session, turn_id=turn,
                                            role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
+            if event == response_event and result["status"] == "ready":
+                try:
+                    recall_receipts.record_citations(root, agent=agent, cwd=cwd, session_id=session, text=body)
+                except (OSError, TypeError, ValueError, sqlite3.Error):
+                    pass
             if result["status"] not in ("ready", "disabled") and not (result["status"] == "denied" and _outside_every_source(policy, cwd)):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
-        packet = context_for(root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""), limit_bytes=6144)
+        # Cursor drops beforeSubmitPrompt context, so never count it as injected.
+        receipt = "start" if event == start else payload.get(turn_key, "")
+        packet = "" if agent == "cursor" and event == prompt_event else context_for(
+            root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""),
+            limit_bytes=6144, turn_id=receipt,
+        )
         live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""), fresh=event == start)
         packet = "\n".join(part for part in (packet, live) if part)
         if agent == "cursor":

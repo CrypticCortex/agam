@@ -13,6 +13,12 @@ from pathlib import Path
 from urllib.parse import quote
 
 
+if __package__:
+    from . import work_memory
+else:
+    import work_memory
+
+WITHDRAWN = "[Agam session withdrawn]"
 AGENTS = frozenset({"claude", "codex", "cursor"})
 MAX_TEXT_BYTES = 1024 * 1024
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -37,7 +43,7 @@ CREATE INDEX IF NOT EXISTS events_source ON events(source_id,seq DESC);
 PRAGMA user_version=1;
 """
 
-_SEARCH_SCHEMA = """
+_SEARCH_SCHEMA = work_memory.SCHEMA + """
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text,content='events',content_rowid='seq');
 CREATE TRIGGER IF NOT EXISTS events_fts_insert AFTER INSERT ON events BEGIN
  INSERT INTO events_fts(rowid,text) VALUES(new.seq,new.text);
@@ -399,15 +405,17 @@ def _set_meta(connection, key, value):
     connection.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
 
-def _record(connection, *, source, agent, session_id, turn_id, role, text):
+def _record(connection, *, source, agent, session_id, turn_id, role, text, withdraw=False):
     values = (session_id, turn_id, text)
     if role not in ("user", "assistant") or any(not isinstance(value, str) or not value.strip() or "\x00" in value for value in values):
         raise ValueError("continuity_invalid_event")
     if len(session_id) > 512 or len(turn_id) > 512 or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         raise ValueError("continuity_event_too_large")
+    if not withdraw and _meta(connection, _withdrawal_key(source, agent, session_id), ""):
+        raise ValueError("session_withdrawn")
     text = redact(text)
     message_key = _digest([source, agent, session_id, turn_id, role])
-    event_id = _digest([message_key, text])
+    event_id = _digest([message_key, text, "withdraw"]) if withdraw else _digest([message_key, text])
     existing = connection.execute("SELECT seq FROM events WHERE event_id=?", (event_id,)).fetchone()
     if existing:
         return existing[0], event_id
@@ -434,6 +442,8 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd):
     connection = _connect(_path(root, "private", "evidence.sqlite", create=True), write=True)
     try:
         connection.execute("BEGIN IMMEDIATE")
+        if _meta(connection, _withdrawal_key(source, agent, session_id), ""):
+            return {"status": "withdrawn"}
         captured, event_id = _record(connection, source=source, agent=agent, session_id=session_id,
                                      turn_id=turn_id, role=role, text=text)
         if load_policy(root) != policy:
@@ -476,7 +486,12 @@ def publish_pending(root):
                 rows = evidence.execute(f"SELECT {_COLUMNS} FROM events WHERE seq>? AND seq<=? ORDER BY seq", (cursor, through))
                 for row in rows:
                     if row["source_id"] in profile["sources"]:
-                        destination.execute(f"INSERT OR IGNORE INTO events({_COLUMNS}) VALUES({','.join('?' for _ in range(11))})", tuple(row))
+                        inserted = destination.execute(
+                            f"INSERT OR IGNORE INTO events({_COLUMNS}) VALUES({','.join('?' for _ in range(11))})",
+                            tuple(row),
+                        )
+                        if inserted.rowcount:
+                            work_memory.index_event(destination, row)
                 if _digest(load_policy(root)) != digest:
                     raise ValueError("continuity_policy_changed")
                 _set_meta(destination, "policy", digest)
@@ -491,47 +506,57 @@ def publish_pending(root):
     return progress
 
 
-def search(root, *, agent, query="", limit=12, project="", exclude_session="", event_id=""):
-    policy = load_policy(root)
-    if not isinstance(agent, str) or agent not in AGENTS or policy is None or policy["agents"].get(agent, {}).get("recall") is not True:
-        return []
-    name = policy["agents"][agent]["profile"]
-    if agent not in policy["profiles"][name]["readers"]:
-        return []
-    sources = policy['profiles'][name]['sources']
-    if not sources:
-        return []
+def search(root, *, agent, query="", limit=12, project="", exclude_session="", event_id="", work=""):
+    if __package__:
+        from .history_view import reader
+    else:
+        from history_view import reader
+
     try:
-        path = _path(root, "authorized", name, "history.sqlite")
-        if not path.exists():
-            return []
-        connection = _connect(path)
-        try:
-            if _meta(connection, "policy", "") != _digest(policy) or _meta(connection, "profile", "") != name:
-                return []
-            limit = max(1, min(int(limit), 50))
-            where = "NOT EXISTS(SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq)" + " AND e.source_id IN (" + ",".join("?" for _ in sources) + ")"
-            parameters = list(sources)
-            if project:
-                where += " AND e.source_id=?"
-                parameters.append(project)
-            if event_id:
-                where += " AND e.event_id=?"
-                parameters.append(event_id)
-            if exclude_session:
-                where += " AND NOT(e.source_agent=? AND e.session_id=?)"
-                parameters.extend((agent, exclude_session))
-            tokens = [] if event_id else re.findall(r"\w+", str(query), flags=re.UNICODE)[:16]
-            if tokens:
-                match = " OR ".join('"' + token + '"' for token in tokens)
-                sql = "SELECT e.* FROM events_fts JOIN events e ON e.seq=events_fts.rowid WHERE events_fts MATCH ? AND " + where + " ORDER BY bm25(events_fts),e.seq DESC LIMIT ?"
-                parameters = [match, *parameters, limit]
-            else:
-                sql = "SELECT e.* FROM events e WHERE " + where + " ORDER BY e.seq DESC LIMIT ?"
-                parameters.append(limit)
-            records = [dict(row) for row in connection.execute(sql, parameters)]
-            return records if _digest(load_policy(root)) == _digest(policy) else []
-        finally:
-            connection.close()
+        with reader(root, agent, load_policy(root)) as view:
+            return view.search(query=query, limit=limit, project=project, exclude_session=exclude_session,
+                               event_id=event_id, work=work)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return []
+
+
+def _withdrawal_key(source, agent, session):
+    return "withdrawn:" + _digest([source, agent, session])
+
+
+def retract(root, *, agent, cwd, session_id):
+    """Append tombstones for a writer's session without deleting private evidence."""
+    policy = load_policy(root)
+    if not policy or not policy["agents"].get(agent, {}).get("capture") or not session_id:
+        return {"status": "denied"}
+    source = _source(policy, agent, cwd)
+    if source is None:
+        return {"status": "denied"}
+    path = _path(root, "private", "evidence.sqlite")
+    if not path.exists():
+        return {"status": "missing"}
+    db = _connect(path, write=True)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        key = _withdrawal_key(source, agent, session_id)
+        count = 0
+        if not _meta(db, key, ""):
+            turns = db.execute(
+                """SELECT DISTINCT turn_id,role FROM events
+                   WHERE source_id=? AND source_agent=? AND session_id=?""",
+                (source, agent, session_id),
+            ).fetchall()
+            if not turns:
+                return {"status": "missing"}
+            for turn, role in turns:
+                _record(db, source=source, agent=agent, session_id=session_id,
+                        turn_id=turn, role=role, text=WITHDRAWN, withdraw=True)
+            count = len(turns)
+            _set_meta(db, key, "1")
+        if load_policy(root) != policy:
+            raise ValueError("continuity_policy_changed")
+        db.commit()
+    finally:
+        db.close()
+    publish_pending(root)
+    return {"status": "retracted", "events": count}

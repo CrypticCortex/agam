@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 
 try:
-    from . import conversations
+    from . import conversations, history_view
 except ImportError:
     import conversations
+    import history_view
 
 
 _HEADER = (
@@ -43,7 +45,7 @@ def _project(policy, agent, cwd, prompt):
     return None, tied if all(name in names for name in tied) else []
 
 
-def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192):
+def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192, work="", turn_id=""):
     policy = conversations.load_policy(root)
     if not isinstance(agent, str) or agent not in conversations.AGENTS or policy is None:
         return ""
@@ -62,23 +64,48 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
     if project is None:
         packet = "Agam history: project is ambiguous; available authorized labels: " + ", ".join(candidates) + "."
         return packet if len(packet.encode("utf-8")) <= budget and conversations.load_policy(root) == policy else ""
-    options = dict(agent=agent, project=project, exclude_session=session_id)
-    recent = conversations.search(root, limit=6, **options)
-    relevant = conversations.search(root, query=prompt, limit=8, **options) if prompt else []
-    records = [*recent[:2], *relevant, *recent[2:]]
-    packet, seen = _HEADER, set()
+    options = dict(project=project, exclude_session=session_id, work=work)
+    try:
+        with history_view.reader(root, agent, policy) as view:
+            recent = view.search(limit=6, **options)
+            relevant = view.search(query=prompt, limit=8, **options) if prompt else []
+            handoffs = view.search(kind="handoff", limit=2, **options)
+            failures = view.search(kind="failure", query=prompt, limit=2, **options) if prompt or work else []
+    except (OSError, TypeError, ValueError, sqlite3.Error):
+        return ""
+    # Preserve recent corrections, even when old notes have stronger keyword scores.
+    records = [*recent[:2], *handoffs, *failures, *relevant, *recent[2:]]
+    packet, seen, included = _HEADER, set(), []
+    remaining = budget - len(packet.encode())
     for record in records:
         if record["event_id"] in seen:
             continue
         seen.add(record["event_id"])
         evidence = {key: record[key] for key in ("event_id", "source_id", "source_agent", "session_id", "turn_id", "recorded_at", "role", "supersedes", "text")}
+        if record.get("kind"):
+            evidence.update(kind=record["kind"], work=record["work"])
         line = json.dumps(evidence, ensure_ascii=False) + "\n"
-        if len((packet + line).encode("utf-8")) > budget:
+        if len(line.encode()) > remaining:
             evidence.pop("text")
             evidence["note"] = "text omitted: exceeds context budget; retrieve by event_id"
             line = json.dumps(evidence, ensure_ascii=False) + "\n"
-        if len((packet + line).encode("utf-8")) <= budget:
+        size = len(line.encode())
+        if size <= remaining:
             packet += line
-    if packet == _HEADER:
+            remaining -= size
+            if "text" in evidence:
+                included.append(record["event_id"])
+    if packet == _HEADER or conversations.load_policy(root) != policy:
         return ""
-    return packet if conversations.load_policy(root) == policy else ""
+    if turn_id and included:
+        if __package__:
+            from .recall_receipts import record
+        else:
+            from recall_receipts import record
+        try:
+            record(root, policy, agent, project, session_id, turn_id, included)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            pass  # Measurement must never break recall.
+        if conversations.load_policy(root) != policy:
+            return ""
+    return packet
