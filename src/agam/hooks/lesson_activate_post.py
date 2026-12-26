@@ -42,18 +42,27 @@ def _init_paths(session_id):
     SEEN_FILE = os.path.join(tempfile.gettempdir(), f"lesson-seen-{safe_id}.txt")
 
 
+def _cache_fresh():
+    import time
+    try:
+        cached_at = os.path.getmtime(CACHE_FILE)
+        newest = os.path.getmtime(DB_PATH)
+        wal = str(DB_PATH) + "-wal"
+        if os.path.exists(wal):
+            newest = max(newest, os.path.getmtime(wal))
+        return newest < cached_at and 0 <= time.time() - cached_at < CACHE_MAX_AGE
+    except OSError:
+        return False
+
+
 def load_trigger_index():
     """Load from cache built by lesson_activate.py, or build fresh."""
-    import time
-
-    if CACHE_FILE and os.path.exists(CACHE_FILE):
-        age = time.time() - os.path.getmtime(CACHE_FILE)
-        if age < CACHE_MAX_AGE:
-            try:
-                with open(CACHE_FILE) as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, OSError):
-                pass
+    if CACHE_FILE and _cache_fresh():
+        try:
+            with open(CACHE_FILE) as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            pass
 
     # Build from SQLite (same as lesson_activate.py)
     index = {"tool": [], "error": []}
@@ -67,7 +76,10 @@ def load_trigger_index():
             SELECT e.name, e.description, p.key, p.value
             FROM entities e
             JOIN properties p ON e.id = p.entity_id
-            WHERE e.type = 'lesson' AND p.key IN ('trigger-tool', 'trigger-error', 'severity')
+            WHERE e.type = 'lesson'
+              AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                              AND s.key='status' AND s.value='obsolete')
+              AND p.key IN ('trigger-tool', 'trigger-error', 'severity')
         """).fetchall()
 
         lessons = {}
