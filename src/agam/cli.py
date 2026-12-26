@@ -694,6 +694,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Search permitted conversations, recover transcripts, or configure continuity.",
     )
 
+    sub.add_parser("kg", help="Manage the local operator graph. See agam kg --help.")
+
     # -- init
     p_init = sub.add_parser(
         "init", help="Install Agam shared brain and agent wiring."
@@ -903,6 +905,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_obs.set_defaults(func=_cmd_obsolete)
 
+    p_sup = sub.add_parser("supersede", help="Retire an entity in favor of its active successor.")
+    p_sup.add_argument("entity")
+    p_sup.add_argument("replacement")
+    p_sup.add_argument("--reason", default="")
+    p_sup.set_defaults(func=_cmd_obsolete)
+
     # -- repair
     p_rep = sub.add_parser(
         "repair",
@@ -994,6 +1002,10 @@ def _cmd_tui(_args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "kg":
+        from .graph_cli import graph_command
+
+        return graph_command(arguments[1:])
     if arguments and arguments[0] == "history":
         from .history_cli import main as history_main
 

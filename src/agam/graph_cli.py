@@ -12,14 +12,32 @@ from .cli_common import _format_size, _home
 
 def _kg_path() -> Path:
     """Default KG path; overridable via AGAM_KG_PATH for tests."""
-    env = os.environ.get("AGAM_KG_PATH")
-    if env:
-        return Path(env)
-    neutral = _home() / ".agam" / "knowledge" / "graph.db"
+    from .paths import kg_path
+
+    neutral = kg_path()
+    if os.environ.get("AGAM_KG_PATH") or os.environ.get("AGAM_DATA_HOME"):
+        return neutral
     legacy = _home() / ".claude" / "knowledge" / "graph.db"
     # Prefer the agent-neutral graph. Fall back only for pre-migration installs
     # so maintenance commands remain safe during an upgrade.
     return neutral if neutral.exists() or not legacy.exists() else legacy
+
+
+def graph_command(args: list[str]) -> int:
+    """Run the installed standalone graph tool with the operator's selected DB."""
+    import subprocess
+
+    if os.environ.get("AGAM_RECALL_AGENT", "").lower() in {"codex", "cursor"}:
+        print("The operator graph tool is unavailable in scoped recall.", file=sys.stderr)
+        return 1
+    if not args or args[0] in ("-h", "--help"):
+        from .tools.knowledge_graph import __doc__ as usage
+        print(usage)
+        return 0
+    return subprocess.run(
+        [sys.executable, "-I", str(Path(__file__).with_name("tools") / "knowledge_graph.py"), *args],
+        env={**os.environ, "AGAM_KG_PATH": str(_kg_path())},
+    ).returncode
 
 
 def backfill_source_agent(kg_path: Path, agent: str) -> int:
@@ -94,6 +112,7 @@ def _cmd_obsolete(args: argparse.Namespace) -> int:
 
     conn = sqlite3.connect(str(kg), timeout=5)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT id, name FROM entities WHERE name = ? LIMIT 1",
             (normalized,),
@@ -108,28 +127,53 @@ def _cmd_obsolete(args: argparse.Namespace) -> int:
         eid, canonical_name = row[0], row[1]
 
         ts = datetime.now(timezone.utc).isoformat()
-        # Upsert three properties: status, obsoleted-at, obsolete-reason.
-        for key, value in (
-            ("status", "obsolete"),
-            ("obsoleted-at", ts),
-            ("obsolete-reason", args.reason or ""),
-        ):
-            if not value and key == "obsolete-reason":
-                continue  # don't bother storing an empty reason
+        updates = [(eid, "status", "obsolete"), (eid, "obsoleted-at", ts)]
+        if args.reason:
+            from .conversations import redact
+            updates.append((eid, "obsolete-reason", redact(args.reason)))
+        if getattr(args, "replacement", None):
+            replacement = conn.execute(
+                """SELECT e.id, e.name FROM entities e WHERE e.name = ?
+                   AND NOT EXISTS (SELECT 1 FROM properties p WHERE p.entity_id=e.id
+                                   AND p.key='status' AND p.value='obsolete')""",
+                (normalize_name(args.replacement),),
+            ).fetchone()
+            if not replacement or replacement[0] == eid:
+                print("Choose a different, active replacement entity.", file=sys.stderr)
+                return 1
+            previous = conn.execute(
+                "SELECT value FROM properties WHERE entity_id=? AND key='superseded-by'", (eid,)
+            ).fetchone()
+            if previous:
+                if previous[0] == replacement[1]:
+                    print(f"{canonical_name} was already superseded by {replacement[1]}.")
+                    return 0
+                print("This entity already has a successor.", file=sys.stderr)
+                return 1
+            updates.extend([(eid, "superseded-at", ts), (eid, "superseded-by", replacement[1])])
+            conn.execute(
+                """INSERT INTO properties (entity_id, key, value, updated)
+                   VALUES (?, 'valid-from', ?, ?) ON CONFLICT(entity_id, key) DO NOTHING""",
+                (replacement[0], ts, ts),
+            )
+        for entity_id, key, value in updates:
             conn.execute(
                 "INSERT INTO properties (entity_id, key, value, updated) "
                 "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(entity_id, key) DO UPDATE SET "
                 "value=excluded.value, updated=excluded.updated",
-                (eid, key, value, ts),
+                (entity_id, key, value, ts),
             )
         conn.commit()
     finally:
         conn.close()
 
-    print(f"[agam obsolete] {canonical_name} marked obsolete.")
+    if getattr(args, "replacement", None):
+        print(f"[agam supersede] {canonical_name} superseded by {replacement[1]}.")
+    else:
+        print(f"[agam obsolete] {canonical_name} marked obsolete.")
     if args.reason:
-        print(f"[agam obsolete] reason: {args.reason}")
+        print(f"[agam obsolete] reason: {redact(args.reason)}")
     print(
         "[agam obsolete] graph_recall will skip this entity. "
         "Set AGAM_INCLUDE_OBSOLETE=1 to surface it for forensic queries."

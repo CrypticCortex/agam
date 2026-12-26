@@ -694,7 +694,7 @@ def _general_clause(column="description"):
         return ""
     prefix = _selected_vault_prefix()
     return (
-        f"AND ({column} LIKE '{prefix}%' "
+        f"AND (substr({column}, 1, {len(prefix)}) = '{prefix}' "
         f"OR substr({column}, 1, 9) = '[GENERAL]')"
     )
 
@@ -742,11 +742,11 @@ def match_entities_3stage(message, entity_names):
         try:
             _tc = _connect_db()
             for row in _tc.execute(
-                "SELECT DISTINCT LOWER(type) FROM entities "
+                "SELECT DISTINCT type FROM entities "
                 f"WHERE type IS NOT NULL {_general_clause()}"
             ):
                 if row[0]:
-                    all_type_names.add(row[0])
+                    all_type_names.add(row[0].lower())
             _tc.close()
         except Exception:
             pass
@@ -770,7 +770,6 @@ def match_entities_3stage(message, entity_names):
     # where no entity NAME matches but concept TERMS do.
     # Scoring: rank by hit count (more matching terms = more relevant).
     # Cap at 6 to prevent noisy single-term matches from flooding results.
-    concept_matches = set()
     concept_idx = load_concept_index()
     idf_scores = load_idf_index()
     concept_ranked = []
@@ -818,19 +817,20 @@ def match_entities_3stage(message, entity_names):
         # Score: multi-term matches get priority, type matches get 2x weight
         # Look up entity types for type-match boost
         entity_types = {}
-        if _database_configured():
+        if entity_hits and _database_configured():
             try:
-                _conn = _connect_db()
-                for ename in entity_hits:
-                    row = _conn.execute(
-                        "SELECT type FROM entities WHERE LOWER(name) = ? "
-                        f"{_general_clause()} LIMIT 1",
-                        (ename,),
-                    ).fetchone()
-                    if row:
-                        entity_types[ename] = row[0].lower() if row[0] else ""
-                _conn.close()
-            except Exception:
+                from contextlib import closing
+                with closing(_connect_db()) as db:
+                    names = list(entity_hits)
+                    for start in range(0, len(names), 400):
+                        batch = names[start:start + 400]
+                        params = ",".join("?" for _ in batch)
+                        rows = db.execute(
+                            f"SELECT name,type FROM entities WHERE name COLLATE NOCASE IN ({params}) "
+                            f"{_general_clause()}", batch,
+                        )
+                        entity_types.update((name.lower(), kind.lower()) for name, kind in rows if kind)
+            except (OSError, ValueError, sqlite3.Error):
                 pass
 
         ranked = []
@@ -1021,57 +1021,39 @@ def is_question(message):
     return "?" in message or re.match(r"^\s*(what|who|where|when|why|how|which|does|is|are|can|did|do|has|have|will|should|could|would)\s", message, re.IGNORECASE)
 
 
+def _current_entity(alias):
+    """Resolve status with the unique (entity_id, key) index, including on edges."""
+    if os.environ.get("AGAM_INCLUDE_OBSOLETE", "").strip() == "1":
+        return ""
+    return f"""AND NOT EXISTS (
+        SELECT 1 FROM properties status
+        WHERE status.entity_id = {alias}.id
+          AND status.key = 'status' AND status.value = 'obsolete'
+    )"""
+
+
 def search_graph(matched_names, message_words):
-    """Query graph for matched entities, relationships, and properties."""
-    if not DB_PATH:
+    """Read only the top matches and their immediate neighbors in one snapshot."""
+    if not DB_PATH or not matched_names:
         return [], [], [], []
 
+    conn = None
     try:
         conn = _connect_db()
-
+        conn.execute("BEGIN")
         results = []
-
-        # Obsoletion filter. Entities can carry a ``status`` property whose
-        # value is "obsolete" (set by ``agam obsolete <entity>`` or by Sonnet
-        # via apply-proposals when a session indicates the entity is no longer
-        # current). Skip them in recall so the model isn't asked to reason
-        # about stale facts on every prompt that happens to mention them. The
-        # entities are preserved on disk for forensic queries; set
-        # ``AGAM_INCLUDE_OBSOLETE=1`` to surface them anyway.
-        obsolete_names: set[str] = set()
-        if os.environ.get("AGAM_INCLUDE_OBSOLETE", "").strip() != "1":
-            try:
-                _obs = conn.execute(
-                    f"""SELECT LOWER(e.name)
-                       FROM entities e
-                       JOIN properties p ON p.entity_id = e.id
-                       WHERE p.key = 'status' AND p.value = 'obsolete'
-                       {_general_clause('e.description')}"""
-                )
-                obsolete_names = {row[0] for row in _obs}
-            except Exception:
-                # Schema without properties table or other failure -- be
-                # permissive (no filtering) rather than block recall.
-                obsolete_names = set()
-
-        # Get matched entities, sorted by recency (tiebreaker for equal-relevance matches)
+        ids = {}
+        # name uses COLLATE NOCASE. Wrapping it in LOWER defeats its index.
+        lookup = f"""SELECT e.id, e.name, e.type, e.description FROM entities e
+                     WHERE e.name = ? COLLATE NOCASE
+                     {_general_clause('e.description')} {_current_entity('e')}"""
         for name in matched_names:
-            if name.lower() in obsolete_names:
-                continue
-            cursor = conn.execute(
-                "SELECT name, type, description FROM entities "
-                "WHERE LOWER(name) = ? "
-                f"{_general_clause()} LIMIT 1",
-                (name,)
-            )
-            row = cursor.fetchone()
-            if row and _description_visible(row[2]):
-                results.append({"name": row[0], "type": row[1], "desc": row[2]})
-
-        # No FTS5 supplement here -- the 3-stage matcher in match_entities_3stage()
-        # already handles FTS5 with a name-relevance gate. Running ungated FTS5
-        # here was the source of false positives (e.g., "what about now" matching
-        # entities whose descriptions contain "what" or "about").
+            row = conn.execute(lookup, (name,)).fetchone()
+            if row and row[1] not in ids and _description_visible(row[3]):
+                ids[row[1]] = row[0]
+                results.append({"name": row[1], "type": row[2], "desc": row[3]})
+                if len(results) == 5:
+                    break
 
         # Get relationships for matched entities.
         # Skip hub entities (the user themselves, plus any high-degree nodes the
@@ -1102,31 +1084,22 @@ def search_graph(matched_names, message_words):
                    FROM relationships r
                    JOIN entities src ON r.source_id = src.id
                    JOIN entities tgt ON r.target_id = tgt.id
-                   WHERE (src.name = ? OR tgt.name = ?)
+                   WHERE (r.source_id = ? OR r.target_id = ?)
+                   {_current_entity('src')}
+                   {_current_entity('tgt')}
                    AND src.name NOT IN ({_hub_placeholders})
                    {_general_clause('src.description')}
                    {_general_clause('tgt.description')}
                    ORDER BY r.id
                    LIMIT 6""",
-                (name, name, *_hub_list)
+                (ids[name], ids[name], *_hub_list)
             )
             for row in cursor:
-                # Skip relationships that touch obsolete entities entirely --
-                # otherwise the model sees "X --[depends-on]--> Y" where Y is
-                # an entity we'd never show on its own, which is misleading.
-                if row[0].lower() in obsolete_names or row[2].lower() in obsolete_names:
-                    continue
                 conf = f" [{row[3]}]" if row[3] != 1.0 else ""
                 rels.append(f"{row[0]} --[{row[1]}]--> {row[2]}{conf}")
                 other = row[2] if row[0] == name else row[0]
                 if other not in matched_set and other not in HUB_ENTITIES:
                     connected_names.add(other)
-
-        # Drop any obsolete-name pickups from the 1-hop expansion candidate
-        # set. Belt-and-suspenders -- the relationship loop above already
-        # filtered, but expansion runs against ``connected_names`` so we
-        # double-check before hitting the entities table.
-        connected_names = {n for n in connected_names if n.lower() not in obsolete_names}
 
         # 1-hop expansion: load connected entities as full entries
         # Prioritize high-signal types (incidents, decisions, lessons, bugs)
@@ -1157,35 +1130,20 @@ def search_graph(matched_names, message_words):
                 if _description_visible(row[2]):
                     connected.append({"name": row[0], "type": row[1], "desc": row[2]})
 
-        # Get properties for matched entities only (connected don't need props)
         props = []
         for name in entity_names[:4]:
-            cursor = conn.execute(
-                f"""SELECT p.key, p.value FROM properties p
-                   JOIN entities e ON p.entity_id = e.id
-                   WHERE e.name = ?
-                   {_general_clause('e.description')}
-                   ORDER BY p.id LIMIT 3""",
-                (name,)
-            )
-            for row in cursor:
-                val = row[1][:150] if row[1] else ""
-                props.append(f"{name}.{row[0]} = {val}")
+            for key, value in conn.execute(
+                "SELECT key, value FROM properties WHERE entity_id=? ORDER BY id LIMIT 3",
+                (ids[name],),
+            ):
+                props.append(f"{name}.{key} = {(value or '')[:150]}")
 
-        conn.close()
-
-        # Dedupe
-        seen = set()
-        unique = []
-        for r in results:
-            if r["name"] not in seen:
-                seen.add(r["name"])
-                unique.append(r)
-
-        return unique[:4], rels[:6], props[:6], connected[:4]
-
-    except Exception:
+        return results[:4], rels[:6], props[:6], connected[:4]
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         return [], [], [], []
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def cleanup_stale_tmp():
@@ -1334,6 +1292,7 @@ def check_lesson_triggers_in_message(message, session_id=""):
                 JOIN properties p ON e.id = p.entity_id
                 WHERE e.type = 'lesson' AND p.key IN ('trigger-tool', 'trigger-error', 'severity')
                 {_general_clause('e.description')}
+                {_current_entity('e')}
             """).fetchall()
         finally:
             conn.close()
