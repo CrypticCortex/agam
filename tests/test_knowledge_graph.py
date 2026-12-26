@@ -37,10 +37,7 @@ def kg_db(tmp_path):
 
 
 def _run(db_path, *args, input_text=None):
-    """Invoke the tool via `uv run --script` so the PEP 723 header
-    (which declares `networkx` as a dependency for the `path` command)
-    is honored. Plain `uv run python <tool>` ignores the inline metadata.
-    """
+    """Exercise the shipped PEP 723 script exactly as installed."""
     env = {**os.environ, "AGAM_KG_PATH": str(db_path)}
     return subprocess.run(
         ["uv", "run", "--script", str(TOOL), *args],
@@ -128,20 +125,11 @@ def test_traverse_depth_zero(kg_db):
 
 
 def test_path_between_unconnected_entities(kg_db):
-    """path over a disconnected graph must not crash.
-
-    The tool's `path` command builds a networkx graph from relationships
-    only, so entities with no edges do not appear as nodes. When the
-    endpoints have edges but lie in separate components, we expect a
-    "no path" message. When they are edge-less, networkx reports
-    "Source ... is not in G" -- still a clean exit 0.
-    """
+    """Disconnected components produce a clean no-path message."""
     _run(kg_db, "entity", "x", "concept", "x")
     _run(kg_db, "entity", "y", "concept", "y")
     _run(kg_db, "entity", "x2", "concept", "x2")
     _run(kg_db, "entity", "y2", "concept", "y2")
-    # Give x and y edges so they exist in the networkx graph,
-    # but keep the two components disjoint.
     _run(kg_db, "relate", "x", "links-to", "x2")
     _run(kg_db, "relate", "y", "links-to", "y2")
     r = _run(kg_db, "path", "x", "y")
