@@ -129,7 +129,7 @@ def wire(*, home, agent, history_root):
     merged = merge_hooks(_without_stale_capture(existing, entries, command), entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     # Modules first: the new hook script imports them, and a hook may run between the two copies.
-    _copy.copy_files(["conversations.py", "continuity.py", "activity.py"], Path(__file__).parent, hooks_dir, executable=False)
+    _copy.copy_files(["conversations.py", "continuity.py", "activity.py", "work_memory.py", "history_view.py", "recall_receipts.py"], Path(__file__).parent, hooks_dir, executable=False)
     _copy.copy_files(["conversation_capture.py"], _copy.hooks_src(), hooks_dir, executable=True)
     backup = _atomic_update(configuration, data)
     return {"agent": agent, "configured": True, "restart_required": True,
