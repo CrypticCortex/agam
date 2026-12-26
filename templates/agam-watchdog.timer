@@ -1,0 +1,10 @@
+# Managed by Agam
+[Unit]
+Description=Check the Agam queue every five minutes
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

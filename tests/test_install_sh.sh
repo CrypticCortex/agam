@@ -3,7 +3,7 @@
 #
 # install.sh no longer requires ~/.claude/.credentials.json. On macOS host,
 # Claude Code stores OAuth in Keychain and that file may never exist even
-# when auth is healthy. The HARD prereqs are: uv on PATH, Darwin platform.
+# when auth is healthy. The HARD prereqs are: uv on PATH, Linux or Darwin platform.
 # claude on PATH and docker on PATH are WARNINGS, not failures -- the
 # watchdog docker-execs into the user's claude-code devcontainer, so a
 # host-side claude binary is optional. Both relaxations were triggered by
@@ -85,3 +85,39 @@ if ! echo "$CLAUDE_LINE" | /usr/bin/grep -q 'WARN:'; then
   exit 1
 fi
 echo "PASS: install.sh treats missing host claude as a warning, not a hard fail"
+
+# Exercise the wrapper on each platform without invoking a real installer.
+test_bin="$TMPHOME/bin"
+mkdir -p "$test_bin"
+cat > "$test_bin/uname" <<'EOF'
+#!/bin/sh
+echo "$OS_NAME"
+EOF
+cat > "$test_bin/uv" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$HOME/calls"
+if [ "$1" = sync ]; then exit "${SYNC_RC:-0}"; fi
+EOF
+chmod +x "$test_bin/uname" "$test_bin/uv"
+for platform in Linux Darwin; do
+    : > "$TMPHOME/calls"
+    HOME="$TMPHOME" PATH="$test_bin:/usr/bin:/bin" OS_NAME="$platform" \
+        bash "$INSTALL_SH" --target codex >/dev/null || exit 1
+    [[ "$(cat "$TMPHOME/calls")" == $'sync\nrun agam init --target codex' ]] || exit 1
+    echo "PASS: $platform syncs and forwards installer arguments"
+done
+
+: > "$TMPHOME/calls"
+if HOME="$TMPHOME" PATH="$test_bin:/usr/bin:/bin" OS_NAME=FreeBSD \
+        bash "$INSTALL_SH" >/dev/null || [[ -s "$TMPHOME/calls" ]]; then
+    echo "FAIL: unsupported OS reached uv"
+    exit 1
+fi
+echo "PASS: unsupported platforms stop before setup"
+
+if HOME="$TMPHOME" PATH="$test_bin:/usr/bin:/bin" OS_NAME=Linux SYNC_RC=9 \
+        bash "$INSTALL_SH" >/dev/null || [[ "$(cat "$TMPHOME/calls")" != sync ]]; then
+    echo "FAIL: attempted installation after sync failure"
+    exit 1
+fi
+echo "PASS: a failed sync prevents initialization"

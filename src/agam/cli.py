@@ -206,6 +206,19 @@ def _cmd_init(args: argparse.Namespace) -> int:
         _launchctl_bootstrap(
             types.SimpleNamespace(launch_agents=home / "Library" / "LaunchAgents")
         )
+    if getattr(result, "wrote_systemd", False):
+        from agam import linux_watchdog
+
+        try:
+            linux_watchdog.enable(result.home)
+            print(f"[agam init] enabled {linux_watchdog.TIMER}")
+        except OSError as exc:
+            print(
+                f"[agam init] WARNING: could not enable the user timer ({exc}).\n"
+                f"  Start it later: {linux_watchdog.ENABLE}\n"
+                "  Drain once without systemd: uv run agam watchdog",
+                file=sys.stderr,
+            )
 
     answers = getattr(result, "answers", None)
 
@@ -960,6 +973,16 @@ def _cmd_wire(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_watchdog(_args: argparse.Namespace) -> int:
+    from agam import linux_watchdog
+
+    try:
+        return linux_watchdog.run_once(_home())
+    except (OSError, ValueError) as exc:
+        print(f"[agam watchdog] {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_status(_args: argparse.Namespace) -> int:
     from agam import bootstrap, paths as agam_paths
 
@@ -985,6 +1008,11 @@ def _cmd_status(_args: argparse.Namespace) -> int:
         print(f"Queue:        {queue_dir} (depth: {depth})")
     else:
         print(f"Queue:        {queue_dir} (missing)")
+
+    if sys.platform == "linux":
+        from agam import linux_watchdog
+
+        print(f"Watchdog:     {linux_watchdog.health(_home())[1]}")
 
     if state.exists():
         print(f"Bootstrap state: {state} (resume available)")
@@ -1079,9 +1107,8 @@ def _hook_commands(path: Path) -> list[str]:
 def _configured_watchdog_cli(home: Path) -> tuple[str, str] | None:
     """Return a valid absolute host CLI configured for the watchdog.
 
-    Interactive shells and launchd commonly have different PATH values. Check
-    the explicit environment first, then the installed plist that launchd will
-    actually use, and accept only supported, executable absolute paths.
+    Interactive shells and scheduled jobs commonly have different PATH values.
+    Check explicit overrides first, then the installed scheduler configuration.
     """
     import plistlib
 
@@ -1092,6 +1119,13 @@ def _configured_watchdog_cli(home: Path) -> tuple[str, str] | None:
             os.environ.get("AGAM_LLM_CLI_PATH", "").strip(),
         )
     ]
+    if sys.platform == "linux":
+        from agam import linux_watchdog
+
+        try:
+            candidates.append(linux_watchdog.configured_cli(home))
+        except (OSError, ValueError):
+            pass
     plist_path = (
         home / "Library" / "LaunchAgents" / "com.agam.watchdog.plist"
     )
@@ -1284,8 +1318,15 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             _check(
                 "Codex scoped recall",
                 True,
-                detail="enabled; hook trust is not inspectable (verify with /hooks)",
+                detail="configured, verify hook trust with /hooks",
             )
+            if platform.system() == "Linux":
+                _check(
+                    "Codex sandbox vault access",
+                    None,
+                    detail="Linux may deny read access to selected vaults",
+                    fix="see https://github.com/openai/codex/issues/54565",
+                )
         else:
             _check(
                 "Codex scoped recall",
@@ -1319,7 +1360,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         _check(
             "supported watchdog agent CLI reachable",
             None,
-            "none found on PATH or through the configured absolute launchd path",
+            "none found on PATH or through the configured watchdog path",
             "install a supported CLI or start a Claude Code container",
         )
 
@@ -1354,7 +1395,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             "Codex/Cursor can run ongoing enrichment, but bootstrap still requires Claude",
         )
 
-    # 6. macOS launchd plist loaded
+    # 6. Background scheduling
     if platform.system() == "Darwin":
         plist_name = "com.agam.watchdog"
         plist_path = home / "Library" / "LaunchAgents" / f"{plist_name}.plist"
@@ -1383,6 +1424,16 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 detail="not installed (only relevant if you want background sync)",
                 fix="agam init (with platform=mac)",
             )
+    elif platform.system() == "Linux":
+        from agam import linux_watchdog
+
+        healthy, detail = linux_watchdog.health(home)
+        _check(
+            "systemd user watchdog", healthy, detail,
+            fix=f"{linux_watchdog.ENABLE} or run one batch with uv run agam watchdog",
+        )
+        if healthy is False:
+            fails += 1
 
     print("")
     if fails:
@@ -1979,6 +2030,7 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     ]
     codex_hook_files = [
         codex / "hooks" / "agam" / "graph_recall.py",
+        codex / "hooks" / "agam" / "scope_guard.py",
         codex / "hooks" / "agam" / "codex_stop.py",
         codex / "hooks" / "agam" / "lesson_activate.py",
         codex / "hooks" / "agam" / "lesson_activate_post.py",
@@ -2064,6 +2116,11 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             tuple(str(path) for path in codex_hook_files),
         ):
             plan.append(("clean-codex-hooks", codex_hooks_path))
+    remove_systemd = False
+    if remove_shared and sys.platform == "linux":
+        from agam import linux_watchdog
+
+        remove_systemd = linux_watchdog.installed(home)
     if remove_shared:
         for data_dir in shared_data_dirs:
             if not data_dir.exists():
@@ -2072,12 +2129,14 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     if remove_shared and plist_path.exists():
         plan.append(("delete-plist", plist_path))
 
-    if not plan:
+    if not plan and not remove_systemd:
         print("[agam uninstall] nothing to remove. Agam isn't installed here.")
         return 0
 
     if not args.confirm:
         print("[agam uninstall] DRY RUN. Would do:")
+        if remove_systemd:
+            print(f"  stop and remove Agam user timer and service: {linux_watchdog.unit_dir(home)}")
         for action, p in plan:
             verb = {
                 "move": "move to .uninstalled-<ts>/",
@@ -2092,6 +2151,15 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             print("[agam uninstall] --purge will permanently delete data.")
         print("[agam uninstall] re-run with --confirm to proceed.")
         return 0
+
+    # Do not move the queue or unhook agents while a service may still be running.
+    if remove_systemd:
+        try:
+            linux_watchdog.uninstall(home)
+        except OSError as exc:
+            print(f"[agam uninstall] systemd cleanup failed: {exc}", file=sys.stderr)
+            return 1
+        print("[agam uninstall] removed Agam user timer and service")
 
     errors: list[str] = []
     for action, p in plan:
@@ -2365,6 +2433,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Agent(s) to wire (repeatable). Omit to auto-detect + prompt.",
     )
     p_init.set_defaults(func=_cmd_init)
+
+    sub.add_parser(
+        "watchdog", help="Process one batch of queued sessions in the foreground."
+    ).set_defaults(func=_cmd_watchdog)
 
     # -- bootstrap
     p_boot = sub.add_parser(

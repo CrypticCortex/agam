@@ -1,0 +1,11 @@
+# Managed by Agam
+[Unit]
+Description=Process completed Agam sessions
+ConditionPathExists=%h/.agam/hooks/agam_watchdog.sh
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+UMask=0077
+EnvironmentFile=%h/.agam/watchdog.env
+ExecStart=/bin/bash %h/.agam/hooks/agam_watchdog.sh

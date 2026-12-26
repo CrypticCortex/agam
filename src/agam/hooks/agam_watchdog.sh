@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host-side launchd-fired job. Drains the watchdog queue using a cascade
+# Host-side scheduled job. Drains the watchdog queue using a cascade
 # that mirrors `agam.invoker.resolve_invoker()`:
 #
 #   1. AGAM_INVOKER=host or AGAM_WATCHDOG_MODE=host  -> force host invoker.
@@ -10,7 +10,7 @@
 #      cursor-agent, then codex. (Each CLI owns its own authentication.)
 #   6. None of the above -> log no-invoker and exit (queue preserved).
 #
-# The container/host resolution mirrors ``agam.invoker``. This launchd script
+# The container/host resolution mirrors ``agam.invoker``. This script
 # also selects among supported host CLIs because it runs without guaranteed
 # access to the agam Python environment.
 #
@@ -21,7 +21,7 @@
 #   AGAM_CONTAINER_PATTERN regex (default claude-code)
 #   AGAM_CONTAINER_NAME    exact name override
 #   AGAM_LLM_CLI_PIN       claude | cursor-agent | codex (host override)
-#   AGAM_LLM_CLI_PATH      absolute host CLI executable path (launchd-safe)
+#   AGAM_LLM_CLI_PATH      absolute host CLI executable path
 #   AGAM_MAX_PER_RUN       max entries drained per tick (default 25). Bounds
 #                          one pass so a backlog after downtime can't fire an
 #                          unbounded number of enrichment runs at once.
@@ -101,7 +101,7 @@ probe_host() {
     # Auth lives in each tool's own store; real auth failures surface at run.
     #
     # AGAM_LLM_CLI_PATH is checked first. The neutral installer records an
-    # absolute path because launchd's fixed PATH may not include npm/nvm/asdf
+    # absolute path because the scheduler's PATH may not include npm/nvm/asdf
     # shims. A stale path falls through to the normal probe cascade.
     if [[ -n "${AGAM_LLM_CLI_PATH:-}" ]]; then
         local cli_path="$AGAM_LLM_CLI_PATH"
@@ -307,7 +307,7 @@ run_entry() {
             # NOT ~/.claude/tools/). Without these the inner script raises
             # FileNotFoundError calling apply_proposals.py and every queued
             # session ends up in queue-errors/.
-            # Resolve dirs from env (the launchd plist sets these to the shared
+            # Resolve dirs from env (the scheduler sets these to the shared
             # ~/.agam location). Fall back to the legacy ~/.claude layout only
             # when nothing is set, so old installs keep working pre-upgrade.
             HOOKS_DIR_RESOLVED="${AGAM_HOOKS_DIR:-$HOME/.claude/hooks}"
