@@ -55,12 +55,12 @@ def _init_paths(session_id):
     SEEN_FILE = os.path.join(tempfile.gettempdir(), f"lesson-seen-{safe_id}.txt")
 
 
-def _cache_fresh():
+def _cache_fresh(db_path, cache_file):
     import time
     try:
-        cached_at = os.path.getmtime(CACHE_FILE)
-        newest = os.path.getmtime(DB_PATH)
-        wal = str(DB_PATH) + "-wal"
+        cached_at = os.path.getmtime(cache_file)
+        newest = os.path.getmtime(db_path)
+        wal = str(db_path) + "-wal"
         if os.path.exists(wal):
             newest = max(newest, os.path.getmtime(wal))
         return newest < cached_at and 0 <= time.time() - cached_at < CACHE_MAX_AGE
@@ -68,11 +68,11 @@ def _cache_fresh():
         return False
 
 
-def load_trigger_index():
+def _load_trigger_index(db_path, cache_file):
     """Load trigger index from cache or build from SQLite."""
-    if CACHE_FILE and _cache_fresh():
+    if cache_file and _cache_fresh(db_path, cache_file):
         try:
-            with open(CACHE_FILE) as f:
+            with open(cache_file) as f:
                 cached = json.load(f)
             # Validate schema: must carry all current trigger kinds. Older
             # caches without 'file' force a rebuild so a hook upgrade is
@@ -85,11 +85,11 @@ def load_trigger_index():
     # Build from SQLite
     index = {"tool": [], "error": [], "file": []}
 
-    if not os.path.exists(DB_PATH):
+    if not os.path.exists(db_path):
         return index
 
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=2)
+        conn = sqlite3.connect(db_path, timeout=2)
         conn.execute("PRAGMA journal_mode=WAL")
 
         rows = conn.execute("""
@@ -164,7 +164,7 @@ def load_trigger_index():
 
         # Cache
         try:
-            with open(CACHE_FILE, "w") as f:
+            with open(cache_file, "w") as f:
                 json.dump(index, f)
         except OSError:
             pass
@@ -173,6 +173,10 @@ def load_trigger_index():
         pass
 
     return index
+
+
+def load_trigger_index():
+    return _load_trigger_index(DB_PATH, CACHE_FILE)
 
 
 def get_session_seen():

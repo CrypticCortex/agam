@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["networkx"]
+# dependencies = []
 # ///
 """
 Knowledge graph -- SQLite-backed entity-relationship graph with full-text search
@@ -212,7 +212,7 @@ def query_cmd(name):
 
     props = db.execute("SELECT key, value FROM properties WHERE entity_id=?", (eid,)).fetchall()
     if props:
-        print(f"\n  Properties:")
+        print("\n  Properties:")
         for k, v in props:
             print(f"    {k}: {v}")
 
@@ -226,17 +226,17 @@ def query_cmd(name):
     """, (eid,)).fetchall()
 
     if outgoing:
-        print(f"\n  Outgoing:")
+        print("\n  Outgoing:")
         for rel, tname, ttype, w in outgoing:
             conf = f" [{w}]" if w != 1.0 else ""
             print(f"    --[{rel}]--> {tname} ({ttype}){conf}")
     if incoming:
-        print(f"\n  Incoming:")
+        print("\n  Incoming:")
         for rel, sname, stype, w in incoming:
             conf = f" [{w}]" if w != 1.0 else ""
             print(f"    <--[{rel}]-- {sname} ({stype}){conf}")
     if not outgoing and not incoming:
-        print(f"\n  (no relationships)")
+        print("\n  (no relationships)")
     print()
 
 
@@ -350,37 +350,46 @@ def traverse_cmd(name, depth=2):
 
 
 def path_cmd(name1, name2):
-    try:
-        import networkx as nx
-    except ImportError:
-        print("[FAIL] networkx required for path finding")
-        sys.exit(1)
+    """Breadth-first search over indexed incident edges in a consistent snapshot."""
+    from collections import deque
+    from contextlib import closing
 
-    db = get_db()
-    id1 = get_entity_id(db, name1)
-    id2 = get_entity_id(db, name2)
+    with closing(get_db()) as db:
+        db.execute("BEGIN")
+        source, target = get_entity_id(db, name1), get_entity_id(db, name2)
+        queue = deque([source])
+        names = {source: name1}
+        parent = {}
+        while queue and target not in names:
+            node = queue.popleft()
+            for other, name, edge in db.execute(
+                """SELECT e.id, e.name, r.relation FROM relationships r
+                   JOIN entities e ON e.id=r.target_id WHERE r.source_id=?
+                   UNION ALL
+                   SELECT e.id, e.name, '~' || r.relation FROM relationships r
+                   JOIN entities e ON e.id=r.source_id WHERE r.target_id=?""",
+                (node, node),
+            ):
+                if other in names:
+                    continue
+                names[other] = name
+                parent[other] = (node, edge)
+                if other == target:
+                    break
+                queue.append(other)
 
-    G = nx.DiGraph()
-    rows = db.execute("""
-        SELECT s.name, r.relation, t.name FROM relationships r
-        JOIN entities s ON r.source_id = s.id
-        JOIN entities t ON r.target_id = t.id
-    """).fetchall()
-    for src, rel, tgt in rows:
-        G.add_edge(src, tgt, relation=rel)
-        G.add_edge(tgt, src, relation=f"~{rel}")  # undirected traversal
-
-    try:
-        path = nx.shortest_path(G, name1, name2)
-        print(f"\n  Shortest path ({len(path)-1} hops):")
-        for i in range(len(path) - 1):
-            edge_data = G.edges[path[i], path[i+1]]
-            print(f"    {path[i]} --[{edge_data['relation']}]--> {path[i+1]}")
-        print()
-    except nx.NetworkXNoPath:
+    if target not in names:
         print(f"  No path between '{name1}' and '{name2}'")
-    except nx.NodeNotFound as e:
-        print(f"  {e}")
+        return
+    path = []
+    while target != source:
+        prev, edge = parent[target]
+        path.append((names[prev], edge, names[target]))
+        target = prev
+    print(f"\n  Shortest path ({len(path)} hops):")
+    for first, relation, second in reversed(path):
+        print(f"    {first} --[{relation}]--> {second}")
+    print()
 
 
 def neighbors_cmd(name, relation_type=None):
@@ -464,7 +473,7 @@ def stats_cmd():
     rel_types = db.execute("SELECT COUNT(DISTINCT relation) FROM relationships").fetchone()[0]
     size_kb = DB_PATH.stat().st_size / 1024 if DB_PATH.exists() else 0
 
-    print(f"\n  Knowledge Graph Stats:")
+    print("\n  Knowledge Graph Stats:")
     print(f"    Entities:      {entities}")
     print(f"    Relationships: {rels}")
     print(f"    Properties:    {props}")
@@ -562,7 +571,7 @@ def delete_relation_cmd(src, relation, target):
     if cur.rowcount:
         print(f"[OK] Removed {src} --[{relation}]--> {target}")
     else:
-        print(f"[FAIL] Relationship not found")
+        print("[FAIL] Relationship not found")
 
 
 def export_cmd(filepath=None):
@@ -592,26 +601,48 @@ def export_cmd(filepath=None):
 
 
 def import_cmd(filepath):
+    """Apply one export transactionally, then refresh the name cache once."""
+    from contextlib import closing
+
     with open(filepath) as f:
         data = json.load(f)
-
-    db = get_db()
-    for e in data.get("entities", []):
-        entity_cmd(e["name"], e["type"], e.get("description", ""))
-
-    for r in data.get("relationships", []):
-        try:
-            relate_cmd(r["source"], r["relation"], r["target"], r.get("weight", 1.0))
-        except SystemExit:
-            pass
-
-    for p in data.get("properties", []):
-        try:
-            prop_cmd(p["entity"], p["key"], p["value"])
-        except SystemExit:
-            pass
-
-    print(f"[OK] Imported from {filepath}")
+    stamp = now()
+    with closing(get_db()) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                """INSERT INTO entities(name,type,description,created,updated)
+                   VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+                   type=excluded.type, description=excluded.description, updated=excluded.updated""",
+                ((normalize_name(e["name"]), e["type"], e.get("description", ""), stamp, stamp)
+                 for e in data.get("entities", [])),
+            )
+            # Resolve references via indexed joins. As with previous imports,
+            # skip orphaned references and keep an existing edge's confidence.
+            edges = data.get("relationships", [])
+            inserted = db.executemany(
+                """INSERT INTO relationships(source_id,target_id,relation,weight,created)
+                   SELECT s.id,t.id,?,?,? FROM entities s, entities t
+                   WHERE s.name=? AND t.name=?
+                   ON CONFLICT(source_id,target_id,relation) DO NOTHING""",
+                ((r["relation"], r.get("weight", 1.0), stamp,
+                  normalize_name(r["source"]), normalize_name(r["target"])) for r in edges),
+            ).rowcount
+            props = data.get("properties", [])
+            updated = db.executemany(
+                """INSERT INTO properties(entity_id,key,value,updated)
+                   SELECT id,?,?,? FROM entities WHERE name=?
+                   ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value, updated=excluded.updated""",
+                ((p["key"], p["value"], stamp, normalize_name(p["entity"])) for p in props),
+            ).rowcount
+            if data.get("entities"):
+                for table in ("entities_fts", "entities_fts_v2"):
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                        db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+        if data.get("entities"):
+            refresh_cache(db)
+    skipped = len(edges) + len(props) - inserted - updated
+    print(f"[OK] Imported from {filepath} ({skipped} duplicate or unresolved references skipped)")
 
 
 def uncertain_cmd(threshold=0.5):

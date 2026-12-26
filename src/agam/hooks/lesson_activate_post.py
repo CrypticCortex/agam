@@ -20,14 +20,12 @@ Environment variables:
 import json
 import os
 import re
-import sqlite3
 import sys
 import tempfile
 
 DB_PATH = os.environ.get(
     "AGAM_KG_PATH", os.path.expanduser("~/.agam/knowledge/graph.db")
 )
-CACHE_MAX_AGE = 3600
 
 # File paths set in main() after parsing session_id from stdin
 CACHE_FILE = ""
@@ -42,81 +40,13 @@ def _init_paths(session_id):
     SEEN_FILE = os.path.join(tempfile.gettempdir(), f"lesson-seen-{safe_id}.txt")
 
 
-def _cache_fresh():
-    import time
-    try:
-        cached_at = os.path.getmtime(CACHE_FILE)
-        newest = os.path.getmtime(DB_PATH)
-        wal = str(DB_PATH) + "-wal"
-        if os.path.exists(wal):
-            newest = max(newest, os.path.getmtime(wal))
-        return newest < cached_at and 0 <= time.time() - cached_at < CACHE_MAX_AGE
-    except OSError:
-        return False
-
-
 def load_trigger_index():
-    """Load from cache built by lesson_activate.py, or build fresh."""
-    if CACHE_FILE and _cache_fresh():
-        try:
-            with open(CACHE_FILE) as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    # Build from SQLite (same as lesson_activate.py)
-    index = {"tool": [], "error": []}
-    if not os.path.exists(DB_PATH):
-        return index
-
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=2)
-        conn.execute("PRAGMA journal_mode=WAL")
-        rows = conn.execute("""
-            SELECT e.name, e.description, p.key, p.value
-            FROM entities e
-            JOIN properties p ON e.id = p.entity_id
-            WHERE e.type = 'lesson'
-              AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
-                              AND s.key='status' AND s.value='obsolete')
-              AND p.key IN ('trigger-tool', 'trigger-error', 'severity')
-        """).fetchall()
-
-        lessons = {}
-        for name, desc, key, value in rows:
-            if name not in lessons:
-                lessons[name] = {"name": name, "desc": desc, "severity": "medium"}
-            if key == "severity":
-                lessons[name]["severity"] = value
-            elif key == "trigger-tool":
-                try:
-                    for p in json.loads(value):
-                        index["tool"].append({"pattern": p.lower(), "lesson": name, "severity": None})
-                except json.JSONDecodeError:
-                    pass
-            elif key == "trigger-error":
-                try:
-                    for p in json.loads(value):
-                        index["error"].append({"pattern": p.lower(), "lesson": name, "severity": None})
-                except json.JSONDecodeError:
-                    pass
-
-        conn.close()
-
-        for entry in index["tool"] + index["error"]:
-            lesson_data = lessons.get(entry["lesson"], {})
-            entry["severity"] = lesson_data.get("severity", "medium")
-            entry["desc"] = lesson_data.get("desc", "")
-
-        try:
-            with open(CACHE_FILE, "w") as f:
-                json.dump(index, f)
-        except OSError:
-            pass
-    except Exception:
-        pass
-
-    return index
+    """Both standalone hooks ship together and share one index format."""
+    if __package__:
+        from .lesson_activate import _load_trigger_index
+    else:
+        from lesson_activate import _load_trigger_index
+    return _load_trigger_index(DB_PATH, CACHE_FILE)
 
 
 def get_session_seen():
