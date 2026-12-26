@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 from pathlib import Path
 
-from . import conversations
+from . import conversations, recall_receipts, work_memory
 from .continuity import context_for
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="agam history")
-    parser.add_argument("action", choices=("search", "context", "status", "import", "publish", "wire"))
+    parser.add_argument("action", choices=("search", "context", "status", "import", "publish", "wire",
+                                              "handoff", "decision", "failure", "retract", "metrics", "feedback"))
     parser.add_argument("query", nargs="?", default="")
     parser.add_argument("--agent", choices=sorted(conversations.AGENTS), required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -24,12 +26,51 @@ def main(argv=None):
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--limit", type=int, default=12)
     parser.add_argument("--event-id", default="")
+    parser.add_argument("--work", default="", help="Work item key, for example PR-123.")
+    parser.add_argument("--state", help="Current handoff state.")
+    parser.add_argument("--next", dest="next_step", help="Next handoff step.")
+    parser.add_argument("--open", dest="open_loops", help="Unresolved handoff questions.")
+    parser.add_argument("--reason", help="Why an attempted approach failed.")
+    parser.add_argument("--turn", default="", help="Stable turn ID for a measured context packet.")
     options = parser.parse_args(argv)
+    if options.work and not work_memory.WORK.fullmatch(options.work):
+        parser.error("work item must be a short alphanumeric key with optional dots, dashes or underscores")
+    if options.action in {"handoff", "decision", "failure", "feedback", "retract"} and not options.session.strip():
+        parser.error("a writer or reader --session is required")
+    try:
+        return _run(options, parser)
+    except (OSError, ValueError, sqlite3.Error):
+        print(json.dumps({"status": "unavailable"}))
+        return 1
+
+
+def _run(options, parser):
     if options.action == "search":
-        result = conversations.search(options.root, agent=options.agent, query=options.query, limit=options.limit, event_id=options.event_id)
+        result = conversations.search(options.root, agent=options.agent, query=options.query, limit=options.limit,
+                                      event_id=options.event_id, work=options.work)
     elif options.action == "context":
-        print(context_for(options.root, agent=options.agent, session_id=options.session, cwd=options.cwd, prompt=options.query))
+        print(context_for(options.root, agent=options.agent, session_id=options.session, cwd=options.cwd, prompt=options.query,
+                          work=options.work, turn_id=options.turn))
         return 0
+    elif options.action in ("handoff", "failure", "decision"):
+        values = {"State": options.state, "Next": options.next_step, "Open": options.open_loops,
+                  "Decision": options.query, "Tried": options.query, "Failed because": options.reason}
+        try:
+            text = work_memory.format_note(options.action, options.work, values)
+        except ValueError:
+            parser.error("provide --work and single-line fields: handoff --state STATE --next STEP [--open LOOPS], "
+                         "decision TEXT, or failure ATTEMPT --reason REASON (max 1024 bytes per field)")
+        result = conversations.capture(options.root, agent=options.agent, session_id=options.session,
+                                       turn_id="note", role="assistant", text=text, cwd=options.cwd, note=True)
+    elif options.action == "retract":
+        result = conversations.retract(options.root, agent=options.agent, session_id=options.session, cwd=options.cwd)
+    elif options.action == "metrics":
+        result = recall_receipts.metrics(options.root, agent=options.agent, cwd=options.cwd)
+    elif options.action == "feedback":
+        if options.query not in ("used", "ignored") or not options.event_id:
+            parser.error("feedback requires used or ignored and --event-id")
+        result = recall_receipts.feedback(options.root, agent=options.agent, cwd=options.cwd,
+                                          session_id=options.session, event_ids=[options.event_id], outcome=options.query)
     elif options.action == "status":
         policy = conversations.load_policy(options.root)
         config = policy["agents"].get(options.agent, {}) if policy else {}
@@ -50,5 +91,6 @@ def main(argv=None):
         from .continuity_install import wire
         result = wire(home=options.home, agent=options.agent, history_root=options.root)
     print(json.dumps(result, ensure_ascii=True, indent=2))
-    # ingest_file succeeds only as "ready" (published) or "captured" (stored, publication pending).
-    return 1 if options.action == "import" and result.get("status") not in ("ready", "captured") else 0
+    if options.action in {"import", "handoff", "decision", "failure", "retract", "feedback", "metrics"}:
+        return int(result.get("status") not in {"ready", "captured", "retracted", "recorded", "ok"})
+    return 0

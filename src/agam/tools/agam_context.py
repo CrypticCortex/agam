@@ -140,7 +140,10 @@ def git_log_for_path(path, n=10):
 def recently_active_entities(db, n=5):
     """Get n most recently updated entities."""
     rows = db.execute(
-        "SELECT name, type, description FROM entities ORDER BY updated DESC LIMIT ?",
+        """SELECT name, type, description FROM entities e
+           WHERE NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                             AND s.key='status' AND s.value='obsolete')
+           ORDER BY updated DESC LIMIT ?""",
         (n,)
     ).fetchall()
     return [dict(r) for r in rows]
@@ -180,24 +183,20 @@ def scan_project_lessons(db):
         return ""
 
     rows = db.execute("""
-        SELECT e.name, e.description, p.value
+        SELECT e.name, e.description, p.value, COALESCE(severity.value, 'medium')
         FROM entities e
         JOIN properties p ON e.id = p.entity_id
+        LEFT JOIN properties severity ON severity.entity_id=e.id AND severity.key='severity'
         WHERE e.type = 'lesson' AND p.key = 'trigger-context'
+          AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                          AND s.key='status' AND s.value='obsolete')
     """).fetchall()
 
     matched = []
-    for name, desc, ctx_json in rows:
+    for name, desc, ctx_json, severity in rows:
         try:
             tags = json.loads(ctx_json)
             if signals & set(tags):
-                # Get severity
-                sev_row = db.execute("""
-                    SELECT p.value FROM properties p
-                    JOIN entities e ON p.entity_id = e.id
-                    WHERE e.name = ? AND p.key = 'severity'
-                """, (name,)).fetchone()
-                severity = dict(sev_row)["value"] if sev_row else "medium"
                 matched.append((name, desc, severity))
         except (json.JSONDecodeError, TypeError):
             continue
@@ -452,6 +451,8 @@ def cmd_direction():
             FROM entities e
             JOIN properties p ON e.id = p.entity_id
             WHERE e.type = 'goal' AND p.key IN ('stall_signal', 'status', 'blocker')
+              AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                              AND s.key='status' AND s.value='obsolete')
         """).fetchall()
         if rows:
             parts.append("\n## Graph Stall Data")
@@ -545,6 +546,8 @@ def cmd_render_rule(max_entities=12):
                    FROM entities e JOIN properties p ON e.id = p.entity_id
                    WHERE e.type = 'lesson' AND p.key = 'severity'
                          AND p.value = 'high'
+                         AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                                         AND s.key='status' AND s.value='obsolete')
                    LIMIT 5"""
             ).fetchall()
         except sqlite3.Error:

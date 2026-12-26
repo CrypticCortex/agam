@@ -55,39 +55,51 @@ def _init_paths(session_id):
     SEEN_FILE = os.path.join(tempfile.gettempdir(), f"lesson-seen-{safe_id}.txt")
 
 
-def load_trigger_index():
-    """Load trigger index from cache or build from SQLite."""
+def _cache_fresh(db_path, cache_file):
     import time
+    try:
+        cached_at = os.path.getmtime(cache_file)
+        newest = os.path.getmtime(db_path)
+        wal = str(db_path) + "-wal"
+        if os.path.exists(wal):
+            newest = max(newest, os.path.getmtime(wal))
+        return newest < cached_at and 0 <= time.time() - cached_at < CACHE_MAX_AGE
+    except OSError:
+        return False
 
-    if CACHE_FILE and os.path.exists(CACHE_FILE):
-        age = time.time() - os.path.getmtime(CACHE_FILE)
-        if age < CACHE_MAX_AGE:
-            try:
-                with open(CACHE_FILE) as f:
-                    cached = json.load(f)
-                # Validate schema: must carry all current trigger kinds. Older
-                # caches without 'file' force a rebuild so a hook upgrade is
-                # picked up without manually invalidating /tmp.
-                if all(k in cached for k in ("tool", "error", "file")):
-                    return cached
-            except (json.JSONDecodeError, OSError):
-                pass
+
+def _load_trigger_index(db_path, cache_file):
+    """Load trigger index from cache or build from SQLite."""
+    if cache_file and _cache_fresh(db_path, cache_file):
+        try:
+            with open(cache_file) as f:
+                cached = json.load(f)
+            # Validate schema: must carry all current trigger kinds. Older
+            # caches without 'file' force a rebuild so a hook upgrade is
+            # picked up without manually invalidating /tmp.
+            if all(k in cached for k in ("tool", "error", "file")):
+                return cached
+        except (json.JSONDecodeError, OSError):
+            pass
 
     # Build from SQLite
     index = {"tool": [], "error": [], "file": []}
 
-    if not os.path.exists(DB_PATH):
+    if not os.path.exists(db_path):
         return index
 
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=2)
+        conn = sqlite3.connect(db_path, timeout=2)
         conn.execute("PRAGMA journal_mode=WAL")
 
         rows = conn.execute("""
             SELECT e.name, e.description, p.key, p.value
             FROM entities e
             JOIN properties p ON e.id = p.entity_id
-            WHERE e.type = 'lesson' AND p.key IN (
+            WHERE e.type = 'lesson'
+              AND NOT EXISTS (SELECT 1 FROM properties s WHERE s.entity_id=e.id
+                              AND s.key='status' AND s.value='obsolete')
+              AND p.key IN (
                 'trigger-tool', 'trigger-error', 'trigger-file', 'severity', 'reminder'
             )
         """).fetchall()
@@ -152,7 +164,7 @@ def load_trigger_index():
 
         # Cache
         try:
-            with open(CACHE_FILE, "w") as f:
+            with open(cache_file, "w") as f:
                 json.dump(index, f)
         except OSError:
             pass
@@ -161,6 +173,10 @@ def load_trigger_index():
         pass
 
     return index
+
+
+def load_trigger_index():
+    return _load_trigger_index(DB_PATH, CACHE_FILE)
 
 
 def get_session_seen():

@@ -16,6 +16,12 @@ content-free registry, policy, and manifest metadata plus the opaque vault IDs
 selected for Codex. Display names never become filesystem paths or permission
 rules.
 
+On Linux, a second selectable profile, `agam_vaults_readonly`, starts with
+minimal runtime access and grants the Codex executable, metadata and selected
+vaults read access. It has no workspace grant. This permits read-only lookups
+on systems affected by [openai/codex#54565](https://github.com/openai/codex/issues/54565).
+Refresh wiring when the selected vaults or CLI installation path changes.
+
 The profile does not reopen unselected vaults, sealed staging, or legacy
 shared-graph paths. The `PreToolUse` scope guard is defense in depth: it
 blocks direct, escaped, indirect, symlinked, URI, shell, Python, SQLite, and
@@ -65,8 +71,9 @@ and low-confidence results become `REVIEW` and are omitted until resolved.
 Codex readability is independent of classification: it comes only from the
 registry's explicit Codex selection.
 
-Properties follow their entity. Relationships are copied only when both ends
-land in the same physical store; cross-scope edges are omitted. Publication
+Properties follow their entity. The `superseded-by` property names another
+entity, so it follows the relationship rule. Both endpoints must land in the
+same physical store before the link is copied. Publication
 builds every active immutable store first and switches `active.json` only after
 validation succeeds. Manifests contain relative store paths, hashes, model,
 timestamps, and aggregate counts—not entity text or source paths.
@@ -116,7 +123,8 @@ permission profile. After `agam wire codex`:
 
 1. Open `/hooks`, review the absolute commands under
    `~/.codex/hooks/agam`, and trust them.
-2. Open `/permissions` and select `agam_scoped`.
+2. Open `/permissions` and select `agam_scoped` for workspace editing. For
+   read-only lookups on Linux, select `agam_vaults_readonly`.
 3. If wiring reports `legacy-sandbox-conflict`, resolve the legacy sandbox
    setting before selecting the profile.
 4. Run `agam wire codex --show` and confirm the expected opaque vault IDs are

@@ -143,17 +143,16 @@ def _find_resource(relpath: str) -> Path:
     for development checkouts where templates/prompts/knowledge live at
     the top level instead of inside the package.
 
-    This dual-lookup is a Task-16-internal compromise. Follow-up work can
-    move the files into the package and delete the repo-root branch.
+    The wheel includes an explicit list of resources in pyproject.toml.
     """
     here = Path(__file__).resolve().parent  # src/agam/
-    # Package layout (future): src/agam/templates/..., src/agam/prompts/...
+    # Installed package layout.
     pkg_candidate = here / relpath
     if pkg_candidate.exists():
         return pkg_candidate
-    # Repo-root layout (current): templates/..., prompts/..., knowledge/...
+    # Source checkout layout.
     root_candidate = here.parent.parent / relpath
-    if root_candidate.exists():
+    if here.parent.name == "src" and root_candidate.exists():
         return root_candidate
     raise FileNotFoundError(
         f"installer resource not found: {relpath} "
@@ -211,8 +210,9 @@ def _prompt_answers(home: Path) -> Answers:  # pragma: no cover - interactive
         "Where do your projects live?",
         default=str(home / "coding"),
     ).ask()
+    default_platform = {"darwin": "mac", "linux": "linux"}.get(sys.platform, "other")
     platform = questionary.select(
-        "Platform?", choices=list(PLATFORMS), default="mac"
+        "Platform?", choices=list(PLATFORMS), default=default_platform
     ).ask()
     bootstrap_now = questionary.confirm(
         "Bootstrap knowledge graph with starter entities now?",
@@ -847,6 +847,7 @@ class MultiInstallResult:
     targets: list[str]
     migration_status: str
     wrote_plist: bool = False
+    wrote_systemd: bool = False
 
 
 def run_install(
@@ -864,7 +865,10 @@ def run_install(
          (only if absent, so migrated/edited data is preserved), prompts.
       3. Install a shared hooks/tools copy under ~/.agam for the watchdog.
       4. Install per-agent wiring for each selected target.
-      5. (mac) Render the watchdog plist pointing at the shared home.
+      5. Render launchd or systemd files. The CLI activates the scheduler.
+
+    By default use the selected platform. An explicit write_plist retains
+    the legacy override: True forces launchd, False skips scheduling.
 
     ``targets`` is a list of agent names ("claude", "cursor", "codex").
     """
@@ -879,6 +883,15 @@ def run_install(
         resolved = answers
     else:
         resolved = Answers.from_dict(answers)
+
+    systemd_files = {}
+    if write_plist is None and resolved.platform == "linux":
+        from agam import linux_watchdog
+
+        templates = _find_resource(f"templates/{linux_watchdog.SERVICE}").parent
+        systemd_files = linux_watchdog.prepare(
+            home, templates, *_resolve_watchdog_llm_cli(targets)
+        )
 
     migration_status, _ = migrate_if_needed(home)
 
@@ -927,6 +940,8 @@ def run_install(
     if write_plist is None:
         write_plist = resolved.platform == "mac"
     wrote_plist = False
+    if systemd_files:
+        linux_watchdog.install(systemd_files)
     if write_plist:
         llm_cli_pin, llm_cli_path = _resolve_watchdog_llm_cli(installed)
         if _render_neutral_plist(
@@ -944,6 +959,7 @@ def run_install(
         targets=installed,
         migration_status=migration_status,
         wrote_plist=wrote_plist,
+        wrote_systemd=bool(systemd_files),
     )
 
 
