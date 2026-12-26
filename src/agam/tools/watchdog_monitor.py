@@ -10,7 +10,7 @@ Usage:
     watchdog_monitor.py queue                 pending queue only
     watchdog_monitor.py log [N]               last N watchdog-log events (default 20)
     watchdog_monitor.py processed             last 10 processed sessions
-    watchdog_monitor.py kickstart             trigger launchd agent once
+    watchdog_monitor.py kickstart             trigger the scheduled job once
     watchdog_monitor.py sync <idx>            force-sync queue row <idx> (bypass gates)
     watchdog_monitor.py sync --all            detached bg drain, survives terminal close
                                               (adds --include-done to also redo 'done' rows,
@@ -332,7 +332,7 @@ def cmd_status(interactive: bool = True) -> int:
 
     print("ACTIONS")
     print("-" * 72)
-    print("  [k] kickstart launchd watchdog (respects all gates)")
+    print("  [k] kickstart scheduled watchdog (respects all gates)")
     print("  [s <idx>] force-sync queue row <idx> now (bypasses idle/daycap/dedup)")
     print("  [a] force-sync ALL non-done rows (detached bg; notification on done)")
     print("  [A] same as [a] but in foreground (Ctrl-C to stop)")
@@ -378,11 +378,15 @@ def _handle_action(choice: str, rows: list[dict]) -> int:
 
 
 def cmd_kickstart() -> int:
-    uid = os.getuid()
-    r = subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{uid}/com.claude.agam-watchdog"],
-        capture_output=True, text=True,
-    )
+    if sys.platform == "linux":
+        cmd = ["systemctl", "--user", "start", "--no-block", "agam-watchdog.service"]
+    else:
+        cmd = ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.claude.agam-watchdog"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"kickstart failed: {exc}", file=sys.stderr)
+        return 1
     if r.returncode != 0:
         print(f"kickstart failed: {r.stderr.strip()}", file=sys.stderr)
         return r.returncode

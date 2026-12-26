@@ -10,7 +10,7 @@ substantive completed sessions back into the graph in the background.
 - Identity files at `~/.agam/` (AGAM.md, THISAI.md, MUGAM.md) describe who you are and what you are working on.
 - A SQLite knowledge graph at `~/.agam/knowledge/graph.db` stores entities and relationships with FTS5 search.
 - Claude Code and Codex use `UserPromptSubmit` hooks for prompt-specific recall. Cursor receives a refreshed always-on rule digest.
-- Agent stop/session-end hooks enqueue substantive work for a launchd-managed watchdog, with `source-agent` provenance preserved.
+- Agent stop/session-end hooks enqueue substantive work for a shared background worker, with `source-agent` provenance preserved.
 - `agam bootstrap` can seed the graph from existing Claude Code transcripts in `~/.claude/projects/`.
 - Opt-in conversation continuity (`agam history wire`) gives a new session the recent turns of earlier sessions in the same project, across agents.
 - With continuity wired, live activity traces tell Claude Code and Codex sessions which files other sessions are editing, with no tool call from the agent. See [Conversation continuity and live activity](#conversation-continuity-and-live-activity-opt-in).
@@ -22,20 +22,20 @@ through Claude, Cursor Agent, or Codex.
 
 ## Prerequisites
 
-- macOS. Only platform supported in v1.
+- macOS or Linux with Bash. Automatic scheduling uses launchd on macOS and a systemd user timer on Linux. Linux also supports manual processing.
 - At least one supported agent installed and authenticated on the host (Claude Code, Cursor Agent, or Codex), or Claude Code available in a devcontainer.
 - [uv](https://docs.astral.sh/uv/) for Python execution.
 - Python 3.11 or newer (uv will fetch one if you do not have it).
-- Optional: Docker Desktop with a running Claude Code devcontainer. Docker is only needed for container-based Claude enrichment; host Claude, Cursor, and Codex modes work without it.
+- Optional: Docker with a running Claude Code devcontainer. Docker is only needed for container-based Claude enrichment; host Claude, Cursor, and Codex modes work without it.
 
-The installer stops when `uv` or macOS is missing and warns when no usable host
-CLI or optional Docker runtime is detected. Authentication failures surface
+The installer checks the operating system and requires `uv`. It warns when no
+host CLI or optional Docker runtime is detected. Authentication failures surface
 when the selected CLI is first invoked.
 
 ## Install
 
 ```bash
-git clone <repo-url> ~/coding/agam
+git clone https://github.com/CrypticCortex/agam.git ~/coding/agam
 cd ~/coding/agam
 ./install.sh
 ```
@@ -56,7 +56,7 @@ Codex reports that they are awaiting trust.
 
 `install.sh` does the minimum:
 
-1. Checks for `uv`, a supported agent CLI, Docker (optional), and macOS. Authentication is verified by the selected CLI when it is first invoked.
+1. Checks for `uv`, a supported agent CLI, Docker (optional), and a supported OS. Authentication is verified by the selected CLI when it is first invoked.
 2. Runs `uv sync` to materialize the Python environment.
 3. Delegates to `uv run agam init`, which is the real installer.
 
@@ -64,7 +64,7 @@ Codex reports that they are awaiting trust.
 
 - Renders the shared identity and configuration into `~/.agam/`.
 - Merges agent-specific wiring into the selected Claude, Cursor, and/or Codex configuration without replacing unrelated hooks.
-- Writes the watchdog launchd plist to `~/Library/LaunchAgents/com.agam.watchdog.plist` and loads it.
+- Schedules the worker with `~/Library/LaunchAgents/com.agam.watchdog.plist` on macOS or the [Linux user timer](#linux-background-processing).
 - Creates `~/.agam/knowledge/graph.db` with the FTS5 schema if it does not exist.
 
 Re-running the installer is safe: it refreshes bundled prompts, tools, and the
@@ -89,6 +89,46 @@ You can also drive the wizard non-interactively by feeding it a YAML answer file
 ```bash
 uv run agam init --answers my-answers.yaml
 ```
+
+### Linux background processing
+
+Run `./install.sh` as your normal user. The wizard defaults to `linux` on Linux.
+For an answer file, set `platform: linux`. From the checkout use `uv run agam`
+in place of `agam` unless the virtual environment is active.
+
+Agam installs `agam-watchdog.service` and `agam-watchdog.timer` under
+`$XDG_CONFIG_HOME/systemd/user` (normally `~/.config/systemd/user`). It enables
+the timer in your user session. The first run is five minutes after activation.
+The next run is scheduled five minutes after the previous one finishes.
+Agam leaves the system-wide scheduler and user lingering settings alone.
+
+```bash
+uv run agam doctor
+systemctl --user list-timers agam-watchdog.timer
+journalctl --user -u agam-watchdog.service -n 20
+```
+
+If the user manager is unavailable, installation still sets up the hooks and
+prints a warning. Run `uv run agam watchdog` to process one batch in the
+foreground. Sessions remain queued until a worker can process them. To enable
+the timer later, run these commands from a systemd user session.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agam-watchdog.timer
+```
+
+Re-run the installer to refresh the worker or change its selected CLI. The
+installer writes its paths to `~/.agam/watchdog.env`. Use `systemctl --user
+edit agam-watchdog.service` for service overrides. Uninstalling one agent
+keeps the worker for the remaining agents. Removing the last agent stops the
+worker and removes Agam's units. Use `uv run agam uninstall` to preview first.
+
+**Codex on Linux** can deny reads from a selected vault when the enclosing
+knowledge directory is restricted. This matches
+[Codex issue #54565](https://github.com/openai/codex/issues/54565).
+Agam keeps the parent restriction and requests only read access to selected
+vaults. A healthy timer does not verify access from inside the Codex sandbox.
 
 ### Set up your vaults
 
@@ -182,7 +222,7 @@ Written into `~/.agam/config.yaml` by the installer:
 | `name` | string | Your preferred name, used inside identity files. |
 | `primary-goal` | string | One-line direction that anchors THISAI.md. |
 | `projects-dir` | path | Where your code lives. Used by boot context injection. |
-| `platform` | string | `macos` for v1. |
+| `platform` | string | `mac` for launchd, `linux` for systemd, or `other` to skip scheduler setup. |
 | `container-mode` | string | `auto` for new installs. Retained for compatibility; the watchdog now resolves an invoker at run time. |
 
 Edit this file directly and the next session picks up the changes. Re-run
@@ -198,7 +238,7 @@ identity or graph.
 | `AGAM_CONTAINER_NAME` | unset | Exact container name. Beats the regex above. |
 | `AGAM_WATCHDOG_MODE` | unset | Legacy alias for `AGAM_INVOKER`. Honored for back-compat. |
 | `AGAM_LLM_CLI_PIN` | unset | Pin host enrichment to `claude`, `cursor-agent`, or `codex`. |
-| `AGAM_LLM_CLI_PATH` | unset | Absolute host CLI executable path. The macOS installer records this in the launchd plist so npm/nvm/asdf-installed CLIs remain discoverable under launchd's restricted `PATH`. |
+| `AGAM_LLM_CLI_PATH` | unset | Absolute host CLI executable path. The installer records this path for the background worker, which can have a different `PATH` from your shell. |
 | `AGAM_DATA_HOME` | `~/.agam` | Shared, agent-neutral data root. |
 | `AGAM_HOME` | `~/.agam` | Legacy-compatible identity + log root override. |
 | `AGAM_KG_PATH` | `~/.agam/knowledge/graph.db` | Path to the SQLite graph. |
@@ -215,8 +255,8 @@ watchdog is agent-neutral and chooses a healthy enrichment CLI at run time:
 2. A host CLI, preferring `claude`, then `cursor-agent`, then `codex`.
 3. `AGAM_LLM_CLI_PIN=claude|cursor-agent|codex` overrides that host preference.
 
-On macOS, the installer also stores the selected CLI's resolved absolute path in
-the launchd plist. An explicit `AGAM_LLM_CLI_PATH` must be absolute and
+The installer stores the selected CLI's resolved absolute path in the macOS
+launchd plist or the Linux watchdog environment file. An explicit `AGAM_LLM_CLI_PATH` must be absolute and
 executable; if a stored path later becomes stale, the watchdog falls back to
 the normal pin/PATH probes.
 
@@ -227,7 +267,7 @@ enqueueing itself.
 When a substantive session or turn completes:
 
 - Its agent hook writes or refreshes a file-per-session entry in `~/.agam/queue/`.
-- The launchd watchdog resolves an invoker and drains the queue every few minutes.
+- The scheduled worker resolves an invoker and drains the queue every few minutes.
 - With no healthy invoker, the queue remains untouched and `~/.agam/logs/watchdog.log` records the failed probes for the next tick.
 
 For Codex, each worthwhile Stop event is normalized into a distinct immutable
@@ -396,6 +436,7 @@ The repo at `~/coding/agam` is independent; remove it separately if you no longe
 | `agam init` | Install the shared brain and selected agent wiring. Repeat `--target` for Claude, Cursor, and/or Codex. |
 | `agam bootstrap` | Scan transcripts, estimate cost, extract + reconcile into the knowledge graph. Resumable. |
 | `agam status` | Print install health: paths, graph size, queue depth, container detection, resume state. |
+| `agam watchdog` | Process one batch of queued sessions in the foreground. |
 | `agam doctor` | Run deeper installation and invoker diagnostics. |
 | `agam history` | Opt-in conversation continuity and live activity: `wire`, `search`, `context`, `status`, `import`, `publish`. |
 | `agam tui` | Open the multi-vault operator console for vaults, session ingestion, sealed reviews, activity, and health. |
@@ -406,7 +447,7 @@ The repo at `~/coding/agam` is independent; remove it separately if you no longe
 
 ```
 agam/
-  install.sh              -- macOS host installer. Thin wrapper over agam init.
+  install.sh              -- macOS and Linux host installer. Thin wrapper over agam init.
   src/agam/
     cli.py                -- argparse entrypoint for installation, operations, and maintenance.
     installer.py          -- questionary wizard + settings merge.
