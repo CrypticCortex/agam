@@ -334,6 +334,88 @@ Once wired:
     for each agent and restart it. Codex may ask you to trust the new hooks in
     `/hooks`.
 
+### Handoffs, failed attempts and decisions
+
+Run these commands inside a configured source directory. Replace the example
+session IDs with the writing or reading agent's session ID. Use the same work
+key across agents.
+
+```bash
+agam history handoff --agent claude --root ~/.agam-history --session build-1 \
+  --work PR-42 --state "Build passes" --next "Run migration tests" --open "Check rollback"
+agam history failure "Parallel migration" --reason "SQLite writer lock" \
+  --agent claude --root ~/.agam-history --session build-1 --work PR-42
+agam history decision "Run migrations serially" --work PR-42 \
+  --agent claude --root ~/.agam-history --session build-1
+agam history context --agent codex --root ~/.agam-history --session review-2 --work PR-42
+```
+
+An assistant's complete reply in any of these formats is indexed automatically
+when the hook captures it. Each field occupies one line. Include `Open: none`
+when there are no open questions.
+
+```text
+Work item: PR-42
+State: Build passes
+Next: Run migration tests
+Open: Check rollback
+```
+
+For a failure, replace the last three lines with `Tried: ...` and
+`Failed because: ...`. For a decision, use just `Decision: ...` after the
+work item. Free-form prose remains ordinary searchable conversation evidence.
+The latest handoff and decision replace earlier summaries for that source
+and work key. Different failed approaches coexist. Repeating the same attempt
+updates its explanation. Use distinct work keys for independent decisions.
+
+Each returned note cites the authoring agent, session and event. The hooks
+quote the latest handoffs and matching failures within the context budget.
+`agam history search --work PR-42` narrows a search to current summaries.
+Re-run `agam history wire` for existing integrations. The index covers new
+publications after the upgrade.
+
+To withdraw bad input, run `agam history retract --agent claude --root
+~/.agam-history --session build-1` in its source. This hides that session's
+turns and notes from subsequent recall, retains private evidence and blocks
+recapture under that session ID. Earlier superseded notes stay closed. This
+does not alter an independent graph database or text already delivered.
+
+### Measuring recall
+
+```bash
+agam history metrics --agent codex --root ~/.agam-history
+agam history feedback used --event-id EVENT_ID --session review-2 \
+  --agent codex --root ~/.agam-history
+```
+
+A receipt counts one complete history event in a returned context packet per
+agent, session and stable turn. Repeated hooks with the same IDs count once.
+A context preview only records receipts when given both `--session` and
+`--turn`. Text omitted to meet the byte limit is excluded. A captured reply
+citing an event ID marks its latest receipt in that session as used. Explicit
+`used` or `ignored` feedback updates that receipt. Unrated events stay
+separate. These are evidence of delivery and citation, not a measure of answer
+quality. The local ledger contains event IDs, hashed identifiers and outcomes.
+Metrics are scoped to the current reader, source and policy. Cursor prompt
+events do not emit a history packet. Session-start delivery depends on Cursor.
+
+### Graph maintenance
+
+`agam kg --help` lists the local operator commands. The tool follows
+`AGAM_KG_PATH`, then the shared data home, with a fallback for legacy
+installations. Leave the operator graph outside scoped agent workflows.
+
+```bash
+agam kg entity serial-migration decision "Run migrations serially"
+agam supersede parallel-migration serial-migration --reason "SQLite writer lock"
+agam kg query parallel-migration
+```
+
+Both entities must exist. Supersession closes the old record and records its
+successor and timestamp atomically. It preserves the successor's first
+`valid-from` value. Use `agam obsolete NAME` when there is no successor.
+Re-materialize scoped stores after updating the source graph.
+
 ## Multi-vault TUI
 
 Run the local dashboard with:
@@ -442,7 +524,9 @@ The repo at `~/coding/agam` is independent; remove it separately if you no longe
 | `agam status` | Print install health: paths, graph size, queue depth, container detection, resume state. |
 | `agam watchdog` | Process one batch of queued sessions in the foreground. |
 | `agam doctor` | Run deeper installation and invoker diagnostics. |
-| `agam history` | Opt-in conversation continuity and live activity: `wire`, `search`, `context`, `status`, `import`, `publish`. |
+| `agam history` | Configure continuity, search evidence, manage work notes and inspect recall metrics. |
+| `agam kg` | Inspect or update the local operator graph. |
+| `agam supersede OLD NEW` | Retire a graph entity and preserve the link to its successor. |
 | `agam tui` | Open the multi-vault operator console for vaults, session ingestion, sealed reviews, activity, and health. |
 | `agam uninstall` | Preview or remove selected agent wiring and, when no agents remain, the shared data home. |
 | `agam reset` | Remove bootstrap scratch state (`~/.claude/.agam-bootstrap-state.json` and candidates). Dry-run by default; pass `--confirm` to actually delete. Never touches identity files or the graph. |
@@ -453,12 +537,19 @@ The repo at `~/coding/agam` is independent; remove it separately if you no longe
 agam/
   install.sh              -- macOS and Linux host installer. Thin wrapper over agam init.
   src/agam/
-    cli.py                -- argparse entrypoint for installation, operations, and maintenance.
+    cli.py                -- argparse entrypoint and installation commands.
+    vault_cli.py          -- classification, vaults and agent wiring.
+    graph_cli.py          -- graph lifecycle, maintenance and digest.
+    diagnostics.py        -- installation and scheduler checks.
+    uninstall.py          -- selective removal and backup.
     installer.py          -- questionary wizard + settings merge.
     bootstrap.py          -- scan, extract (Haiku), reconcile (Sonnet), durable state.
     agents/               -- Claude, Cursor, and Codex installation adapters.
     *_hooks_merger.py     -- non-destructive per-agent hook config merging.
     conversations.py      -- policy-bound conversation capture and authorized history views.
+    history_view.py       -- one authorized SQLite snapshot per context packet.
+    work_memory.py        -- structured work notes linked to source events.
+    recall_receipts.py    -- per-reader delivery, citation and feedback counts.
     continuity.py         -- quoted history packet for a new session or prompt.
     activity.py           -- live activity traces (who edited which file) under the same policy.
     continuity_install.py -- `agam history wire`: per-agent continuity and activity hooks.
