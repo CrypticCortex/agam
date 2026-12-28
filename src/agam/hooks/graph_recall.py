@@ -21,9 +21,8 @@ Environment variables:
                         for compatibility with already-installed hooks.
     AGAM_DATA_HOME       Agent-neutral Agam data root. Scoped policy,
                          activation, and stores are resolved beneath it.
-    AGAM_KNOWLEDGE_PROFILE / AGAM_KNOWLEDGE_SCOPES
-                         Optional policy narrowing. These never expand the
-                         agent's explicit registry selection.
+    AGAM_KNOWLEDGE_SCOPES  Comma-separated vault IDs that narrow the grant.
+    AGAM_KNOWLEDGE_PROFILE  Retired. Setting this disables scoped recall.
 """
 
 import hashlib
@@ -35,16 +34,13 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
 
 DB_PATH = ""
-_KG_DIR = ""
-NAMES_CACHE = os.path.join(_KG_DIR, "entity-names.txt")
-CONCEPT_INDEX = os.path.join(_KG_DIR, "concept-index.json")
-IDF_INDEX = os.path.join(_KG_DIR, "idf-index.json")
-SYCOPHANCY_LOG = os.path.join(_KG_DIR, "sycophancy-log.jsonl")
+NAMES_CACHE = CONCEPT_INDEX = IDF_INDEX = SYCOPHANCY_LOG = ""
 AGAM_CONTEXT_TOOL = ""
 SESSION_FILE = ""  # Set in main() after parsing session_id
 _STATE_NAMESPACE = "inactive"
@@ -75,19 +71,22 @@ def _is_codex_recall():
     return _recall_agent() == "codex"
 
 
+def _configure_sidecars(directory):
+    global NAMES_CACHE, CONCEPT_INDEX, IDF_INDEX, SYCOPHANCY_LOG
+    NAMES_CACHE = os.path.join(directory, "entity-names.txt")
+    CONCEPT_INDEX = os.path.join(directory, "concept-index.json")
+    IDF_INDEX = os.path.join(directory, "idf-index.json")
+    SYCOPHANCY_LOG = os.path.join(directory, "sycophancy-log.jsonl")
+
+
 def _configure_legacy_paths():
     """Activate Claude's standalone single-graph runtime contract."""
-    global DB_PATH, _KG_DIR, NAMES_CACHE, CONCEPT_INDEX, IDF_INDEX
-    global SYCOPHANCY_LOG, AGAM_CONTEXT_TOOL, _STATE_NAMESPACE
+    global DB_PATH, AGAM_CONTEXT_TOOL, _STATE_NAMESPACE
     global _SELECTED_STORE, _LEGACY_ACTIVE
     DB_PATH = os.environ.get(
         "AGAM_KG_PATH", os.path.expanduser("~/.agam/knowledge/graph.db")
     )
-    _KG_DIR = os.environ.get("AGAM_KG_DIR") or os.path.dirname(DB_PATH)
-    NAMES_CACHE = os.path.join(_KG_DIR, "entity-names.txt")
-    CONCEPT_INDEX = os.path.join(_KG_DIR, "concept-index.json")
-    IDF_INDEX = os.path.join(_KG_DIR, "idf-index.json")
-    SYCOPHANCY_LOG = os.path.join(_KG_DIR, "sycophancy-log.jsonl")
+    _configure_sidecars(os.environ.get("AGAM_KG_DIR") or os.path.dirname(DB_PATH))
     AGAM_CONTEXT_TOOL = os.environ.get(
         "AGAM_CONTEXT_TOOL",
         os.path.expanduser("~/.agam/tools/agam/agam_context.py"),
@@ -541,15 +540,10 @@ def _resolve_scoped_stores():
 
 
 def _select_store(version, store):
-    global DB_PATH, _KG_DIR, NAMES_CACHE, CONCEPT_INDEX, IDF_INDEX
-    global SYCOPHANCY_LOG, SESSION_FILE, _STATE_NAMESPACE, _SELECTED_STORE
+    global DB_PATH, _STATE_NAMESPACE, _SELECTED_STORE
     _SELECTED_STORE = store
     DB_PATH = str(store.database)
-    _KG_DIR = str(store.root)
-    NAMES_CACHE = os.path.join(_KG_DIR, "entity-names.txt")
-    CONCEPT_INDEX = os.path.join(_KG_DIR, "concept-index.json")
-    IDF_INDEX = os.path.join(_KG_DIR, "idf-index.json")
-    SYCOPHANCY_LOG = os.path.join(_KG_DIR, "sycophancy-log.jsonl")
+    _configure_sidecars(store.root)
     _STATE_NAMESPACE = f"{version}-{store.scope}"
 
 # IDF threshold: terms appearing in too many entities are poor discriminators.
@@ -715,7 +709,8 @@ def match_entities_3stage(message, entity_names):
     additive but fuzzy only fires when earlier stages found <2 matches.
     """
     query = re.sub(r"[^a-zA-Z0-9\s-]", " ", message.lower()).strip()
-    words = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", query))
+    word_list = re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", query)
+    words = set(word_list)
 
     # Stopwords: common English words that inflate BM25 scores when they
     # appear in entity names (e.g., "done" in "define-done-upfront").
@@ -757,9 +752,8 @@ def match_entities_3stage(message, entity_names):
 
     # Also match hyphen-joined words: "voice fnol" -> "voice-fnol-poc"
     # Build all 2-3 word hyphen combos from message words
-    word_list = re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", query)
     for i in range(len(word_list)):
-        for j in range(i + 1, min(i + 4, len(word_list) + 1)):
+        for j in range(i + 2, min(i + 4, len(word_list) + 1)):
             combo = "-".join(word_list[i:j])
             if combo in entity_names:
                 exact.add(combo)
@@ -1001,7 +995,7 @@ def match_entities_3stage(message, entity_names):
             )
             matches.extend(word_matches)
 
-    for name, score, _idx in matches:
+    for name, _, _ in matches:
         if name not in seen_names:
             # Name-relevance + type suppression (same gates as stages 1.5/2)
             fname_parts = set(re.findall(r"[a-zA-Z]{3,}", name.lower()))
@@ -1032,7 +1026,7 @@ def _current_entity(alias):
     )"""
 
 
-def search_graph(matched_names, message_words):
+def search_graph(matched_names):
     """Read only the top matches and their immediate neighbors in one snapshot."""
     if not DB_PATH or not matched_names:
         return [], [], [], []
@@ -1055,30 +1049,18 @@ def search_graph(matched_names, message_words):
                 if len(results) == 5:
                     break
 
-        # Get relationships for matched entities.
-        # Skip hub entities (the user themselves, plus any high-degree nodes the
-        # operator wants suppressed) as sources -- they fan out to everything.
-        matched_set = set(r["name"] for r in results)
-        entity_names = [result["name"] for result in results][:5]
-        rels = []
-        connected_names = set()  # track 1-hop neighbors for expansion
-
-        # Hub entities: high-degree nodes that add noise as relationship sources.
-        # Configurable via AGAM_HUB_ENTITIES (comma-separated). Default includes the
-        # active user entity (AGAM_USER_ENTITY, defaults to "User") so a fresh 
-        # install has a sensible suppression list out of the box.
-        _user_entity = os.environ.get("AGAM_USER_ENTITY", "User").strip()
-        _hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
-        if _hub_env:
-            HUB_ENTITIES = {e.strip() for e in _hub_env.split(",") if e.strip()}
+        # Hide high-degree sources such as the active user in one-hop results.
+        hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
+        if hub_env:
+            hubs = {name.strip() for name in hub_env.split(",") if name.strip()}
         else:
-            HUB_ENTITIES = {_user_entity, "Claude-Code"}
+            hubs = {os.environ.get("AGAM_USER_ENTITY", "User").strip(), "Claude-Code"}
+        hub_params = sorted(hubs)
+        hub_placeholders = ",".join("?" for _ in hub_params)
 
-        # Build SQL placeholder string and parameter list for hub suppression.
-        _hub_list = sorted(HUB_ENTITIES)
-        _hub_placeholders = ",".join("?" for _ in _hub_list)
-
-        for name in entity_names:
+        rels = []
+        connected_names = set()
+        for name, entity_id in ids.items():
             cursor = conn.execute(
                 f"""SELECT src.name, r.relation, tgt.name, r.weight
                    FROM relationships r
@@ -1087,18 +1069,18 @@ def search_graph(matched_names, message_words):
                    WHERE (r.source_id = ? OR r.target_id = ?)
                    {_current_entity('src')}
                    {_current_entity('tgt')}
-                   AND src.name NOT IN ({_hub_placeholders})
+                   AND src.name NOT IN ({hub_placeholders})
                    {_general_clause('src.description')}
                    {_general_clause('tgt.description')}
                    ORDER BY r.id
                    LIMIT 6""",
-                (ids[name], ids[name], *_hub_list)
+                (entity_id, entity_id, *hub_params)
             )
             for row in cursor:
                 conf = f" [{row[3]}]" if row[3] != 1.0 else ""
                 rels.append(f"{row[0]} --[{row[1]}]--> {row[2]}{conf}")
                 other = row[2] if row[0] == name else row[0]
-                if other not in matched_set and other not in HUB_ENTITIES:
+                if other not in ids and other not in hubs:
                     connected_names.add(other)
 
         # 1-hop expansion: load connected entities as full entries
@@ -1131,7 +1113,10 @@ def search_graph(matched_names, message_words):
                     connected.append({"name": row[0], "type": row[1], "desc": row[2]})
 
         props = []
-        for name in entity_names[:4]:
+        for entity in results[:4]:
+            if len(props) >= 6:
+                break
+            name = entity["name"]
             for key, value in conn.execute(
                 "SELECT key, value FROM properties WHERE entity_id=? ORDER BY id LIMIT 3",
                 (ids[name],),
@@ -1215,11 +1200,7 @@ def get_sycophancy_blacklist():
 
 
 def get_header_and_mark(session_id):
-    """Return (header_str, is_first_fire) and mark this session as header-sent.
-
-    First fire in a session gets the full DIRECTIVE header. Subsequent fires
-    get a compact 'KG:' one-liner -- saves ~350 chars/fire on heavy sessions.
-    """
+    """Return true on the first recall in this session and record the header."""
     flag = _state_path("graph-recall-header", session_id, "flag")
     if _read_state_bytes(flag) is not None:
         return False
@@ -1281,11 +1262,8 @@ def check_lesson_triggers_in_message(message, session_id=""):
     """Check the verified scoped database for matching lesson triggers."""
     seen_file = _state_path("lesson-seen", session_id, "txt")
 
-    # Build only from the descriptor-verified in-memory SQLite image. A temp
-    # cache is never an authority for lesson text or cross-scope provenance.
     try:
-        conn = _connect_db()
-        try:
+        with closing(_connect_db()) as conn:
             rows = conn.execute(f"""
                 SELECT e.name, e.description, p.key, p.value
                 FROM entities e
@@ -1294,88 +1272,78 @@ def check_lesson_triggers_in_message(message, session_id=""):
                 {_general_clause('e.description')}
                 {_current_entity('e')}
             """).fetchall()
-        finally:
-            conn.close()
-
-        index = {"tool": [], "error": []}
-        lessons = {}
-        for name, desc, key, value in rows:
-            if name not in lessons:
-                lessons[name] = {"desc": desc, "severity": "medium"}
-            if key == "severity":
-                lessons[name]["severity"] = value
-            elif key == "trigger-tool":
-                try:
-                    for pattern in json.loads(value):
-                        index["tool"].append(
-                            {
-                                "pattern": pattern.lower(),
-                                "lesson": name,
-                                "severity": None,
-                                "desc": "",
-                            }
-                        )
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    pass
-            elif key == "trigger-error":
-                try:
-                    for pattern in json.loads(value):
-                        index["error"].append(
-                            {
-                                "pattern": pattern.lower(),
-                                "lesson": name,
-                                "severity": None,
-                                "desc": "",
-                            }
-                        )
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    pass
-
-        for entry in index["tool"] + index["error"]:
-            lesson = lessons.get(entry["lesson"], {})
-            entry["severity"] = lesson.get("severity", "medium")
-            entry["desc"] = lesson.get("desc", "")
     except Exception:
         return ""
 
-    # Match message against tool + error triggers
-    msg_lower = message.lower()
-    matched = {}
-    for entry in index.get("tool", []) + index.get("error", []):
-        if entry["lesson"] in matched:
+    text = message.lower()
+    severity = {}
+    hits = {"trigger-tool": {}, "trigger-error": {}}
+    for name, desc, key, value in rows:
+        if key == "severity":
+            severity[name] = value
             continue
-        if entry["pattern"] in msg_lower:
-            matched[entry["lesson"]] = entry
+        try:
+            for pattern in json.loads(value):
+                pattern = pattern.lower()
+                if pattern in text:
+                    hits[key][name] = (desc, pattern)
+                    break
+        except (ValueError, TypeError, AttributeError):
+            continue
 
+    matched = hits["trigger-tool"]
+    for name, hit in hits["trigger-error"].items():
+        matched.setdefault(name, hit)
     if not matched:
         return ""
-
-    # Session dedup
     seen = _read_state_lines(seen_file)
-
-    new_matches = [m for m in matched.values() if m["lesson"] not in seen]
-    if not new_matches:
+    order = {"high": 0, "medium": 1, "low": 2}
+    fresh = [name for name in matched if name not in seen]
+    fresh.sort(key=lambda name: order.get(severity.get(name, "medium"), 3))
+    selected = fresh[:2]
+    if not selected:
         return ""
 
-    # Sort by severity, cap at 2
-    sev_order = {"high": 0, "medium": 1, "low": 2}
-    new_matches.sort(key=lambda m: sev_order.get(m["severity"], 3))
-    new_matches = new_matches[:2]
-
     lines = ["LESSON ACTIVATION (from conversation context):"]
-    for m in new_matches:
-        sev = m["severity"].upper()
-        desc = m.get("desc", "")[:120]
-        lines.append(f"* {m['lesson']} [{sev}]: {desc}")
-        lines.append(f"  Triggered by: '{m['pattern']}' mentioned in message.")
+    for name in selected:
+        desc, pattern = matched[name]
+        lines.append(f"* {name} [{severity.get(name, 'medium').upper()}]: {desc[:120]}")
+        lines.append(f"  Triggered by: '{pattern}' mentioned in message.")
     lines.append("Consider these lessons before proceeding.")
-
-    # Mark seen
-    _write_state_lines(
-        seen_file, seen | {match["lesson"] for match in new_matches}
-    )
-
+    _write_state_lines(seen_file, seen | set(selected))
     return "\n".join(lines)
+
+
+def _select_matches(message, names, question):
+    matched = match_entities_3stage(message, names) if names else []
+    seen = get_session_seen()
+    fresh = [name for name in matched if name not in seen]
+    return fresh or (matched if question else [])
+
+
+def _render_recall(header, entities, rels, props, connected, lessons, *, first):
+    lines = [header]
+    if entities:
+        lines.append("Matched: " + ", ".join(e["name"] for e in entities[:8]))
+        lines.extend(_entity_line(entity) for entity in entities)
+    if connected:
+        lines.append("Connected (1-hop):")
+        lines.extend(_entity_line(item) for item in connected[:4 if first else 2])
+    limit = None if first else 3
+    for heading, items in (("Relationships:", rels), ("Properties:", props)):
+        if items:
+            lines.append(heading)
+            lines.extend(f"  {item}" for item in items[:limit])
+    for lesson in lessons:
+        lines.extend(("", lesson))
+    return "\n".join(lines)
+
+
+def _emit(context):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": context,
+    }}))
 
 
 def _main_codex(message, session_id):
@@ -1384,9 +1352,6 @@ def _main_codex(message, session_id):
     if not stores or should_skip(message):
         return
 
-    message_words = set(
-        re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", message.lower())
-    )
     question = is_question(message)
     entities = []
     rels = []
@@ -1398,16 +1363,10 @@ def _main_codex(message, session_id):
     for store in stores:
         _select_store(version, store)
         SESSION_FILE = _state_path("graph-recall", session_id, "txt")
-        scoped_names = load_entity_names()
-        matched = (
-            match_entities_3stage(message, scoped_names) if scoped_names else []
-        )
-        seen = get_session_seen()
-        new_matches = [name for name in matched if name not in seen]
-        selected = new_matches if new_matches else (matched if question else [])
+        selected = _select_matches(message, load_entity_names(), question)
         if selected:
             scoped_entities, scoped_rels, scoped_props, scoped_connected = (
-                search_graph(selected, message_words)
+                search_graph(selected)
             )
             entities.extend(scoped_entities)
             rels.extend(scoped_rels)
@@ -1419,20 +1378,17 @@ def _main_codex(message, session_id):
         if lesson and lesson not in lesson_contexts:
             lesson_contexts.append(lesson)
 
-    def unique(items, key):
-        output = []
-        seen = set()
+    def unique_entities(items):
+        # The first store in registry order wins for repeated names.
+        by_name = {}
         for item in items:
-            marker = key(item)
-            if marker not in seen:
-                seen.add(marker)
-                output.append(item)
-        return output
+            by_name.setdefault(item["name"], item)
+        return list(by_name.values())
 
-    entities = unique(entities, lambda item: item["name"])
-    connected = unique(connected, lambda item: item["name"])
-    rels = unique(rels, lambda item: item)
-    props = unique(props, lambda item: item)
+    entities = unique_entities(entities)
+    connected = unique_entities(connected)
+    rels = list(dict.fromkeys(rels))
+    props = list(dict.fromkeys(props))
     if not entities and not lesson_contexts:
         return
 
@@ -1449,37 +1405,11 @@ def _main_codex(message, session_id):
             "KG: scoped prior/advisory evidence. Verify load-bearing facts; cite entities."
         )
 
-    connected_cap = 4 if is_first_fire else 2
-    rels_cap = len(rels) if is_first_fire else 3
-    props_cap = len(props) if is_first_fire else 3
-    lines = [header]
-    if entities:
-        entity_names = [entity["name"] for entity in entities]
-        lines.append(f"Matched: {', '.join(entity_names[:8])}")
-        lines.extend(_entity_line(entity) for entity in entities)
-    if connected:
-        lines.append("Connected (1-hop):")
-        lines.extend(_entity_line(item) for item in connected[:connected_cap])
-    if rels:
-        lines.append("Relationships:")
-        lines.extend(f"  {item}" for item in rels[:rels_cap])
-    if props:
-        lines.append("Properties:")
-        lines.extend(f"  {item}" for item in props[:props_cap])
-    for lesson in lesson_contexts:
-        lines.extend(("", lesson))
-
-    context_parts = ["\n".join(lines)]
-    print(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": _bounded_context("\n\n---\n\n".join(context_parts)),
-                }
-            }
-        )
+    recall = _render_recall(
+        header, entities, rels, props, connected, lesson_contexts,
+        first=is_first_fire,
     )
+    _emit(_bounded_context(recall))
 
 
 def _main_claude(message, session_id):
@@ -1489,28 +1419,18 @@ def _main_claude(message, session_id):
     boot_context = get_boot_context(session_id)
     if should_skip(message):
         if boot_context:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": _claude_context(boot_context),
-            }}))
+            _emit(_claude_context(boot_context))
         return
     names = load_entity_names()
     if not names:
         return
-    matched = match_entities_3stage(message, names)
-    seen = get_session_seen()
-    fresh = [name for name in matched if name not in seen]
-    selected = fresh if fresh else (matched if is_question(message) else [])
+    selected = _select_matches(message, names, is_question(message))
     lesson = check_lesson_triggers_in_message(message, session_id)
     if not selected:
         if lesson:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": _claude_context(boot_context, lesson),
-            }}))
+            _emit(_claude_context(boot_context, lesson))
         return
-    words = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_.-]{2,}", message.lower()))
-    entities, rels, props, connected = search_graph(selected, words)
+    entities, rels, props, connected = search_graph(selected)
     if not entities:
         return
     first = get_header_and_mark(session_id)
@@ -1519,22 +1439,11 @@ def _main_claude(message, session_id):
         if first else
         "KG: prior advisory evidence. Verify current facts; cite entities."
     )
-    lines = [header, "Matched: " + ", ".join(e["name"] for e in entities[:8])]
-    lines.extend(_entity_line(entity) for entity in entities)
-    if connected:
-        lines.append("Connected (1-hop):")
-        lines.extend(_entity_line(item) for item in connected[:4 if first else 2])
-    if rels:
-        lines.extend(["Relationships:", *(f"  {item}" for item in rels[:6 if first else 3])])
-    if props:
-        lines.extend(["Properties:", *(f"  {item}" for item in props[:6 if first else 3])])
-    if lesson:
-        lines.extend(("", lesson))
-    correction = get_sycophancy_correction(session_id)
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit",
-        "additionalContext": _claude_context(boot_context, "\n".join(lines), correction),
-    }}))
+    recall = _render_recall(
+        header, entities, rels, props, connected, [lesson] if lesson else [],
+        first=first,
+    )
+    _emit(_claude_context(boot_context, recall, get_sycophancy_correction(session_id)))
     mark_session_seen([entity["name"] for entity in entities])
 
 

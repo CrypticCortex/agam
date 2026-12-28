@@ -7,12 +7,7 @@
 Stop hook: extracts new knowledge from the session transcript and updates
 the knowledge graph. Runs silently -- never blocks session close.
 
-Strategy: scan the transcript for tool calls that reveal project work,
-file paths, git operations, and error patterns. Extract entity names
-and relationships without an LLM call.
-
-This is intentionally heuristic-based for speed (<200ms). An LLM-based
-extractor would be more accurate but costs tokens and adds 10-30s latency.
+Scan project paths, npm installs and research headings without calling a model.
 
 Environment variables:
     AGAM_KG_PATH        Path to knowledge graph SQLite DB
@@ -23,7 +18,7 @@ Environment variables:
     AGAM_SESSIONS_DIR   Directory holding Claude Code session jsonl files
                         (default: ~/.claude/projects)
     AGAM_KG_TOOL        Path to knowledge-graph.py CLI (used for concept-index
-                        rebuild). Default: ~/.claude/tools/knowledge-graph.py
+                        rebuild). Defaults to the bundled knowledge_graph.py.
     AGAM_VAULT_DIR      Obsidian vault directory. Used only for drift check.
                         (default: ~/claude-knowledge-vault)
 """
@@ -36,8 +31,19 @@ import sqlite3
 import glob
 import subprocess
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+
+# PEP 723 installs place the graph helpers under tools/agam, the source tree
+# keeps them directly under tools.
+_tools = Path(__file__).resolve().parent.parent / "tools"
+if (_tools / "agam" / "knowledge_graph.py").is_file():
+    _tools = _tools / "agam"
+if __package__:
+    from ..tools.knowledge_graph import normalize_name, now, observe_entity, refresh_cache
+else:
+    sys.path.insert(0, str(_tools))
+    from knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 
 DB_PATH = Path(
     os.environ.get("AGAM_KG_PATH", os.path.expanduser("~/.claude/knowledge/graph.db"))
@@ -51,21 +57,11 @@ SESSIONS_DIR = Path(
     os.environ.get("AGAM_SESSIONS_DIR", os.path.expanduser("~/.claude/projects"))
 )
 KG_TOOL = Path(
-    os.environ.get("AGAM_KG_TOOL", os.path.expanduser("~/.claude/tools/knowledge-graph.py"))
+    os.environ.get("AGAM_KG_TOOL", _tools / "knowledge_graph.py")
 )
 VAULT_DIR = Path(
     os.environ.get("AGAM_VAULT_DIR", os.path.expanduser("~/claude-knowledge-vault"))
 )
-
-# Which agent's session produced this update (claude | cursor | unknown). Set in
-# main() from the hook stdin ("agent") or the AGAM_SOURCE_AGENT env. Stamped as a
-# source-agent property on every entity touched, so a shared graph records which
-# agent taught each fact.
-SOURCE_AGENT = os.environ.get("AGAM_SOURCE_AGENT", "unknown")
-
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
 
 
 def get_db():
@@ -81,94 +77,20 @@ def get_db():
     return db
 
 
-def normalize_name(name):
-    """PascalCase/camelCase -> kebab-case. Idempotent on already-kebab names."""
-    s = re.sub(r'([a-z])([A-Z])', r'\1-\2', name)
-    s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1-\2', s)
-    s = s.replace('_', '-').lower()
-    s = re.sub(r'-+', '-', s).strip('-')
-    return s
+def ensure_relation(db, source, relation, target_id):
+    """Link to the observed entity only when the source already exists."""
+    db.execute(
+        """INSERT OR IGNORE INTO relationships(source_id,target_id,relation,weight,created)
+           SELECT id,?,?,0.7,? FROM entities WHERE name=?""",
+        (target_id, relation, now(), source),
+    )
 
 
-def _stamp_source_agent(db, name):
-    """Record which agent last taught this entity (no-op when agent unknown)."""
-    if not SOURCE_AGENT or SOURCE_AGENT == "unknown":
-        return
-    set_prop(db, name, "source-agent", SOURCE_AGENT)
-
-
-def ensure_entity(db, name, etype, desc=""):
-    """Insert or update entity. Returns entity id."""
-    name = normalize_name(name)
-    row = db.execute("SELECT id FROM entities WHERE name = ?", (name,)).fetchone()
-    if row:
-        if desc:
-            db.execute(
-                "UPDATE entities SET description = ?, updated = ? WHERE id = ?",
-                (desc, now(), row[0])
-            )
-        else:
-            db.execute("UPDATE entities SET updated = ? WHERE id = ?", (now(), row[0]))
-        _stamp_source_agent(db, name)
-        return row[0]
-    else:
-        try:
-            cursor = db.execute(
-                "INSERT INTO entities (name, type, description, created, updated) VALUES (?, ?, ?, ?, ?)",
-                (name, etype, desc, now(), now())
-            )
-            eid = cursor.lastrowid
-        except sqlite3.IntegrityError:
-            # Concurrent writer inserted the same name between our SELECT and
-            # INSERT. Re-fetch and treat as an update rather than crashing.
-            row = db.execute("SELECT id FROM entities WHERE name = ?", (name,)).fetchone()
-            if not row:
-                raise
-            _stamp_source_agent(db, name)
-            return row[0]
-        # Sync FTS
-        try:
-            db.execute(
-                "INSERT INTO entities_fts(rowid, name, type, description) VALUES (?, ?, ?, ?)",
-                (eid, name, etype, desc)
-            )
-        except Exception:
-            pass
-        _stamp_source_agent(db, name)
-        return eid
-
-
-def ensure_relation(db, src_name, relation, tgt_name):
-    """Create relationship if both entities exist."""
-    src = db.execute("SELECT id FROM entities WHERE name = ?", (src_name,)).fetchone()
-    tgt = db.execute("SELECT id FROM entities WHERE name = ?", (tgt_name,)).fetchone()
-    if src and tgt:
-        try:
-            db.execute(
-                "INSERT OR IGNORE INTO relationships (source_id, target_id, relation, weight, created) VALUES (?, ?, ?, 0.7, ?)",
-                (src[0], tgt[0], relation, now())
-            )
-        except Exception:
-            pass
-
-
-def set_prop(db, entity_name, key, value):
-    """Set a property on an entity."""
-    row = db.execute("SELECT id FROM entities WHERE name = ?", (entity_name,)).fetchone()
-    if row:
-        db.execute(
-            "INSERT OR REPLACE INTO properties (entity_id, key, value, updated) VALUES (?, ?, ?, ?)",
-            (row[0], key, value, now())
-        )
-
-
-def refresh_cache(db):
-    """Regenerate the entity names cache file for the graph-recall hook."""
-    names = db.execute("SELECT LOWER(name) FROM entities").fetchall()
-    NAMES_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    with open(NAMES_CACHE, "w") as f:
-        for (name,) in names:
-            f.write(name + "\n")
+def set_prop(db, entity_id, key, value):
+    db.execute(
+        "INSERT OR REPLACE INTO properties(entity_id,key,value,updated) VALUES(?,?,?,?)",
+        (entity_id, key, value, now()),
+    )
 
 
 def extract_projects_from_paths(transcript):
@@ -187,16 +109,6 @@ def extract_projects_from_paths(transcript):
     return projects
 
 
-def extract_git_activity(transcript):
-    """Extract git branch names and repo info."""
-    branches = set()
-    for match in re.finditer(r"git (?:checkout|switch|branch)\s+(?:-[bB]\s+)?([a-zA-Z0-9/_.-]+)", transcript):
-        branches.add(match.group(1))
-    for match in re.finditer(r"On branch ([a-zA-Z0-9/_.-]+)", transcript):
-        branches.add(match.group(1))
-    return branches
-
-
 def extract_npm_packages(transcript):
     """Extract npm package names from install commands."""
     packages = set()
@@ -205,17 +117,6 @@ def extract_npm_packages(transcript):
         if not pkg.startswith("-"):
             packages.add(pkg)
     return packages
-
-
-def extract_errors(transcript):
-    """Extract significant error patterns."""
-    errors = []
-    # Look for error messages in tool results
-    for match in re.finditer(r"(?:Error|ERROR|error):\s*(.{20,100})", transcript):
-        msg = match.group(1).strip()
-        if msg and not any(skip in msg.lower() for skip in ["enoent", "no such file", "not found"]):
-            errors.append(msg[:100])
-    return errors[:3]  # Cap at 3 most recent
 
 
 def extract_research_activity(transcript):
@@ -280,8 +181,7 @@ def main():
     session_id = data.get("session_id", "unknown")
 
     # Record the source agent for provenance stamping on entities.
-    global SOURCE_AGENT
-    SOURCE_AGENT = data.get("agent") or os.environ.get("AGAM_SOURCE_AGENT", "unknown")
+    agent = data.get("agent") or os.environ.get("AGAM_SOURCE_AGENT", "unknown")
 
     # Dedup: only run once per session. Sanitize session_id first so a hostile
     # or malformed id (slashes, ..) can't escape the temp dir.
@@ -320,51 +220,37 @@ def main():
 
     db = get_db()
     try:
-        changes = 0
+        def observe(name, kind, description=None):
+            entity_id = observe_entity(db, normalize_name(name), kind, description, now())
+            if agent and agent != "unknown":
+                set_prop(db, entity_id, "source-agent", agent)
+            return entity_id
 
-        # Extract projects worked on
         projects = extract_projects_from_paths(transcript)
         today = datetime.now().strftime("%Y-%m-%d")
-
         user_entity = os.environ.get("AGAM_USER_ENTITY", "User").strip() or "User"
-        for proj in projects:
-            eid = ensure_entity(db, proj, "project")
-            if eid:
-                set_prop(db, proj, "last-worked", today)
-                ensure_relation(db, user_entity, "works-on", proj)
-                changes += 1
+        for project in projects:
+            entity_id = observe(project, "project")
+            set_prop(db, entity_id, "last-worked", today)
+            ensure_relation(db, user_entity, "works-on", entity_id)
 
-        # Extract npm packages (new dependencies = new relationships)
-        packages = extract_npm_packages(transcript)
-        for pkg in packages:
-            eid = ensure_entity(db, pkg, "package", f"npm package {pkg}")
-            if eid:
-                # Try to relate to the most recent project
-                if projects:
-                    proj = sorted(projects)[-1]
-                    ensure_relation(db, proj, "uses-package", pkg)
-                changes += 1
+        # Preserve the deterministic project choice for multi-project sessions.
+        package_project = max(projects, default=None)
+        for package in extract_npm_packages(transcript):
+            entity_id = observe(package, "package", f"npm package {package}")
+            if package_project:
+                ensure_relation(db, normalize_name(package_project), "uses-package", entity_id)
 
-        # Extract research activity from /investigate-topic and /research
-        research_projects = extract_research_activity(transcript)
-        for rp in research_projects:
-            eid = ensure_entity(db, rp['slug'], "research-project", f"Research: {rp['topic']}")
-            if eid:
-                set_prop(db, rp['slug'], "date", rp['date'])
-                if rp.get('framework', 'unknown') != 'unknown':
-                    set_prop(db, rp['slug'], "framework", rp['framework'])
-                if rp.get('depth'):
-                    set_prop(db, rp['slug'], "depth", rp['depth'])
-                ensure_relation(db, user_entity, "researched", rp['slug'])
-                changes += 1
+        for research in extract_research_activity(transcript):
+            entity_id = observe(research["slug"], "research-project", f"Research: {research['topic']}")
+            for key in ("date", "framework", "depth"):
+                if research.get(key) and research[key] != "unknown":
+                    set_prop(db, entity_id, key, research[key])
+            ensure_relation(db, user_entity, "researched", entity_id)
 
-        # Error extraction removed -- errors are transient, they pollute the graph
-        # with raw compiler output that has no relational value. Bugs should be
-        # added manually with meaningful names and descriptions.
-
-        if changes > 0:
+        if db.total_changes:
             db.commit()
-            refresh_cache(db)
+            refresh_cache(db, NAMES_CACHE)
 
             # Rebuild concept index (keeps O(1) lookup in sync with graph)
             if KG_TOOL.exists():

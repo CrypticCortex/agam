@@ -52,6 +52,38 @@ def _run(db_path, *args, input_text=None):
 # ---- core CRUD + query ----------------------------------------------------
 
 
+def test_fresh_graph_and_indexes_follow_entity_lifecycle(tmp_path):
+    graph = tmp_path / "fresh.db"
+    for args in (
+        ("entity", "demo", "tool", "oldword"),
+        ("entity", "other", "tool", "otherword"),
+        ("entity", "demo", "tool", "newword"),
+    ):
+        result = _run(graph, *args)
+        assert result.returncode == 0, result.stderr
+
+    def matches(db, table, token):
+        return db.execute(
+            f"SELECT name FROM {table} WHERE {table} MATCH ?", (token,)
+        ).fetchall()
+
+    tables = ("entities_fts", "entities_fts_v2")
+    with sqlite3.connect(graph) as db:
+        assert db.execute("SELECT last_referenced FROM entities LIMIT 1").fetchone() == (None,)
+        for table in tables:
+            assert matches(db, table, "oldword") == []
+            assert matches(db, table, "newword") == [("demo",)]
+
+        assert _run(graph, "merge", "demo", "other").returncode == 0
+        for table in tables:
+            assert matches(db, table, "newword") == []
+            assert matches(db, table, "otherword") == [("other",)]
+
+        assert _run(graph, "delete-entity", "other").returncode == 0
+        for table in tables:
+            assert matches(db, table, "otherword") == []
+
+
 def test_entity_add_then_query(kg_db):
     r = _run(kg_db, "entity", "voice-fnol-poc", "project", "Voice-driven claim intake")
     assert r.returncode == 0, r.stderr
@@ -68,6 +100,24 @@ def test_relate_then_traverse(kg_db):
     r = _run(kg_db, "traverse", "a", "2")
     assert r.returncode == 0
     assert "b" in r.stdout.lower()
+
+
+def test_traverse_and_dot_keep_directed_edges_and_limit_depth(kg_db):
+    for name in ("a", "b", "c", "d"):
+        assert _run(kg_db, "entity", name, "concept", name).returncode == 0
+    for source, target in (("a", "b"), ("b", "c"), ("c", "d")):
+        assert _run(kg_db, "relate", source, "links", target, "0.5").returncode == 0
+
+    walk = _run(kg_db, "traverse", "b", "1")
+    assert walk.returncode == 0, walk.stderr
+    assert walk.stdout.count("--[links]-->") == 3
+    assert "a --[links]--> b [0.5]" in walk.stdout
+    assert "Nodes visited: 3, Edges: 3" in walk.stdout
+    ego = _run(kg_db, "dot", "b")
+    assert ego.returncode == 0, ego.stderr
+    assert "a -->|links| b" in ego.stdout and "b -->|links| c" in ego.stdout
+    assert ego.stdout.count("b[b]") == 1 and "d[d]" not in ego.stdout
+    assert "c -->|links| d" in _run(kg_db, "dot").stdout
 
 
 def test_search_fts(kg_db):

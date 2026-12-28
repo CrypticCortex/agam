@@ -16,7 +16,6 @@ import agam.knowledge_materializer as materializer_module
 from agam.knowledge_classifier import classify_graph, sha256_file
 from agam.knowledge_materializer import (
     MaterializationContractError,
-    MaterializationSummary,
     materialize_graph,
 )
 from agam.knowledge_scopes import load_active_manifest
@@ -114,19 +113,22 @@ def _build_classified_graph(tmp_path: Path):
     return source, staging, classification
 
 
-def _materialize(tmp_path: Path, *, version: str = "v-test-001"):
-    source, staging, classified = _build_classified_graph(tmp_path)
-    scopes_root = tmp_path / "published" / "scopes"
-    summary = materialize_graph(
-        source,
-        staging,
-        scopes_root,
-        SCHEMA,
+def _publish(source, staging, scopes_root, classified, *, schema=SCHEMA, **options):
+    return materialize_graph(
+        source, staging, scopes_root, schema,
         source_sha256=classified.source_sha256,
         source_snapshot_sha256=classified.source_snapshot_sha256,
         staging_sha256=classified.staging_sha256,
-        version=version,
-        created_at="2026-07-18T12:34:56Z",
+        **options,
+    )
+
+
+def _materialize(tmp_path: Path, *, version: str = "v-test-001"):
+    source, staging, classified = _build_classified_graph(tmp_path)
+    scopes_root = tmp_path / "published" / "scopes"
+    summary = _publish(
+        source, staging, scopes_root, classified,
+        version=version, created_at="2026-07-18T12:34:56Z",
     )
     return source, staging, scopes_root, classified, summary
 
@@ -223,16 +225,9 @@ def test_late_restricted_property_cannot_be_classified_or_materialized_general(
     ).fetchone()
     connection.close()
 
-    summary = materialize_graph(
-        source,
-        staging,
-        scopes_root,
-        SCHEMA,
-        source_sha256=classified.source_sha256,
-        source_snapshot_sha256=classified.source_snapshot_sha256,
-        staging_sha256=classified.staging_sha256,
-        version="v-late-restricted",
-        created_at="2026-07-18T12:34:56Z",
+    summary = _publish(
+        source, staging, scopes_root, classified,
+        version="v-late-restricted", created_at="2026-07-18T12:34:56Z",
     )
 
     assert classification == ("REVIEW", "REVIEW", "input_incomplete")
@@ -356,16 +351,7 @@ def test_missing_fts_tables_fail_closed_without_activation(monkeypatch, tmp_path
     scopes_root = tmp_path / "scopes"
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            schema,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-no-fts",
-        )
+        _publish(source, staging, scopes_root, classified, version="v-no-fts", schema=schema)
 
     assert error.value.code == "fts_rebuild_failed"
     assert not (scopes_root / "active.json").exists()
@@ -387,15 +373,9 @@ def test_untrusted_schema_cannot_attach_or_mutate_an_external_database(tmp_path)
     )
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            tmp_path / "scopes",
-            hostile_schema,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-hostile-schema",
+        _publish(
+            source, staging, tmp_path / "scopes", classified,
+            version="v-hostile-schema", schema=hostile_schema,
         )
 
     assert error.value.code == "invalid_schema"
@@ -423,16 +403,9 @@ def test_created_at_rejects_noncanonical_or_content_bearing_values(
     source, staging, classified = _build_classified_graph(tmp_path / "input")
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            tmp_path / "scopes",
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-bad-created-at",
-            created_at=created_at,
+        _publish(
+            source, staging, tmp_path / "scopes", classified,
+            version="v-bad-created-at", created_at=created_at,
         )
 
     assert error.value.code == "invalid_created_at"
@@ -446,16 +419,7 @@ def test_version_collision_keeps_current_activation_unchanged(tmp_path):
     original_active = active.read_bytes()
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version=summary.version,
-        )
+        _publish(source, staging, scopes_root, classified, version=summary.version)
 
     assert error.value.code == "version_collision"
     assert active.read_bytes() == original_active
@@ -478,16 +442,7 @@ def test_activation_write_failure_preserves_previous_pointer(
 
     monkeypatch.setattr(materializer_module, "_atomic_json", fail_activation)
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-two",
-        )
+        _publish(source, staging, scopes_root, classified, version="v-two")
 
     assert error.value.code == "materialization_failed"
     assert active.read_bytes() == original_active
@@ -517,16 +472,9 @@ def test_publication_renames_are_followed_by_ordered_directory_fsyncs(
         raising=False,
     )
 
-    materialize_graph(
-        source,
-        staging,
-        scopes_root,
-        SCHEMA,
-        source_sha256=classified.source_sha256,
-        source_snapshot_sha256=classified.source_snapshot_sha256,
-        staging_sha256=classified.staging_sha256,
-        version="v-fsync-order",
-        created_at="2026-07-18T12:34:56Z",
+    _publish(
+        source, staging, scopes_root, classified,
+        version="v-fsync-order", created_at="2026-07-18T12:34:56Z",
     )
 
     replace_indices = [
@@ -566,16 +514,7 @@ def test_post_activation_directory_fsync_failure_is_reported_as_uncertain(
     )
 
     with pytest.raises(MaterializationContractError) as raised:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-activation-uncertain",
-        )
+        _publish(source, staging, scopes_root, classified, version="v-activation-uncertain")
 
     assert raised.value.code == "activation_uncertain"
     assert active.read_bytes() != original
@@ -733,16 +672,7 @@ def test_staging_inode_swap_is_rejected_even_when_bytes_match(
 
     monkeypatch.setattr(materializer_module, "_copy_scope", swap_after_first_copy)
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-two",
-        )
+        _publish(source, staging, scopes_root, classified, version="v-two")
 
     assert swapped is True
     assert error.value.code == "staging_changed"
@@ -759,16 +689,7 @@ def test_source_inode_swap_after_classification_is_rejected_when_bytes_match(
     scopes_root = tmp_path / "scopes"
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            scopes_root,
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-source-swapped",
-        )
+        _publish(source, staging, scopes_root, classified, version="v-source-swapped")
 
     assert error.value.code == "source_changed"
     assert not (scopes_root / "active.json").exists()
@@ -782,15 +703,6 @@ def test_output_root_with_symlinked_parent_is_rejected(tmp_path):
     alias_parent.symlink_to(real_parent, target_is_directory=True)
 
     with pytest.raises(MaterializationContractError) as error:
-        materialize_graph(
-            source,
-            staging,
-            alias_parent / "scopes",
-            SCHEMA,
-            source_sha256=classified.source_sha256,
-            source_snapshot_sha256=classified.source_snapshot_sha256,
-            staging_sha256=classified.staging_sha256,
-            version="v-escape",
-        )
+        _publish(source, staging, alias_parent / "scopes", classified, version="v-escape")
 
     assert error.value.code == "invalid_output_root"

@@ -7,7 +7,7 @@
 Dynamic identity context assembly for Agam v2.
 
 Usage:
-    agam_context.py boot              Session cold-start: identity + trajectory + recent work
+    agam_context.py boot              Startup lessons, lint findings and sync status
     agam_context.py entity <name>     Deep entity context from graph + work-log + git
     agam_context.py direction         Goals, projects, stall signals
     agam_context.py learned           Lessons, corrections, insights
@@ -26,25 +26,25 @@ Environment variables:
 
 import json
 import os
-import pathlib
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 
-AGAM_HOME = pathlib.Path(
+AGAM_HOME = Path(
     os.environ.get("AGAM_HOME", os.path.expanduser("~/.claude/agam"))
 )
-AGAM_KG_PATH = pathlib.Path(
+AGAM_KG_PATH = Path(
     os.environ.get("AGAM_KG_PATH", os.path.expanduser("~/.claude/knowledge/graph.db"))
 )
-WORK_LOG = pathlib.Path(
+WORK_LOG = Path(
     os.environ.get("AGAM_WORK_LOG", os.path.expanduser("~/.claude/work-log.md"))
 )
-AGAM_PROJECTS_DIR = pathlib.Path(
+AGAM_PROJECTS_DIR = Path(
     os.environ.get("AGAM_PROJECTS_DIR", os.path.expanduser("~/coding"))
 )
 
@@ -96,17 +96,6 @@ def query_relationships(db, entity_id):
         [dict(r) for r in outgoing],
         [dict(r) for r in incoming],
     )
-
-
-def recent_work_log(n=3):
-    """Get last n work-log entries."""
-    if not WORK_LOG.exists():
-        return ""
-    text = WORK_LOG.read_text()
-    entries = re.split(r'\n---\n', text)
-    # Filter out the header
-    entries = [e.strip() for e in entries if e.strip() and not e.strip().startswith("# Work Log")]
-    return "\n\n---\n\n".join(entries[-n:]) if entries else ""
 
 
 def work_log_grep(term, n=5):
@@ -221,8 +210,6 @@ def _watchdog_sync_status():
     - Stale (>= 24h) or missing: "WARNING: watchdog stale ..."
     Returns empty string when the watchdog has not been installed yet.
     """
-    import json as _json
-    import time as _time
 
     log_path = AGAM_HOME / ".watchdog-log"
     queue_path = AGAM_HOME / ".pending-closes.jsonl"
@@ -255,8 +242,8 @@ def _watchdog_sync_status():
             if not line:
                 continue
             try:
-                row = _json.loads(line)
-            except _json.JSONDecodeError:
+                row = json.loads(line)
+            except json.JSONDecodeError:
                 continue
             last_ts = max(last_ts, float(row.get("ts", 0)))
     except OSError:
@@ -265,7 +252,7 @@ def _watchdog_sync_status():
     if last_ts == 0:
         return "Watchdog sync: log empty."
 
-    age_hours = (_time.time() - last_ts) / 3600
+    age_hours = (time.time() - last_ts) / 3600
     if age_hours < 24:
         return f"Last Agam sync: {age_hours:.1f}h ago (watchdog)."
     return f"WARNING: watchdog stale >{int(age_hours)}h; queue depth {queue_depth}."
@@ -295,8 +282,7 @@ def cmd_boot():
     # Lint findings (if recent, < 7 days old)
     findings_path = AGAM_HOME / ".lint-findings.md"
     if findings_path.exists():
-        import time as _time
-        age_days = (_time.time() - findings_path.stat().st_mtime) / 86400
+        age_days = (time.time() - findings_path.stat().st_mtime) / 86400
         if age_days < 7:
             findings = findings_path.read_text().strip()
             if findings:
@@ -355,27 +341,18 @@ def cmd_entity(name):
     # 3. Relationships (depth 1)
     outgoing, incoming = query_relationships(db, entity["id"])
 
-    if outgoing:
-        # Group by relation type
+    for edges, direction, arrow in (
+        (outgoing, "Outgoing", "--[{}]-->"),
+        (incoming, "Incoming", "<--[{}]--"),
+    ):
+        if not edges:
+            continue
         grouped = {}
-        for r in outgoing:
+        for r in edges:
             grouped.setdefault(r["relation"], []).append(r)
-        lines = ["## Outgoing Relationships"]
+        lines = [f"## {direction} Relationships"]
         for rel, items in grouped.items():
-            lines.append(f"\n### --[{rel}]-->")
-            for item in items:
-                desc = item["description"][:100] + "..." if len(item["description"]) > 100 else item["description"]
-                conf = f" [{item['weight']}]" if item.get("weight", 1.0) != 1.0 else ""
-                lines.append(f"- **{item['name']}** ({item['type']}){conf}: {desc}")
-        parts.append("\n".join(lines))
-
-    if incoming:
-        grouped = {}
-        for r in incoming:
-            grouped.setdefault(r["relation"], []).append(r)
-        lines = ["## Incoming Relationships"]
-        for rel, items in grouped.items():
-            lines.append(f"\n### <--[{rel}]--")
+            lines.append(f"\n### {arrow.format(rel)}")
             for item in items:
                 desc = item["description"][:100] + "..." if len(item["description"]) > 100 else item["description"]
                 conf = f" [{item['weight']}]" if item.get("weight", 1.0) != 1.0 else ""

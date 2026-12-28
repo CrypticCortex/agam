@@ -33,6 +33,8 @@ Usage:
     kg delete-relation <src> <relation> <target>  Remove a specific relationship
     kg export [file]                              Export graph as JSON
     kg import <file>                              Import graph from JSON
+    kg refresh-cache                              Refresh the recall name cache
+    kg build-index                                Rebuild the concept index
 """
 
 import json
@@ -40,6 +42,8 @@ import os
 import re
 import sqlite3
 import sys
+from collections import deque
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,82 +52,113 @@ DB_PATH = Path(
 )
 
 
-def get_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(DB_PATH))
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA foreign_keys=ON")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS entities (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL COLLATE NOCASE,
-            type TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            created TEXT NOT NULL,
-            updated TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS relationships (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-            target_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-            relation TEXT NOT NULL,
-            weight REAL DEFAULT 1.0,
-            created TEXT NOT NULL,
-            UNIQUE(source_id, target_id, relation)
-        );
-        CREATE TABLE IF NOT EXISTS properties (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            updated TEXT NOT NULL,
-            UNIQUE(entity_id, key)
-        );
-        CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
-        CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name);
-        CREATE INDEX IF NOT EXISTS idx_rel_source ON relationships(source_id);
-        CREATE INDEX IF NOT EXISTS idx_rel_target ON relationships(target_id);
-        CREATE INDEX IF NOT EXISTS idx_rel_relation ON relationships(relation);
-        CREATE INDEX IF NOT EXISTS idx_prop_entity ON properties(entity_id);
-    """)
-    # FTS5 for full-text search
+def schema_path():
+    """Find the same SQL in a standalone tools copy, wheel or source checkout."""
+    tools = Path(__file__).resolve().parent
+    bundled = tools / "graph-schema.sql"
+    if bundled.is_file():
+        return bundled
+    package = tools.parent
+    root = package.parent.parent if package.parent.name == "src" else package
+    return root / "knowledge" / "graph-schema.sql"
+
+
+def get_db(path=None):
+    path = path or DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(path))
     try:
-        db.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
-                name, type, description, content=entities, content_rowid=id
-            )
-        """)
-    except sqlite3.OperationalError:
-        pass  # FTS5 already exists or not available
-    return db
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA foreign_keys=ON")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='entities'").fetchone():
+            schema = schema_path().read_text(encoding="utf-8")
+            db.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
+        return db
+    except Exception:
+        db.close()
+        raise
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def sync_fts(db, entity_id):
-    row = db.execute(
-        "SELECT id, name, type, description FROM entities WHERE id = ?",
-        (entity_id,)
+def _search_indexes(db):
+    # Older installations may have only the first FTS index.
+    for table in ("entities_fts", "entities_fts_v2"):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            yield table
+
+
+def observe_entity(db, name, kind, description, timestamp):
+    """Record a hook observation without changing an existing entity's type.
+
+    Reserve the writer before reading the old terms needed by external-content
+    FTS5 tables. The caller commits the complete session or proposal batch.
+    """
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    old = db.execute(
+        "SELECT id,name,type,description FROM entities WHERE name=?", (name,)
     ).fetchone()
-    if row:
-        db.execute("INSERT OR REPLACE INTO entities_fts(rowid, name, type, description) VALUES (?, ?, ?, ?)", row)
+    if old:
+        entity_id, name, kind, previous = old
+        if description is None or description == previous:
+            db.execute("UPDATE entities SET updated=? WHERE id=?", (timestamp, entity_id))
+            return entity_id
+        db.execute(
+            "UPDATE entities SET description=?,updated=? WHERE id=?",
+            (description, timestamp, entity_id),
+        )
+    else:
+        description = description or ""
+        entity_id = db.execute(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,?,?,?)",
+            (name, kind, description, timestamp, timestamp),
+        ).lastrowid
+
+    for table in _search_indexes(db):
+        try:
+            if old:
+                db.execute(
+                    f"INSERT INTO {table}({table},rowid,name,type,description) "
+                    "VALUES('delete',?,?,?,?)", tuple(old)
+                )
+            db.execute(
+                f"INSERT INTO {table}(rowid,name,type,description) VALUES(?,?,?,?)",
+                (entity_id, name, kind, description),
+            )
+        except sqlite3.DatabaseError as error:
+            # Older writers populated only the first FTS index. Deleting terms
+            # absent from an external-content index raises SQLITE_CORRUPT_VTAB.
+            if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
+                raise
+            db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+    return entity_id
 
 
-def refresh_cache(db=None):
-    """Regenerate entity names cache for graph-recall hook."""
-    close = False
-    if db is None:
-        db = get_db()
-        close = True
-    cache_path = DB_PATH.parent / "entity-names.txt"
-    names = db.execute("SELECT LOWER(name) FROM entities").fetchall()
-    with open(cache_path, "w") as f:
-        for (name,) in names:
-            f.write(name + "\n")
-    if close:
-        db.close()
+def sync_fts(db, *, after_id=None):
+    """Append new rows cheaply. Rebuild after changing or removing indexed text."""
+    for table in _search_indexes(db):
+        if after_id is None:
+            db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+        else:
+            db.execute(
+                f"INSERT INTO {table}(rowid,name,type,description) "
+                "SELECT id,name,type,description FROM entities WHERE id > ?",
+                (after_id,),
+            )
+
+
+def refresh_cache(db, path=None):
+    """Keep the name cache beside the opened graph unless the hook overrides it."""
+    if path is None:
+        database = db.execute("PRAGMA database_list").fetchone()[2]
+        path = Path(database).with_name("entity-names.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as cache:
+        for (name,) in db.execute("SELECT LOWER(name) FROM entities"):
+            cache.write(name + "\n")
 
 
 def normalize_name(name):
@@ -136,31 +171,13 @@ def normalize_name(name):
 
 
 def entity_cmd(name, etype, description):
-    db = get_db()
-    ts = now()
-    original = name
-    name = normalize_name(name)
-    if name != original:
-        print(f"[NOTE] Normalized '{original}' -> '{name}'")
-    existing = db.execute("SELECT id FROM entities WHERE name = ?", (name,)).fetchone()
-    if existing:
-        db.execute(
-            "UPDATE entities SET type=?, description=?, updated=? WHERE id=?",
-            (etype, description, ts, existing[0])
-        )
-        sync_fts(db, existing[0])
-        db.commit()
-        refresh_cache(db)
-        print(f"[OK] Updated entity '{name}' (type={etype})")
-    else:
-        cur = db.execute(
-            "INSERT INTO entities (name, type, description, created, updated) VALUES (?, ?, ?, ?, ?)",
-            (name, etype, description, ts, ts)
-        )
-        sync_fts(db, cur.lastrowid)
-        db.commit()
-        refresh_cache(db)
-        print(f"[OK] Created entity '{name}' (type={etype})")
+    normalized = normalize_name(name)
+    if normalized != name:
+        print(f"[NOTE] Normalized '{name}' -> '{normalized}'")
+    entity = {"name": name, "type": etype, "description": description}
+    added, _, _ = write_graph(DB_PATH, [entity], [])
+    action = "Created" if added else "Updated"
+    print(f"[OK] {action} entity '{normalized}' (type={etype})")
 
 
 def get_entity_id(db, name):
@@ -201,6 +218,21 @@ def prop_cmd(entity, key, value):
     print(f"[OK] {entity}.{key} = {value}")
 
 
+def _relationships(db, eid, relation_type=None, *, with_weight=False):
+    weight = ", r.weight" if with_weight else ""
+    condition = " AND r.relation = ?" if relation_type else ""
+    params = (eid, relation_type) if relation_type else (eid,)
+    outgoing = db.execute(f"""
+        SELECT r.relation, e.name, e.type{weight} FROM relationships r
+        JOIN entities e ON r.target_id = e.id WHERE r.source_id = ?{condition}
+    """, params).fetchall()
+    incoming = db.execute(f"""
+        SELECT r.relation, e.name, e.type{weight} FROM relationships r
+        JOIN entities e ON r.source_id = e.id WHERE r.target_id = ?{condition}
+    """, params).fetchall()
+    return outgoing, incoming
+
+
 def query_cmd(name):
     db = get_db()
     eid = get_entity_id(db, name)
@@ -216,15 +248,7 @@ def query_cmd(name):
         for k, v in props:
             print(f"    {k}: {v}")
 
-    outgoing = db.execute("""
-        SELECT r.relation, e.name, e.type, r.weight FROM relationships r
-        JOIN entities e ON r.target_id = e.id WHERE r.source_id = ?
-    """, (eid,)).fetchall()
-    incoming = db.execute("""
-        SELECT r.relation, e.name, e.type, r.weight FROM relationships r
-        JOIN entities e ON r.source_id = e.id WHERE r.target_id = ?
-    """, (eid,)).fetchall()
-
+    outgoing, incoming = _relationships(db, eid, with_weight=True)
     if outgoing:
         print("\n  Outgoing:")
         for rel, tname, ttype, w in outgoing:
@@ -301,58 +325,45 @@ def search_cmd(text):
 
 
 def traverse_cmd(name, depth=2):
-    db = get_db()
-    eid = get_entity_id(db, name)
-
-    visited = set()
-    queue = [(eid, 0)]
-    edges = []
-
-    while queue:
-        current, d = queue.pop(0)
-        if current in visited or d > depth:
-            continue
-        visited.add(current)
-
-        outgoing = db.execute("""
-            SELECT r.target_id, r.relation, e.name, e.type, r.weight FROM relationships r
-            JOIN entities e ON r.target_id = e.id WHERE r.source_id = ?
-        """, (current,)).fetchall()
-        incoming = db.execute("""
-            SELECT r.source_id, r.relation, e.name, e.type, r.weight FROM relationships r
-            JOIN entities e ON r.source_id = e.id WHERE r.target_id = ?
-        """, (current,)).fetchall()
-
-        cname = db.execute("SELECT name FROM entities WHERE id=?", (current,)).fetchone()[0]
-        for tid, rel, tname, ttype, w in outgoing:
-            edges.append((cname, rel, tname, "-->", w))
-            if tid not in visited:
-                queue.append((tid, d + 1))
-        for sid, rel, sname, stype, w in incoming:
-            edges.append((sname, rel, cname, "-->", w))
-            if sid not in visited:
-                queue.append((sid, d + 1))
+    """Visit each node once and display its incident edges in discovery order."""
+    with closing(get_db()) as db:
+        db.execute("BEGIN")
+        start = get_entity_id(db, name)
+        queue = deque([(start, 0)])
+        visited = {start}
+        edges = {}
+        while queue:
+            current, distance = queue.popleft()
+            if distance > depth:
+                break
+            # Keep outgoing edges first, even for nodes reached in reverse.
+            for source, target, src, rel, tgt, weight in db.execute("""
+                SELECT r.source_id, r.target_id, s.name, r.relation, t.name, r.weight
+                FROM relationships r
+                JOIN entities s ON s.id = r.source_id
+                JOIN entities t ON t.id = r.target_id
+                WHERE r.source_id = ? OR r.target_id = ?
+                ORDER BY r.source_id != ?, r.id
+            """, (current, current, current)):
+                edges[src, rel, tgt] = weight
+                other = target if source == current else source
+                if distance < depth and other not in visited:
+                    visited.add(other)
+                    queue.append((other, distance + 1))
 
     if not edges:
         print(f"  '{name}' has no connections within depth {depth}")
         return
 
     print(f"\n  Graph walk from '{name}' (depth={depth}):")
-    seen_edges = set()
-    for src, rel, tgt, arrow, w in edges:
-        key = (src, rel, tgt)
-        if key not in seen_edges:
-            seen_edges.add(key)
-            conf = f" [{w}]" if w != 1.0 else ""
-            print(f"    {src} --[{rel}]--> {tgt}{conf}")
-    print(f"\n  Nodes visited: {len(visited)}, Edges: {len(seen_edges)}")
-    print()
+    for (src, rel, tgt), weight in edges.items():
+        confidence = f" [{weight}]" if weight != 1.0 else ""
+        print(f"    {src} --[{rel}]--> {tgt}{confidence}")
+    print(f"\n  Nodes visited: {len(visited)}, Edges: {len(edges)}\n")
 
 
 def path_cmd(name1, name2):
     """Breadth-first search over indexed incident edges in a consistent snapshot."""
-    from collections import deque
-    from contextlib import closing
 
     with closing(get_db()) as db:
         db.execute("BEGIN")
@@ -395,25 +406,7 @@ def path_cmd(name1, name2):
 def neighbors_cmd(name, relation_type=None):
     db = get_db()
     eid = get_entity_id(db, name)
-
-    if relation_type:
-        outgoing = db.execute("""
-            SELECT r.relation, e.name, e.type FROM relationships r
-            JOIN entities e ON r.target_id = e.id WHERE r.source_id = ? AND r.relation = ?
-        """, (eid, relation_type)).fetchall()
-        incoming = db.execute("""
-            SELECT r.relation, e.name, e.type FROM relationships r
-            JOIN entities e ON r.source_id = e.id WHERE r.target_id = ? AND r.relation = ?
-        """, (eid, relation_type)).fetchall()
-    else:
-        outgoing = db.execute("""
-            SELECT r.relation, e.name, e.type FROM relationships r
-            JOIN entities e ON r.target_id = e.id WHERE r.source_id = ?
-        """, (eid,)).fetchall()
-        incoming = db.execute("""
-            SELECT r.relation, e.name, e.type FROM relationships r
-            JOIN entities e ON r.source_id = e.id WHERE r.target_id = ?
-        """, (eid,)).fetchall()
+    outgoing, incoming = _relationships(db, eid, relation_type)
 
     total = len(outgoing) + len(incoming)
     filter_msg = f" (filtered: {relation_type})" if relation_type else ""
@@ -485,37 +478,29 @@ def stats_cmd():
 
 
 def dot_cmd(entity=None):
-    db = get_db()
     print("```mermaid")
     print("graph LR")
+    query = """
+        SELECT s.name, r.relation, t.name FROM relationships r
+        JOIN entities s ON r.source_id = s.id
+        JOIN entities t ON r.target_id = t.id
+    """
+    with closing(get_db()) as db:
+        params = ()
+        if entity:
+            eid = get_entity_id(db, entity)
+            query += " WHERE r.source_id = ? OR r.target_id = ?"
+            params = (eid, eid)
 
-    if entity:
-        eid = get_entity_id(db, entity)
-        # ego graph: direct connections
-        rows = db.execute("""
-            SELECT s.name, s.type, r.relation, t.name, t.type FROM relationships r
-            JOIN entities s ON r.source_id = s.id
-            JOIN entities t ON r.target_id = t.id
-            WHERE r.source_id = ? OR r.target_id = ?
-        """, (eid, eid)).fetchall()
-    else:
-        rows = db.execute("""
-            SELECT s.name, s.type, r.relation, t.name, t.type FROM relationships r
-            JOIN entities s ON r.source_id = s.id
-            JOIN entities t ON r.target_id = t.id
-        """).fetchall()
+        seen_nodes = set()
+        for src, rel, tgt in db.execute(query, params):
+            for node in (src, tgt):
+                if node not in seen_nodes:
+                    seen_nodes.add(node)
+                    print(f"    {_mermaid_id(node)}[{node}]")
+            print(f"    {_mermaid_id(src)} -->|{rel}| {_mermaid_id(tgt)}")
 
-    seen_nodes = set()
-    for src, stype, rel, tgt, ttype in rows:
-        if src not in seen_nodes:
-            seen_nodes.add(src)
-            print(f"    {_mermaid_id(src)}[{src}]")
-        if tgt not in seen_nodes:
-            seen_nodes.add(tgt)
-            print(f"    {_mermaid_id(tgt)}[{tgt}]")
-        print(f"    {_mermaid_id(src)} -->|{rel}| {_mermaid_id(tgt)}")
-
-    if not rows:
+    if not seen_nodes:
         print("    empty[No relationships yet]")
     print("```")
 
@@ -536,11 +521,7 @@ def merge_cmd(source, target):
     db.execute("UPDATE OR IGNORE properties SET entity_id=? WHERE entity_id=?", (tgt_id, src_id))
     # delete source
     db.execute("DELETE FROM entities WHERE id=?", (src_id,))
-    # rebuild FTS index after structural change
-    try:
-        db.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
-    except Exception:
-        pass
+    sync_fts(db)
     db.commit()
     refresh_cache(db)
     print(f"[OK] Merged '{source}' into '{target}'")
@@ -550,10 +531,7 @@ def delete_entity_cmd(name):
     db = get_db()
     eid = get_entity_id(db, name)
     db.execute("DELETE FROM entities WHERE id=?", (eid,))
-    try:
-        db.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
-    except Exception:
-        pass
+    sync_fts(db)
     db.commit()
     refresh_cache(db)
     print(f"[OK] Deleted entity '{name}' and all its relationships")
@@ -600,26 +578,33 @@ def export_cmd(filepath=None):
         print(json.dumps(data, indent=2))
 
 
-def import_cmd(filepath):
-    """Apply one export transactionally, then refresh the name cache once."""
-    from contextlib import closing
+def write_graph(path, entities, edges, properties=(), *, create_endpoints=False):
+    """Merge a batch atomically. Bootstrap may refer to unnamed concept stubs.
 
-    with open(filepath) as f:
-        data = json.load(f)
+    Return counts for new explicit entities, new edges and applied properties.
+    Imports skip missing references and preserve existing edge confidence.
+    """
     stamp = now()
-    with closing(get_db()) as db:
+    with closing(get_db(path)) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
+            before = db.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+            last_id = db.execute("SELECT COALESCE(MAX(id), 0) FROM entities").fetchone()[0]
             db.executemany(
                 """INSERT INTO entities(name,type,description,created,updated)
                    VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
                    type=excluded.type, description=excluded.description, updated=excluded.updated""",
                 ((normalize_name(e["name"]), e["type"], e.get("description", ""), stamp, stamp)
-                 for e in data.get("entities", [])),
+                 for e in entities),
             )
-            # Resolve references via indexed joins. As with previous imports,
-            # skip orphaned references and keep an existing edge's confidence.
-            edges = data.get("relationships", [])
+            added = db.execute("SELECT COUNT(*) FROM entities").fetchone()[0] - before
+            if create_endpoints:
+                db.executemany(
+                    """INSERT INTO entities(name,type,description,created,updated)
+                       VALUES(?,'concept','',?,?) ON CONFLICT(name) DO NOTHING""",
+                    ((normalize_name(edge[key]), stamp, stamp)
+                     for edge in edges for key in ("source", "target")),
+                )
             inserted = db.executemany(
                 """INSERT INTO relationships(source_id,target_id,relation,weight,created)
                    SELECT s.id,t.id,?,?,? FROM entities s, entities t
@@ -628,19 +613,28 @@ def import_cmd(filepath):
                 ((r["relation"], r.get("weight", 1.0), stamp,
                   normalize_name(r["source"]), normalize_name(r["target"])) for r in edges),
             ).rowcount
-            props = data.get("properties", [])
             updated = db.executemany(
                 """INSERT INTO properties(entity_id,key,value,updated)
                    SELECT id,?,?,? FROM entities WHERE name=?
                    ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value, updated=excluded.updated""",
-                ((p["key"], p["value"], stamp, normalize_name(p["entity"])) for p in props),
+                ((p["key"], p["value"], stamp, normalize_name(p["entity"])) for p in properties),
             ).rowcount
-            if data.get("entities"):
-                for table in ("entities_fts", "entities_fts_v2"):
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-                        db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
-        if data.get("entities"):
+            changed = bool(entities or (create_endpoints and edges))
+            if changed:
+                # All new entities (including concept stubs) get increasing IDs.
+                sync_fts(db, after_id=last_id if added == len(entities) else None)
+        if changed:
             refresh_cache(db)
+    return added, inserted, updated
+
+
+def import_cmd(filepath):
+    """Import one exported graph and report duplicate or missing references."""
+    with open(filepath) as f:
+        data = json.load(f)
+    edges = data.get("relationships", [])
+    props = data.get("properties", [])
+    _, inserted, updated = write_graph(DB_PATH, data.get("entities", []), edges, props)
     skipped = len(edges) + len(props) - inserted - updated
     print(f"[OK] Imported from {filepath} ({skipped} duplicate or unresolved references skipped)")
 
@@ -979,7 +973,8 @@ def main():
     elif cmd == "lessons":
         lessons_cmd(sys.argv[2:])
     elif cmd == "refresh-cache":
-        refresh_cache()
+        with closing(get_db()) as db:
+            refresh_cache(db)
         print("[OK] Entity names cache refreshed")
     elif cmd == "export":
         filepath = sys.argv[2] if len(sys.argv) >= 3 else None

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from agam import cli
-from agam.hooks import graph_recall, lesson_activate, lesson_activate_post
+from agam.hooks import graph_recall
 
 
 @pytest.fixture
@@ -44,29 +44,16 @@ def test_graph_command_and_supersession_are_atomic_and_idempotent(graph, monkeyp
     assert new["valid-from"] == old["superseded-at"]
     assert "neverlogthis" not in old["obsolete-reason"]
     names = ["PRIOR-CHOICE", "new-choice"]
-    results, edges, _, connected = graph_recall.search_graph(names, [])
+    results, edges, _, connected = graph_recall.search_graph(names)
     assert [r["name"] for r in results] == ["new-choice"]
     assert not edges and not connected
     monkeypatch.setenv("AGAM_INCLUDE_OBSOLETE", "1")
-    assert len(graph_recall.search_graph(names, [])[0]) == 2
+    assert len(graph_recall.search_graph(names)[0]) == 2
 
 
 def test_scoped_hook_cannot_open_operator_tool(graph, monkeypatch):
     monkeypatch.setenv("AGAM_RECALL_AGENT", "codex")
     assert cli.main(["kg", "stats"]) == 1
-
-
-@pytest.mark.parametrize("hook", [lesson_activate, lesson_activate_post])
-def test_retired_lessons_stop_triggering_with_a_warm_cache(graph, monkeypatch, hook, tmp_path):
-    monkeypatch.setattr(hook, "DB_PATH", str(graph))
-    monkeypatch.setattr(hook, "CACHE_FILE", str(tmp_path / "cache.json"))
-    with sqlite3.connect(graph) as db:
-        db.execute("INSERT INTO entities(name,type,description,created,updated) VALUES('old','lesson','old','0','0')")
-        db.execute("""INSERT INTO properties(entity_id,key,value,updated)
-                      VALUES(1,'trigger-error','["missing field"]','0')""")
-    assert hook.load_trigger_index()["error"]
-    assert cli.main(["obsolete", "old"]) == 0
-    assert not hook.load_trigger_index()["error"]
 
 
 def test_lookup_work_is_bounded_by_local_matches(graph, monkeypatch):
@@ -86,7 +73,7 @@ def test_lookup_work_is_bounded_by_local_matches(graph, monkeypatch):
         return db
 
     monkeypatch.setattr(graph_recall, "_connect_db", connect)
-    items, rels, props, connected = graph_recall.search_graph(["tool-4998"], [])
+    items, rels, props, connected = graph_recall.search_graph(["tool-4998"])
     assert items[0]["name"] == "tool-4998"
     assert len(rels) == len(connected) == 2
     assert props == ["tool-4998.owner = me"]

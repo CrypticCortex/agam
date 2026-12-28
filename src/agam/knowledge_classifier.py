@@ -1,8 +1,7 @@
-"""Pure, fail-closed contract for privacy classification.
+"""Classify sealed SQLite snapshots with a constrained Claude runner.
 
-This module deliberately contains no database or subprocess integration. Raw
-source text exists only in request objects and the model prompt; validation
-errors, results, and progress events carry opaque metadata exclusively.
+Model requests include source text. Validation errors, results and progress
+events expose only opaque metadata.
 """
 
 from __future__ import annotations
@@ -424,6 +423,15 @@ class ClaudeCliRunner:
             raise ClassifierContractError("runner_failed") from None
 
 
+def _vault_routes(vaults: Iterable[VaultRecord]) -> dict[str, VaultRecord]:
+    routes = {}
+    for vault in vaults:
+        if not isinstance(vault, VaultRecord) or not vault.active or vault.id in routes:
+            raise ClassifierContractError("invalid_vault_routes")
+        routes[vault.id] = vault
+    return routes
+
+
 def build_classifier_prompt(
     items: Iterable[ClassificationRequestItem],
     *,
@@ -441,15 +449,6 @@ def build_classifier_prompt(
         "items": [{"id": item.id, "content": item.text} for item in request_items]
     }
     if vaults is not None:
-        route_records = tuple(vaults)
-        if (
-            any(
-                not isinstance(vault, VaultRecord) or not vault.active
-                for vault in route_records
-            )
-            or len({vault.id for vault in route_records}) != len(route_records)
-        ):
-            raise ClassifierContractError("invalid_vault_routes")
         routes = {
             "routes": [
                 {
@@ -459,7 +458,7 @@ def build_classifier_prompt(
                     "access": vault.access.value,
                     "hint": vault.routing_hint,
                 }
-                for vault in route_records
+                for vault in _vault_routes(vaults).values()
             ]
         }
         return (
@@ -526,104 +525,59 @@ def _load_strict_json(raw_response: str) -> Any:
         raise ClassifierContractError("invalid_json") from None
 
 
-def _parse_item(item: object) -> ClassificationResult:
-    if not isinstance(item, dict) or set(item) != _RESULT_FIELDS:
-        raise ClassifierContractError("invalid_item_shape")
+_KIND_BY_ROLE = {
+    VaultRole.GUIDANCE: KnowledgeKind.GUIDANCE,
+    VaultRole.SOLUTIONS: KnowledgeKind.SOLUTION,
+    VaultRole.CUSTOM: KnowledgeKind.CUSTOM,
+}
 
-    opaque_id = item.get("id")
+
+def _parse_item(
+    item: object, routes: Mapping[str, VaultRecord] | None
+) -> ClassificationResult:
+    fields = _RESULT_FIELDS if routes is None else _VAULT_RESULT_FIELDS
+    if not isinstance(item, dict) or set(item) != fields:
+        raise ClassifierContractError("invalid_item_shape")
+    opaque_id = item["id"]
     if not _is_opaque_id(opaque_id):
         raise ClassifierContractError("invalid_item_id")
-    try:
-        privacy = PrivacyLabel(item.get("privacy"))
-        kind = KnowledgeKind(item.get("kind"))
-    except (TypeError, ValueError):
-        raise ClassifierContractError("invalid_label") from None
 
-    confidence = item.get("confidence")
-    if (
-        not isinstance(confidence, (int, float))
-        or isinstance(confidence, bool)
-        or not 0 <= confidence <= 1
-    ):
-        raise ClassifierContractError("invalid_confidence")
-    numeric_confidence = float(confidence)
-    if not math.isfinite(numeric_confidence):
-        raise ClassifierContractError("invalid_confidence")
+    vault_id = None
+    if routes is None:
+        try:
+            privacy = PrivacyLabel(item["privacy"])
+            kind = KnowledgeKind(item["kind"])
+        except (TypeError, ValueError):
+            raise ClassifierContractError("invalid_label") from None
+    else:
+        selected = routes.get(item["vault_id"]) if is_vault_id(item["vault_id"]) else None
+        if selected is None:
+            privacy, kind = PrivacyLabel.REVIEW, KnowledgeKind.REVIEW
+        else:
+            vault_id = selected.id
+            privacy = (
+                PrivacyLabel.PORTABLE
+                if selected.access is VaultAccess.PORTABLE
+                else PrivacyLabel.RESTRICTED
+            )
+            kind = _KIND_BY_ROLE[selected.role]
 
-    reason_code = item.get("reason_code")
-    if (
-        not isinstance(reason_code, str)
-        or _REASON_CODE_RE.fullmatch(reason_code) is None
-    ):
+    confidence = item["confidence"]
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+        raise ClassifierContractError("invalid_confidence")
+    reason_code = item["reason_code"]
+    if not isinstance(reason_code, str) or not _REASON_CODE_RE.fullmatch(reason_code):
         raise ClassifierContractError("invalid_reason_code")
 
-    one_sided_review = (privacy is PrivacyLabel.REVIEW) != (
-        kind is KnowledgeKind.REVIEW
-    )
-    if numeric_confidence < MIN_CONFIDENCE or one_sided_review:
-        privacy = PrivacyLabel.REVIEW
-        kind = KnowledgeKind.REVIEW
-
+    if confidence < MIN_CONFIDENCE or privacy is PrivacyLabel.REVIEW or kind is KnowledgeKind.REVIEW:
+        privacy, kind, vault_id = PrivacyLabel.REVIEW, KnowledgeKind.REVIEW, None
     return ClassificationResult(
         id=opaque_id,
         privacy=privacy,
         kind=kind,
-        confidence=numeric_confidence,
+        confidence=float(confidence),
         reason_code=reason_code,
-    )
-
-
-def _parse_vault_item(
-    item: object, vaults: Mapping[str, VaultRecord]
-) -> ClassificationResult:
-    if not isinstance(item, dict) or set(item) != _VAULT_RESULT_FIELDS:
-        raise ClassifierContractError("invalid_item_shape")
-    opaque_id = item.get("id")
-    if not _is_opaque_id(opaque_id):
-        raise ClassifierContractError("invalid_item_id")
-    confidence = item.get("confidence")
-    if (
-        not isinstance(confidence, (int, float))
-        or isinstance(confidence, bool)
-        or not math.isfinite(float(confidence))
-        or not 0 <= float(confidence) <= 1
-    ):
-        raise ClassifierContractError("invalid_confidence")
-    reason_code = item.get("reason_code")
-    if (
-        not isinstance(reason_code, str)
-        or _REASON_CODE_RE.fullmatch(reason_code) is None
-    ):
-        raise ClassifierContractError("invalid_reason_code")
-    vault_id = item.get("vault_id")
-    selected = vaults.get(vault_id) if is_vault_id(vault_id) else None
-    numeric_confidence = float(confidence)
-    if selected is None or numeric_confidence < MIN_CONFIDENCE:
-        return ClassificationResult(
-            id=opaque_id,
-            privacy=PrivacyLabel.REVIEW,
-            kind=KnowledgeKind.REVIEW,
-            confidence=numeric_confidence,
-            reason_code=reason_code,
-            vault_id=None,
-        )
-    privacy = (
-        PrivacyLabel.PORTABLE
-        if selected.access is VaultAccess.PORTABLE
-        else PrivacyLabel.RESTRICTED
-    )
-    kinds = {
-        VaultRole.GUIDANCE: KnowledgeKind.GUIDANCE,
-        VaultRole.SOLUTIONS: KnowledgeKind.SOLUTION,
-        VaultRole.CUSTOM: KnowledgeKind.CUSTOM,
-    }
-    return ClassificationResult(
-        id=opaque_id,
-        privacy=privacy,
-        kind=kinds[selected.role],
-        confidence=numeric_confidence,
-        reason_code=reason_code,
-        vault_id=selected.id,
+        vault_id=vault_id,
     )
 
 
@@ -648,25 +602,10 @@ def parse_classifier_response(
     if not isinstance(items, list):
         raise ClassifierContractError("invalid_items")
 
-    route_records = None if vaults is None else tuple(vaults)
-    route_map: dict[str, VaultRecord] = {}
-    if route_records is not None:
-        if any(
-            not isinstance(vault, VaultRecord) or not vault.active
-            for vault in route_records
-        ):
-            raise ClassifierContractError("invalid_vault_routes")
-        route_map = {vault.id: vault for vault in route_records}
-        if len(route_map) != len(route_records):
-            raise ClassifierContractError("invalid_vault_routes")
-
+    routes = None if vaults is None else _vault_routes(vaults)
     by_id: dict[str, ClassificationResult] = {}
     for raw_item in items:
-        result = (
-            _parse_item(raw_item)
-            if route_records is None
-            else _parse_vault_item(raw_item, route_map)
-        )
+        result = _parse_item(raw_item, routes)
         if result.id in by_id:
             raise ClassifierContractError("duplicate_result_id")
         by_id[result.id] = result

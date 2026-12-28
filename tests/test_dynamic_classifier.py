@@ -6,7 +6,10 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from agam.knowledge_classifier import (
+    ClassifierContractError,
     ClassificationRequestItem,
     KnowledgeKind,
     PrivacyLabel,
@@ -78,6 +81,23 @@ def test_response_routes_to_verified_vault_and_derives_generic_labels(tmp_path):
     assert result.vault_id == custom.id
     assert result.privacy is PrivacyLabel.RESTRICTED
     assert result.kind is KnowledgeKind.CUSTOM
+
+
+def test_empty_selection_still_requires_vault_responses():
+    raw = _response("vault_" + "1" * 24)
+    (result,) = parse_classifier_response(raw, [ITEM], vaults=[])
+    assert result.vault_id is None and result.privacy is PrivacyLabel.REVIEW
+    with pytest.raises(ClassifierContractError, match="invalid_item_shape"):
+        parse_classifier_response(raw, [ITEM])
+
+
+def test_prompt_and_response_both_reject_duplicate_routes(tmp_path):
+    vault = _registry(tmp_path).active[0]
+    duplicates = [vault, vault]
+    with pytest.raises(ClassifierContractError, match="invalid_vault_routes"):
+        build_classifier_prompt([ClassificationRequestItem(ITEM, "sample")], vaults=duplicates)
+    with pytest.raises(ClassifierContractError, match="invalid_vault_routes"):
+        parse_classifier_response(_response(vault.id), [ITEM], vaults=duplicates)
 
 
 def test_unknown_or_low_confidence_route_becomes_review(tmp_path):

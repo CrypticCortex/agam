@@ -1,17 +1,4 @@
-"""Tests for the graph_recall UserPromptSubmit hook.
-
-The hook reads a JSON payload from stdin and emits JSON on stdout using
-Claude Code's `hookSpecificOutput` / `additionalContext` contract. The
-critical behaviors we pin here:
-
-* Empty KG (schema applied, no entities) -- silent no-op, exit 0.
-* Missing KG file entirely -- graceful exit, no traceback.
-* Populated KG with a matching entity -- injection with `additionalContext`.
-* Real ~/.claude paths are never touched (mtimes unchanged).
-
-All tests drive the hook as a subprocess against synthetic, versioned scope
-stores. No live graph, identity file, or transcript is opened.
-"""
+"""Run prompt recall against temporary shared and verified scoped graphs."""
 
 import hashlib
 import io
@@ -32,26 +19,12 @@ from agam.vault_registry import VaultRole, initialize_registry, load_registry
 HOOK = pathlib.Path(__file__).resolve().parent.parent / "src" / "agam" / "hooks" / "graph_recall.py"
 SCHEMA = pathlib.Path(__file__).resolve().parent.parent / "knowledge" / "graph-schema.sql"
 
-REAL_KG = pathlib.Path(os.path.expanduser("~/.claude/knowledge/graph.db"))
-REAL_AGAM_MD = pathlib.Path(os.path.expanduser("~/.claude/agam/AGAM.md"))
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
-def _mtime(path):
-    """Return (mtime, size) tuple or None if missing."""
-    try:
-        st = path.stat()
-        return (st.st_mtime, st.st_size)
-    except FileNotFoundError:
-        return None
-
-
-@pytest.fixture
-def kg_env(tmp_path):
-    """Fresh registry-approved portable stores and real-path guards.
-
-    Returns (env, kg_path, sidecar_dir, snapshots) where snapshots captures
-    mtimes of real ~/.claude files so each test can assert non-interference.
-    """
+@pytest.fixture(name="kg_env")
+def scoped_graph_env(tmp_path):
+    """Fresh registry-approved portable stores and isolated hook state."""
     data_home = tmp_path / "agam"
     scopes = data_home / "knowledge" / "scopes"
     version = "v-test"
@@ -119,11 +92,7 @@ def kg_env(tmp_path):
         "AGAM_TEST_SOLUTIONS_ID": solutions_id,
     }
     _refresh_manifest(env)
-    snapshots = {
-        "kg": _mtime(REAL_KG),
-        "agam_md": _mtime(REAL_AGAM_MD),
-    }
-    return env, kg, sidecar, snapshots
+    return env, kg, sidecar
 
 
 def _run_hook(env, payload, cwd):
@@ -204,31 +173,19 @@ def _insert_lesson_trigger(database, *, name, pattern, description):
     connection.close()
 
 
-def _assert_real_files_untouched(snapshots):
-    """Re-stat real ~/.claude files and confirm no test wrote to them."""
-    assert _mtime(REAL_KG) == snapshots["kg"], (
-        "Real ~/.claude/knowledge/graph.db was modified by a test"
-    )
-    assert _mtime(REAL_AGAM_MD) == snapshots["agam_md"], (
-        "Real ~/.claude/agam/AGAM.md was modified by a test"
-    )
-
-
 def test_graph_recall_no_crash_on_empty_kg(kg_env, tmp_path):
     """Empty KG (schema only, zero entities) -> silent no-op, exit 0."""
-    env, _, _, snapshots = kg_env
+    env, _, _ = kg_env
     r = _run_hook(env, {"prompt": "tell me about the voice-fnol-poc project", "session_id": "s-empty"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     # Silent: no DIRECTIVE / KG: header, and no hookSpecificOutput emitted
     assert "DIRECTIVE" not in r.stdout
     assert "hookSpecificOutput" not in r.stdout
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_missing_policy_ignores_legacy_graph(tmp_path):
     """Missing policy never falls back to AGAM_KG_PATH."""
-    snapshots = {"kg": _mtime(REAL_KG), "agam_md": _mtime(REAL_AGAM_MD)}
     fake_tmp = tmp_path / "tmp"
     fake_tmp.mkdir()
     legacy_dir = tmp_path / "legacy"
@@ -266,11 +223,10 @@ def test_graph_recall_missing_policy_ignores_legacy_graph(tmp_path):
     assert "Traceback" not in r.stderr, r.stderr
     # Missing entity cache -> immediate silent exit, nothing on stdout
     assert "DIRECTIVE" not in r.stdout
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_malformed_policy_fails_closed(kg_env, tmp_path):
-    env, _, _, snapshots = kg_env
+    env, _, _ = kg_env
     pathlib.Path(env["AGAM_KNOWLEDGE_CONFIG"]).write_text("{")
 
     r = _run_hook(
@@ -280,14 +236,13 @@ def test_graph_recall_malformed_policy_fails_closed(kg_env, tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert not r.stdout.strip()
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_populated_kg_emits_injection(kg_env, tmp_path):
     """Insert an entity + populate the entity-names cache, then confirm
     the hook emits a `hookSpecificOutput` with `additionalContext` that
     matches the entity name."""
-    env, kg, sidecar, snapshots = kg_env
+    env, kg, sidecar = kg_env
 
     conn = sqlite3.connect(kg)
     conn.execute(
@@ -319,23 +274,21 @@ def test_graph_recall_populated_kg_emits_injection(kg_env, tmp_path):
     assert "load-bearing" in ctx.lower()
     assert "ground truth" not in ctx.lower()
     assert "lived experience" not in ctx.lower()
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_skip_short_message(kg_env, tmp_path):
     """Short / trivial messages (e.g. 'ok') must skip without crashing
     and without emitting hookSpecificOutput."""
-    env, _, _, snapshots = kg_env
+    env, _, _ = kg_env
     r = _run_hook(env, {"prompt": "ok", "session_id": "s-skip"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     assert "hookSpecificOutput" not in r.stdout
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_ignores_legacy_kg_dir(kg_env, tmp_path):
     """Legacy cache overrides cannot redirect policy-resolved recall."""
-    env, kg, sidecar, snapshots = kg_env
+    env, kg, sidecar = kg_env
     # Populate entity + insert into DB
     conn = sqlite3.connect(kg)
     conn.execute(
@@ -359,7 +312,6 @@ def test_graph_recall_ignores_legacy_kg_dir(kg_env, tmp_path):
     parsed = json.loads(r.stdout)
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     assert "agam-sentinel" in ctx
-    _assert_real_files_untouched(snapshots)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +325,7 @@ def test_graph_recall_filters_obsolete_entity(kg_env, tmp_path):
     This is what stops `stale-feature-bug` from polluting future prompts
     after the bug was actually fixed.
     """
-    env, kg, sidecar, snapshots = kg_env
+    env, kg, sidecar = kg_env
 
     conn = sqlite3.connect(kg)
     cur = conn.execute(
@@ -406,12 +358,11 @@ def test_graph_recall_filters_obsolete_entity(kg_env, tmp_path):
     assert "stale-feature-bug" not in ctx, (
         f"obsolete entity leaked into recall injection: {ctx}"
     )
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_include_obsolete_env_overrides(kg_env, tmp_path):
     """``AGAM_INCLUDE_OBSOLETE=1`` surfaces obsolete entities for forensics."""
-    env, kg, sidecar, snapshots = kg_env
+    env, kg, sidecar = kg_env
 
     conn = sqlite3.connect(kg)
     cur = conn.execute(
@@ -440,12 +391,11 @@ def test_graph_recall_include_obsolete_env_overrides(kg_env, tmp_path):
     parsed = json.loads(r.stdout)
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     assert "old-bug-x" in ctx
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_active_entity_unaffected_by_obsolete_sibling(kg_env, tmp_path):
     """Marking entity A obsolete must not affect entity B's recall."""
-    env, kg, sidecar, snapshots = kg_env
+    env, kg, sidecar = kg_env
 
     conn = sqlite3.connect(kg)
     # Active entity
@@ -479,11 +429,10 @@ def test_graph_recall_active_entity_unaffected_by_obsolete_sibling(kg_env, tmp_p
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     assert "active-foo" in ctx
     assert "obsolete-foo" not in ctx
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_rejects_entity_without_general_prefix(kg_env, tmp_path):
-    env, kg, _, snapshots = kg_env
+    env, kg, _ = kg_env
     conn = sqlite3.connect(kg)
     conn.execute(
         "INSERT INTO entities (name, type, description, created, updated) "
@@ -500,13 +449,12 @@ def test_graph_recall_rejects_entity_without_general_prefix(kg_env, tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert "unlabelled-entry" not in r.stdout
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_rejects_wrong_case_general_prefix_in_lesson_path(
     kg_env, tmp_path
 ):
-    env, kg, _, snapshots = kg_env
+    env, kg, _ = kg_env
     marker = "SYNTHETIC_RESTRICTED_LESSON"
     conn = sqlite3.connect(kg)
     cursor = conn.execute(
@@ -533,11 +481,10 @@ def test_graph_recall_rejects_wrong_case_general_prefix_in_lesson_path(
     assert result.returncode == 0, result.stderr
     assert marker not in result.stdout
     assert "wrong-case-lesson" not in result.stdout
-    _assert_real_files_untouched(snapshots)
 
 
 def test_graph_recall_merges_scopes_in_deterministic_policy_order(kg_env, tmp_path):
-    env, guidance, _, snapshots = kg_env
+    env, guidance, _ = kg_env
     solutions = _scope_db(env, env["AGAM_TEST_SOLUTIONS_ID"])
     for database, row in (
         (guidance, ("z-craft-rule", "lesson", "[GENERAL] craft marker")),
@@ -563,11 +510,51 @@ def test_graph_recall_merges_scopes_in_deterministic_policy_order(kg_env, tmp_pa
     assert r.returncode == 0, r.stderr
     context = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
     assert context.index("z-craft-rule") < context.index("a-repair-fix")
-    _assert_real_files_untouched(snapshots)
+
+
+@pytest.mark.parametrize("agent, initial", [("codex", 12), ("claude", 6)])
+def test_recall_limits_properties_per_store_then_per_repeat(
+    kg_env, tmp_path, agent, initial
+):
+    env, guidance, sidecar = kg_env
+    env["AGAM_RECALL_AGENT"] = agent
+    solutions = _scope_db(env, env["AGAM_TEST_SOLUTIONS_ID"])
+    for graph, names in ((guidance, ("alpine", "river")), (solutions, ("cobalt", "silver"))):
+        with sqlite3.connect(graph) as db:
+            for name in names:
+                row = db.execute(
+                    "INSERT INTO entities(name,type,description,created,updated) "
+                    "VALUES(?,'project','[GENERAL] demo','t','t')", (name,)
+                )
+                db.executemany(
+                    "INSERT INTO properties(entity_id,key,value,updated) VALUES(?,?,'ok','t')",
+                    [(row.lastrowid, f"flag{i}") for i in range(3)],
+                )
+    (sidecar / "entity-names.txt").write_text("alpine\nriver\n")
+    payload = {"prompt": "Compare alpine river cobalt silver?", "session_id": "limits"}
+    for count in (initial, 3):
+        result = _run_hook(env, payload, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        text = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert text.count(".flag") == count
+
+
+def test_recall_prefers_a_tool_trigger_for_the_same_lesson(kg_env, tmp_path):
+    env, graph, _ = kg_env
+    _insert_lesson_trigger(graph, name="certificate", pattern="pip install", description="[GENERAL] TLS")
+    with sqlite3.connect(graph) as db:
+        db.execute(
+            "INSERT INTO properties(entity_id,key,value,updated) VALUES(1,'trigger-error',?,'t')",
+            (json.dumps(["tls failed"]),),
+        )
+    result = _run_hook(env, {"prompt": "TLS failed on pip install", "session_id": "both"}, tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert text.count("Triggered by:") == 1 and "'pip install'" in text
 
 
 def test_graph_recall_state_is_namespaced_by_version_and_scope(kg_env, tmp_path):
-    env, kg, _, _ = kg_env
+    env, kg, _ = kg_env
     conn = sqlite3.connect(kg)
     conn.execute(
         "INSERT INTO entities (name, type, description, created, updated) "
@@ -602,7 +589,7 @@ def test_graph_recall_state_is_namespaced_by_version_and_scope(kg_env, tmp_path)
 
 
 def test_graph_recall_keeps_codex_boot_context_disabled(kg_env, tmp_path):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     marker = tmp_path / "boot-ran"
     tool = tmp_path / "boot-tool.py"
     tool.write_text(
@@ -624,7 +611,7 @@ def test_graph_recall_keeps_codex_boot_context_disabled(kg_env, tmp_path):
 
 
 def test_graph_recall_ignores_stale_unnamespaced_capture_state(kg_env, tmp_path):
-    env, kg, _, _ = kg_env
+    env, kg, _ = kg_env
     marker = "SYNTHETIC_STALE_PRIVATE_CORRECTION"
     conn = sqlite3.connect(kg)
     conn.execute(
@@ -652,7 +639,7 @@ def test_graph_recall_ignores_stale_unnamespaced_capture_state(kg_env, tmp_path)
 
 
 def test_graph_recall_cleanup_preserves_unowned_temp_state(kg_env, tmp_path):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     unowned = pathlib.Path(env["TMPDIR"]) / "lesson-triggers-unrelated.json"
     unowned.write_text("synthetic user state")
     os.utime(unowned, (1, 1))
@@ -670,7 +657,7 @@ def test_graph_recall_cleanup_preserves_unowned_temp_state(kg_env, tmp_path):
 def test_graph_recall_rejects_symlink_swap_after_policy_validation(
     kg_env, tmp_path, monkeypatch, capsys
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     private_marker = "SYNTHETIC_SYMLINK_PRIVATE_MARKER"
     private_db = tmp_path / "sealed-private.db"
     connection = sqlite3.connect(private_db)
@@ -728,7 +715,7 @@ def test_graph_recall_rejects_symlink_swap_after_policy_validation(
 def test_graph_recall_rejects_byte_identical_inode_swap_after_validation(
     kg_env, tmp_path, monkeypatch, capsys
 ):
-    env, database, _, _ = kg_env
+    env, database, _ = kg_env
     connection = sqlite3.connect(database)
     connection.execute(
         "INSERT INTO entities(name,type,description,created,updated) "
@@ -785,7 +772,7 @@ def test_graph_recall_rejects_byte_identical_inode_swap_after_validation(
 def test_graph_recall_rejects_symlink_swap_after_store_selection(
     kg_env, tmp_path, monkeypatch
 ):
-    env, database, _, _ = kg_env
+    env, database, _ = kg_env
     _select_guidance_store_for_module(env, monkeypatch)
     marker = "SYNTHETIC_POST_SELECTION_PRIVATE_MARKER"
     private_db = tmp_path / "post-selection-private.db"
@@ -820,7 +807,7 @@ def test_graph_recall_rejects_symlink_swap_after_store_selection(
 def test_graph_recall_rejects_inode_swap_after_store_selection(
     kg_env, tmp_path, monkeypatch
 ):
-    env, database, _, _ = kg_env
+    env, database, _ = kg_env
     connection = sqlite3.connect(database)
     connection.execute(
         "INSERT INTO entities(name,type,description,created,updated) "
@@ -849,7 +836,7 @@ def test_graph_recall_rejects_inode_swap_after_store_selection(
 def test_graph_recall_does_not_block_on_fifo_swap_after_store_selection(
     kg_env, tmp_path
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     code = """
 import json
 import os
@@ -878,7 +865,7 @@ print(json.dumps(sorted(graph_recall.load_entity_names())))
 
 
 def test_graph_recall_does_not_block_on_fifo_state_file(kg_env, tmp_path):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     code = """
 import json
 import os
@@ -913,7 +900,7 @@ print(json.dumps(sorted(graph_recall._read_state_lines(state_file))))
 def test_graph_recall_does_not_block_on_fifo_sidecar(
     kg_env, tmp_path, path_attribute, loader_name
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     code = f"""
 import json
 import os
@@ -950,7 +937,7 @@ print(json.dumps(getattr(graph_recall, {loader_name!r})()))
 def test_graph_recall_does_not_follow_symlinked_sidecar(
     kg_env, tmp_path, monkeypatch, path_attribute, loader_name
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     _select_guidance_store_for_module(env, monkeypatch)
     target = tmp_path / f"synthetic-{loader_name}.json"
     target.write_text('{"cross-scope-marker": 42}', encoding="utf-8")
@@ -962,7 +949,7 @@ def test_graph_recall_does_not_follow_symlinked_sidecar(
 def test_graph_recall_ignores_symlinked_lesson_cache_content(
     kg_env, tmp_path, monkeypatch
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     _select_guidance_store_for_module(env, monkeypatch)
     marker = "SYNTHETIC_CROSS_SCOPE_CACHE_MARKER"
     other_scope_cache = tmp_path / "other-scope-cache.json"
@@ -1000,7 +987,7 @@ def test_graph_recall_ignores_symlinked_lesson_cache_content(
 def test_graph_recall_does_not_overwrite_symlinked_lesson_cache_target(
     kg_env, tmp_path, monkeypatch
 ):
-    env, database, _, _ = kg_env
+    env, database, _ = kg_env
     _insert_lesson_trigger(
         database,
         name="allowed-cache-lesson",
@@ -1032,7 +1019,7 @@ def test_graph_recall_does_not_overwrite_symlinked_lesson_cache_target(
 def test_graph_recall_does_not_append_through_symlinked_session_file(
     kg_env, tmp_path, monkeypatch
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     _select_guidance_store_for_module(env, monkeypatch)
     sentinel = "SYNTHETIC_SESSION_TARGET_SENTINEL\n"
     target = tmp_path / "session-target.txt"
@@ -1052,7 +1039,7 @@ def test_graph_recall_does_not_append_through_symlinked_session_file(
 def test_graph_recall_does_not_create_through_symlinked_header_flag(
     kg_env, tmp_path, monkeypatch
 ):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     _select_guidance_store_for_module(env, monkeypatch)
     target = tmp_path / "missing-header-target.txt"
     flag = pathlib.Path(
@@ -1072,7 +1059,7 @@ def test_graph_recall_does_not_create_through_symlinked_header_flag(
 def test_graph_recall_does_not_append_through_symlinked_lesson_seen_file(
     kg_env, tmp_path, monkeypatch
 ):
-    env, database, _, _ = kg_env
+    env, database, _ = kg_env
     _insert_lesson_trigger(
         database,
         name="allowed-seen-lesson",
@@ -1174,7 +1161,7 @@ def _run_claude_recall(monkeypatch, capsys, tmp_path, message, *, boot, entities
     monkeypatch.setattr(graph_recall, "match_entities_3stage", lambda message, names: sorted(names))
     monkeypatch.setattr(graph_recall, "get_session_seen", lambda: set())
     monkeypatch.setattr(graph_recall, "check_lesson_triggers_in_message", lambda *args: "")
-    monkeypatch.setattr(graph_recall, "search_graph", lambda selected, words: (list(entities), [], [], []))
+    monkeypatch.setattr(graph_recall, "search_graph", lambda selected: (list(entities), [], [], []))
     monkeypatch.setattr(graph_recall, "get_header_and_mark", lambda session_id: False)
     monkeypatch.setattr(graph_recall, "get_sycophancy_correction", lambda session_id="": correction)
     monkeypatch.setattr(graph_recall, "mark_session_seen", lambda names: None)
