@@ -18,18 +18,7 @@ LINT_TOOL = TOOLS_DIR / "agam_lint.py"
 PATTERNS_TOOL = TOOLS_DIR / "session_patterns.py"
 SCHEMA = pathlib.Path(__file__).resolve().parent.parent / "knowledge" / "graph-schema.sql"
 
-REAL_AGAM_MD = pathlib.Path.home() / ".claude" / "agam" / "AGAM.md"
-REAL_KG = pathlib.Path.home() / ".claude" / "knowledge" / "graph.db"
-REAL_WORK_LOG = pathlib.Path.home() / ".claude" / "work-log.md"
-
-
-def _mtimes():
-    """Snapshot mtimes of real user files that must NOT be touched."""
-    out = {}
-    for p in (REAL_AGAM_MD, REAL_KG, REAL_WORK_LOG):
-        if p.exists():
-            out[p] = p.stat().st_mtime
-    return out
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
 @pytest.fixture
@@ -100,15 +89,12 @@ def _run(tool, env, *args, cwd=None, timeout=30):
 def test_lint_runs_on_empty_kg(lint_env):
     """Full lint against a fresh schema-only KG must exit 0 with no traceback."""
     env, home, _kg, _wl = lint_env
-    before = _mtimes()
     r = _run(LINT_TOOL, env, cwd=str(home))
-    after = _mtimes()
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     assert "AGAM LINT" in r.stdout
     assert "[OK] Lint complete" in r.stdout
     # Real user files untouched
-    assert before == after, "Real ~/.claude files were modified!"
 
 
 def test_lint_writes_findings_into_agam_home(lint_env):
@@ -144,12 +130,9 @@ def test_lint_missing_kg_degrades_gracefully(tmp_path):
         "AGAM_SESSIONS_DIR": str(tmp_path / "missing-projects"),
         "AGAM_MEMORY_DIR": str(tmp_path / "missing-memory"),
     }
-    before = _mtimes()
     r = _run(LINT_TOOL, env, "--quick", cwd=str(home))
-    after = _mtimes()
     assert r.returncode == 0, r.stderr
     assert "[SKIP] No graph database" in r.stdout
-    assert before == after, "Real ~/.claude files were modified!"
 
 
 def test_lint_detects_decision_without_rationale(lint_env):
@@ -172,7 +155,7 @@ def test_lint_detects_decision_without_rationale(lint_env):
 def test_lint_does_not_touch_real_agam_dir(lint_env):
     """Regression: confirm no write to ~/.claude/agam when AGAM_HOME is redirected."""
     env, home, _kg, _wl = lint_env
-    real_agam_dir = REAL_AGAM_MD.parent
+    real_agam_dir = pathlib.Path.home() / ".claude" / "agam"
     # Snapshot mtime of every existing file under real AGAM_HOME
     before = {}
     if real_agam_dir.exists():
@@ -242,12 +225,9 @@ def test_patterns_missing_worklog_fails_cleanly(tmp_path):
         "AGAM_HOME": str(home),
         "AGAM_WORK_LOG": str(tmp_path / "missing.md"),
     }
-    before = _mtimes()
     r = _run(PATTERNS_TOOL, env, cwd=str(home))
-    after = _mtimes()
     assert r.returncode != 0
     assert "[FAIL]" in r.stdout
-    assert before == after, "Real ~/.claude files were modified!"
 
 
 def test_patterns_topics_subcommand(lint_env):
@@ -260,8 +240,5 @@ def test_patterns_topics_subcommand(lint_env):
 def test_patterns_does_not_touch_real_work_log(lint_env):
     """Regression: confirm AGAM_WORK_LOG redirect isolates real work-log."""
     env, home, _kg, _wl = lint_env
-    before = _mtimes()
     r = _run(PATTERNS_TOOL, env, cwd=str(home))
-    after = _mtimes()
     assert r.returncode == 0, r.stderr
-    assert before == after, "Real ~/.claude files were modified!"

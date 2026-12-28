@@ -68,9 +68,9 @@ def test_cursor_install_writes_hooks_and_tools(tmp_path):
     assert (hooks / "cursor_stop.py").exists()
     assert (hooks / "cursor_session_end.py").exists()
     tools = tmp_path / ".cursor" / "tools" / "agam"
-    assert (tools / "transcripts.py").exists()
-    assert (tools / "pending_queue.py").exists()
-    assert (tools / "cursor_rule.py").exists()
+    assert {p.name for p in tools.iterdir()} == {
+        "agam_context.py", "cursor_rule.py", "pending_queue.py",
+    }
     cfg = json.loads((tmp_path / ".cursor" / "hooks.json").read_text())
     assert "stop" in cfg["hooks"]
     assert "sessionEnd" in cfg["hooks"]

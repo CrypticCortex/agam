@@ -11,7 +11,10 @@ from .claude import ClaudeAgent
 from .codex import CodexAgent
 from .cursor import CursorAgent
 
+TARGETS = {agent.name: agent for agent in (ClaudeAgent, CursorAgent, CodexAgent)}
+
 __all__ = [
+    "TARGETS",
     "AgentTarget",
     "ClaudeAgent",
     "CodexAgent",

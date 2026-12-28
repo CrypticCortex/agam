@@ -201,8 +201,8 @@ def test_citation_respects_prompt_selected_project(history, tmp_path):
     policy["profiles"]["shared"]["sources"].append("elsewhere")
     (root / "config.json").write_text(json.dumps(policy))
     eid = capture(history, cwd=str(other), text="other project")["event_id"]
-    reader = dict(agent="codex", session_id="session", cwd=str(here))
-    assert eid in context_for(root, prompt="review elsewhere", turn_id="t", **reader)
+    reader = dict(agent="codex", session_id="session")
+    assert eid in context_for(root, cwd=str(here), prompt="review elsewhere", turn_id="t", **reader)
     assert recall_receipts.feedback(root, **reader, event_ids=[eid], outcome="ignored")["status"] == "recorded"
     assert recall_receipts.metrics(root, agent="codex", cwd=str(other))["ignored"] == 1
     recall_receipts.record_citations(root, **reader, text=f"See {eid}.")

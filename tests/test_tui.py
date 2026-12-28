@@ -30,8 +30,6 @@ def tui(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(module, "HOME", tmp_path)
     monkeypatch.setattr(module, "DATA_HOME", data_home)
     monkeypatch.setattr(module, "AGAM", data_home)
-    monkeypatch.setattr(module, "KG_DB", data_home / "knowledge" / "graph.db")
-    monkeypatch.setattr(module, "WORKLOG", data_home / "work-log.md")
     monkeypatch.setattr(module, "HOOKS_DIR", data_home / "hooks")
     monkeypatch.setattr(module, "TOOLS_DIR", data_home / "tools")
     monkeypatch.setattr(module, "QUEUE_PATH", data_home / ".pending-closes.jsonl")
@@ -39,12 +37,8 @@ def tui(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(module, "NEW_QUEUE_DIR", data_home / "queue")
     monkeypatch.setattr(module, "PROCESSED", data_home / ".processed-sessions.jsonl")
     monkeypatch.setattr(module, "WLOG", data_home / ".watchdog-log")
-    monkeypatch.setattr(module, "SHARED_PROCESSED", data_home / "processed")
     monkeypatch.setattr(module, "SHARED_ERRORS", data_home / "queue-errors")
     monkeypatch.setattr(module, "SHARED_WLOG", data_home / "logs" / "watchdog.log")
-    monkeypatch.setattr(module, "CURSOR_PROCESSED", data_home / "processed")
-    monkeypatch.setattr(module, "CURSOR_ERRORS", data_home / "queue-errors")
-    monkeypatch.setattr(module, "CURSOR_WLOG", data_home / "logs" / "watchdog.log")
     monkeypatch.setattr(module, "SCOPES_ROOT", data_home / "knowledge" / "scopes")
     monkeypatch.setattr(
         module,
@@ -76,25 +70,24 @@ def test_data_home_defaults_to_neutral_agam_home(tui, monkeypatch, tmp_path):
     assert tui._data_home(tmp_path) == override
 
 
-def test_identity_and_graph_fall_back_to_legacy_until_migrated(tui, tmp_path):
+def test_identity_falls_back_to_legacy_until_migrated(tui, tmp_path):
     shared = tmp_path / ".agam"
     (shared / "queue").mkdir(parents=True)
     legacy_identity = tmp_path / ".claude" / "agam"
     legacy_identity.mkdir(parents=True)
-    legacy_graph = tmp_path / ".claude" / "knowledge" / "graph.db"
-    legacy_graph.parent.mkdir(parents=True)
-    legacy_graph.write_bytes(b"legacy graph placeholder")
 
     assert tui._identity_home(tmp_path, shared) == legacy_identity
-    assert tui._knowledge_db(tmp_path, shared) == legacy_graph
 
     (shared / "AGAM.md").write_text("# shared\n")
-    shared_graph = shared / "knowledge" / "graph.db"
-    shared_graph.parent.mkdir(parents=True, exist_ok=True)
-    shared_graph.write_bytes(b"shared graph placeholder")
 
     assert tui._identity_home(tmp_path, shared) == shared
-    assert tui._knowledge_db(tmp_path, shared) == shared_graph
+
+
+def test_last_drain_reads_short_and_truncated_watchdog_logs(tui):
+    _write(tui.WLOG, '{"event":"done","ts":42}\npartial')
+    assert tui._last_drain_ts() == 42
+    _write(tui.WLOG, "x" * 40000 + '\n{"event":"done","ts":43}\nnull\n')
+    assert tui._last_drain_ts() == 43
 
 
 def test_wired_agents_only_reports_agam_hooks_in_stable_order(tui, tmp_path):

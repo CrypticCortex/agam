@@ -15,7 +15,6 @@ import subprocess
 
 import pytest
 
-
 SCRIPT = (
     pathlib.Path(__file__).resolve().parent.parent
     / "src"
@@ -24,12 +23,7 @@ SCRIPT = (
     / "agam_watchdog.sh"
 )
 
-REAL_AGAM_MD = pathlib.Path.home() / ".claude" / "agam" / "AGAM.md"
-REAL_KG = pathlib.Path.home() / ".claude" / "knowledge" / "graph.db"
-
-
-def _mtime(p: pathlib.Path):
-    return p.stat().st_mtime if p.exists() else None
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
 def _write_fake_docker(
@@ -160,13 +154,6 @@ def _env(home: pathlib.Path, bin_dir: pathlib.Path, **extra) -> dict:
     return e
 
 
-def _real_file_mtimes():
-    return {
-        "AGAM.md": _mtime(REAL_AGAM_MD),
-        "graph.db": _mtime(REAL_KG),
-    }
-
-
 # ---------------------------------------------------------------------------
 # 1. Container mode: docker-exec invoked with expected args.
 # ---------------------------------------------------------------------------
@@ -184,12 +171,9 @@ def test_container_mode_invokes_docker_exec(tmp_path):
     )
 
     env = _env(home, bin_dir)
-    before = _real_file_mtimes()
     r = _run(env)
-    after = _real_file_mtimes()
 
     assert r.returncode == 0, r.stderr
-    assert before == after, "Real ~/.claude files were modified!"
     # docker exec was invoked with the expected container + inner path
     assert docker_log.exists(), "docker exec was never called"
     logged = docker_log.read_text()
@@ -280,12 +264,9 @@ def test_host_mode_skips_docker_and_invokes_host_inner(tmp_path):
         HOME=str(tmp_path / "home"),
     )
 
-    before = _real_file_mtimes()
     r = _run(env)
-    after = _real_file_mtimes()
 
     assert r.returncode == 0, r.stderr
-    assert before == after, "Real ~/.claude files were modified!"
     assert not docker_log.exists(), "docker exec was called in host mode"
     assert inner_log.exists(), "host inner was not invoked"
     body = inner_log.read_text()
@@ -417,12 +398,9 @@ def test_no_container_preserves_queue(tmp_path):
     # logs "no-invoker" instead of falling back to host mode.
     env = _env(home, bin_dir)
     env["PATH"] = f"{bin_dir}:/bin:/usr/bin"
-    before = _real_file_mtimes()
     r = _run(env)
-    after = _real_file_mtimes()
 
     assert r.returncode == 0, r.stderr
-    assert before == after
     assert not docker_log.exists(), "docker exec should NOT be called when no container matches"
     # Queue entry survives
     assert (home / "queue" / "keep.json").exists()

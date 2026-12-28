@@ -1,35 +1,11 @@
 """Agam interactive terminal dashboard.
 
-Usable, not just informational. Every row supports drill-down (Enter)
-and most rows support direct actions (force-sync a queue entry, edit a
-rationale, run a lint fix). Auto-refreshes every 30s, manual refresh
-via 'r'. All paths come from env vars with sane defaults so the same
-module works across Claude Code, Cursor, and Codex installs.
+The Vaults tab reads published stores selected for Codex. Sessions and Reviews
+provide row actions. Press ? for shortcuts or r to refresh between the automatic
+30-second updates. The Worklog view reads SUVADU.md from the identity directory.
 
-Env vars:
-    AGAM_DATA_HOME   default ~/.agam
-    AGAM_HOME        default AGAM_DATA_HOME
-    AGAM_KG_PATH     default AGAM_DATA_HOME/knowledge/graph.db
-    AGAM_WORK_LOG    default AGAM_HOME/work-log.md
-    AGAM_HOOKS_DIR   default AGAM_HOME/hooks
-    AGAM_TOOLS_DIR   default AGAM_HOME/tools
-
-Bindings (top-level):
-    q          quit
-    r          refresh now
-    ?          help
-    1..7       jump to tab
-    d          confirm/drain all session rows (sync --all in background)
-    c          start claude-code container if missing
-
-Per-tab row bindings (DataTables):
-    Enter      drill-down modal
-    s          force-sync selected session
-    D          archive selected session (double-press confirmation)
-    h          retry selected sealed review with Claude CLI / Haiku
-    x          resolve selected review through a signed decision dialog
-    P          publish a new immutable vault version (double-press confirmation)
-    a          run lint fix (Health view) -- evaluates via /bin/sh
+AGAM_DATA_HOME defaults to ~/.agam. AGAM_HOME, AGAM_HOOKS_DIR and AGAM_TOOLS_DIR
+override the identity, hooks and tools directories.
 """
 
 from __future__ import annotations
@@ -38,13 +14,11 @@ import json
 import math
 import os
 import re
-import shlex
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -53,7 +27,6 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, ScrollableContainer, Vertical
-from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -66,6 +39,9 @@ from textual.widgets import (
     TabbedContent,
     TabPane,
 )
+
+
+from agam.cli_common import _file_mentions_any
 
 
 # ---- paths --------------------------------------------------------------
@@ -83,11 +59,6 @@ def _data_home(home: Path = HOME) -> Path:
     return _env_path("AGAM_DATA_HOME", home / ".agam")
 
 
-def _cursor_home() -> Path:
-    """Backward-compatible alias for the former Cursor-specific resolver."""
-    return _data_home()
-
-
 def _identity_home(home: Path, data_home: Path | None = None) -> Path:
     """Use shared identity when present, else a pre-migration Claude identity."""
     if os.environ.get("AGAM_HOME"):
@@ -101,15 +72,6 @@ def _identity_home(home: Path, data_home: Path | None = None) -> Path:
     return shared if shared_identity or not legacy.exists() else legacy
 
 
-def _knowledge_db(home: Path, data_home: Path | None = None) -> Path:
-    """Prefer the shared graph, with a read-compatible legacy fallback."""
-    if os.environ.get("AGAM_KG_PATH"):
-        return _env_path("AGAM_KG_PATH", home / ".agam" / "knowledge" / "graph.db")
-    shared = (data_home or _data_home(home)) / "knowledge" / "graph.db"
-    legacy = home / ".claude" / "knowledge" / "graph.db"
-    return shared if shared.exists() or not legacy.exists() else legacy
-
-
 def _first_existing(default: Path, *fallbacks: Path) -> Path:
     """Return the first existing compatibility path, else the shared default."""
     for candidate in (default, *fallbacks):
@@ -120,18 +82,6 @@ def _first_existing(default: Path, *fallbacks: Path) -> Path:
 
 DATA_HOME = _data_home()
 AGAM = _identity_home(HOME, DATA_HOME)
-KG_DB = _knowledge_db(HOME, DATA_HOME)
-WORKLOG = _env_path(
-    "AGAM_WORK_LOG",
-    _env_path(
-        "AGAM_WORKLOG",
-        _first_existing(
-            DATA_HOME / "work-log.md",
-            HOME / ".claude" / "work-log.md",
-            AGAM / "work-log.md",
-        ),
-    ),
-)
 HOOKS_DIR = _env_path(
     "AGAM_HOOKS_DIR",
     _env_path(
@@ -150,22 +100,14 @@ TOOLS_DIR = _env_path(
 QUEUE_PATH = AGAM / ".pending-closes.jsonl"
 ARCHIVE_PATH = AGAM / ".pending-closes.archive.jsonl"
 NEW_QUEUE_DIR = DATA_HOME / "queue"
-SHARED_PROCESSED = DATA_HOME / "processed"
 SHARED_ERRORS = DATA_HOME / "queue-errors"
 SHARED_WLOG = DATA_HOME / "logs" / "watchdog.log"
 SCOPES_ROOT = DATA_HOME / "knowledge" / "scopes"
 REGISTRY_PATH = SCOPES_ROOT / "registry.json"
-# Back-compatible aliases for callers that imported the old Cursor-era names.
-CURSOR_PROCESSED = SHARED_PROCESSED
-CURSOR_ERRORS = SHARED_ERRORS
-CURSOR_WLOG = SHARED_WLOG
 PROCESSED = AGAM / ".processed-sessions.jsonl"
 WLOG = AGAM / ".watchdog-log"
 LINT = AGAM / ".lint-findings.md"
 SUVADU = AGAM / "SUVADU.md"
-THISAI = AGAM / "THISAI.md"
-AGAM_MD = AGAM / "AGAM.md"
-MUGAM = AGAM / "MUGAM.md"
 
 
 def _find_tool(*candidates: str) -> Path | None:
@@ -186,8 +128,6 @@ def _find_tool(*candidates: str) -> Path | None:
     return None
 
 
-# Probe for the kg CLI under both naming conventions.
-KG_CLI = _find_tool("knowledge-graph.py", "knowledge_graph.py")
 WATCHDOG_MONITOR = _find_tool("watchdog-monitor.py", "watchdog_monitor.py")
 _PACKAGE_WATCHDOG = Path(__file__).parent / "hooks" / "agam_watchdog.sh"
 WATCHDOG_SHELL = _PACKAGE_WATCHDOG if _PACKAGE_WATCHDOG.exists() else None
@@ -217,14 +157,6 @@ _AGENT_STYLES = {
 def _agent_style(agent: str) -> str:
     """Consistent provenance color for every supported agent."""
     return _AGENT_STYLES.get(agent, "grey50")
-
-
-def _file_mentions(path: Path, markers: tuple[str, ...]) -> bool:
-    try:
-        body = path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return any(marker in body for marker in markers)
 
 
 def _wired_agents(home: Path = HOME) -> list[str]:
@@ -264,9 +196,10 @@ def _wired_agents(home: Path = HOME) -> list[str]:
     wired: list[str] = []
     for name, config, owned_files in specs:
         markers = tuple(str(path) for path in owned_files)
-        if any(path.exists() for path in owned_files) or _file_mentions(config, markers):
+        if any(path.exists() for path in owned_files) or _file_mentions_any(config, markers):
             wired.append(name)
     return wired
+
 
 def _age_str(seconds: float) -> str:
     if seconds < 60:
@@ -278,38 +211,26 @@ def _age_str(seconds: float) -> str:
     return f"{seconds/86400:.1f}d"
 
 
-def _read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    out = []
+def _read_jsonl(path: Path, *, tail: int | None = None) -> list[dict]:
+    """Skip incomplete records and bound reads of the watchdog event log."""
     try:
-        for line in path.read_text(errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        with path.open("rb") as handle:
+            if tail is not None:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - max(8192, tail * 250)))
+            lines = handle.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
-        pass
-    return out
+        return []
 
-
-def _bar(value: int, max_value: int, width: int = 20) -> str:
-    if max_value <= 0:
-        return " " * width
-    blocks = "▁▂▃▄▅▆▇█"
-    fraction = value / max_value
-    filled_full = int(fraction * width)
-    remainder = (fraction * width) - filled_full
-    bar = "█" * filled_full
-    if filled_full < width and remainder > 0:
-        bar += blocks[min(int(remainder * len(blocks)), len(blocks) - 1)]
-        bar += " " * (width - filled_full - 1)
-    else:
-        bar += " " * (width - filled_full)
-    return bar
+    records = []
+    for line in lines if tail is None else lines[-tail:]:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            records.append(entry)
+    return records
 
 
 _CONTAINER_CACHE: dict = {"name": None, "ts": 0.0}
@@ -336,39 +257,6 @@ def _container_name() -> str | None:
     return None
 
 
-def _tail_jsonl(path: Path, n: int = 60) -> list[dict]:
-    if not path.exists():
-        return []
-    try:
-        size = path.stat().st_size
-        chunk = min(size, max(8192, n * 250))
-        with path.open("rb") as f:
-            f.seek(-chunk, os.SEEK_END if size > chunk else os.SEEK_SET)
-            data = f.read().decode("utf-8", errors="replace")
-    except OSError:
-        return []
-    out = []
-    for line in data.splitlines()[-n:]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
-def _kg_query(sql: str, params: tuple = ()) -> list:
-    if not KG_DB.exists():
-        return []
-    conn = sqlite3.connect(str(KG_DB))
-    try:
-        return conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
-
-
 def _read_queue() -> list[dict]:
     """Merge both queue sources: legacy .pending-closes.jsonl (personal Claude
     pipeline) + the file-per-session queue/*.json the shared watchdog drains
@@ -393,17 +281,6 @@ def _read_queue() -> list[dict]:
             except (json.JSONDecodeError, OSError, TypeError):
                 continue
     return entries
-
-
-def _provenance_counts() -> list[tuple]:
-    """source-agent breakdown across the graph: [(agent, count), ...]."""
-    return _kg_query(
-        """SELECT COALESCE(p.value, '(untagged)') AS agent, COUNT(*) c
-           FROM entities e
-           LEFT JOIN properties p
-             ON p.entity_id = e.id AND p.key = 'source-agent'
-           GROUP BY agent ORDER BY c DESC"""
-    )
 
 
 def _queue_state(entries: list[dict]) -> list[dict]:
@@ -439,7 +316,7 @@ def _last_drain_ts() -> float | None:
     """Most recent successful drain across BOTH pipelines: the personal jsonl
     watchdog-log and the shared text watchdog.log."""
     best = None
-    for e in reversed(_tail_jsonl(WLOG, 120)):
+    for e in reversed(_read_jsonl(WLOG, tail=120)):
         if e.get("event") in ("done", "work-log-appended", "agam-sync-done"):
             best = e.get("ts")
             break
@@ -486,14 +363,6 @@ def _daily_cap() -> int:
     return 8
 
 
-def _today_growth() -> int:
-    rows = _kg_query(
-        "SELECT COUNT(*) FROM entities WHERE created LIKE ?",
-        (time.strftime("%Y-%m-%d") + "%",),
-    )
-    return rows[0][0] if rows else 0
-
-
 def _invoker() -> tuple[str, str]:
     """(label, color): can the watchdog drain right now?"""
     if _container_name():
@@ -536,7 +405,6 @@ def render_overview() -> Text:
         vaults = _vault_catalog().summaries()
     except Exception:
         vaults = ()
-    counts = {item.scope: item.entities for item in vaults}
     portable_total = sum(
         item.entities for item in vaults if item.readable
     )
@@ -556,8 +424,8 @@ def render_overview() -> Text:
     )
     if stale_n:
         row("stale", f"{stale_n}  (prunable -- Sessions, D)", "orange3")
-    row("in-flight", "draining now" if _draining() else "idle",
-        "green" if _draining() else "grey50")
+    draining = _draining()
+    row("in-flight", "draining now" if draining else "idle", "green" if draining else "grey50")
     row("daily cap", f"{cap_left}/{cap} left",
         "red" if cap_left == 0 else ("orange3" if cap_left <= 2 else "green"))
     if last_age is None:
@@ -1134,7 +1002,7 @@ class AgamApp(App):
         self._populate_vaults()
         self._populate_reviews()
         self._populate_worklog()
-        self.set_interval(30.0, self._auto_refresh)
+        self.set_interval(30.0, self._refresh)
         if not REGISTRY_PATH.exists():
             self.call_after_refresh(
                 lambda: self.push_screen(VaultSetupScreen(), self._on_vault_setup)
@@ -1160,16 +1028,13 @@ class AgamApp(App):
         self._populate_reviews()
         self._populate_worklog()
 
-    def _auto_refresh(self) -> None:
-        self._refresh()
-
     def action_manual_refresh(self) -> None:
         self._refresh()
         self.notify("refreshed", timeout=1)
 
     def action_toggle_help(self) -> None:
         self.notify(
-            "q quit  r refresh  1..7 views  / filter  enter open/select\n"
+            "q quit  r refresh  1..7 views  enter open/select\n"
             "vaults: n add · e rename · A archive/restore · w Codex access\n"
             "sessions: s sync one · d drain all · D archive   reviews: h retry · x resolve · P publish",
             severity="information", timeout=8,
@@ -1662,38 +1527,6 @@ class AgamApp(App):
             temp_path = Path(handle.name)
         os.replace(temp_path, QUEUE_PATH)
 
-    def action_toggle_paused(self) -> None:
-        if self._active_tab() != "graph":
-            return
-        row = self._graph_cursor_row()
-        if not row:
-            return
-        name, etype, _, _ = row
-        if etype != "project":
-            self.notify(f"toggle-paused only valid on project rows ({etype})", severity="warning")
-            return
-        # Look up current status
-        cur = _kg_query("""
-            SELECT p.value FROM properties p JOIN entities e ON p.entity_id = e.id
-            WHERE e.name = ? AND p.key = 'status'
-        """, (name,))
-        new_status = "paused" if not cur or cur[0][0] != "paused" else "active"
-        if KG_CLI is None:
-            self.notify("knowledge-graph CLI not installed", severity="error")
-            return
-        try:
-            r = subprocess.run(
-                [str(KG_CLI), "prop", name, "status", new_status],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0:
-                self.notify(f"{name}.status = {new_status}", timeout=3)
-                self._populate_graph()
-            else:
-                self.notify(f"kg prop failed: {r.stderr[:100]}", severity="error")
-        except Exception as e:
-            self.notify(f"prop error: {e}", severity="error")
-
     def action_apply_fix(self) -> None:
         if self._active_tab() != "health":
             return
@@ -1815,14 +1648,19 @@ class AgamApp(App):
             return
         e = rows[idx]
         body = Text()
-        body.append("session_id     ", style="grey50"); body.append(f"{e.get('session_id','?')}\n", style="yellow")
-        body.append("agent          ", style="grey50"); body.append(f"{e.get('agent','?')}\n", style="yellow")
-        body.append("transcript     ", style="grey50"); body.append(f"{e.get('transcript_path','?')}\n")
-        body.append("cwd            ", style="grey50"); body.append(f"{e.get('cwd','?')}\n")
-        body.append("context        ", style="grey50"); body.append(f"{e.get('context','?')}\n")
-        body.append("state          ", style="grey50"); body.append(f"{e['_state']}\n")
-        body.append("age            ", style="grey50"); body.append(f"{_age_str(e['_age'])}\n")
-        body.append("idle           ", style="grey50"); body.append(f"{_age_str(e['_idle']) if e['_idle']>=0 else '?'}\n\n")
+        for label, value in (
+            ("session_id", e.get("session_id", "?")),
+            ("agent", e.get("agent", "?")),
+            ("transcript", e.get("transcript_path", "?")),
+            ("cwd", e.get("cwd", "?")),
+            ("context", e.get("context", "?")),
+            ("state", e["_state"]),
+            ("age", _age_str(e["_age"])),
+            ("idle", _age_str(e["_idle"]) if e["_idle"] >= 0 else "?"),
+        ):
+            body.append(f"{label:<15}", style="grey50")
+            body.append(f"{value}\n", style="yellow" if label in ("session_id", "agent") else "")
+        body.append("\n")
         try:
             sz = os.path.getsize(e.get("transcript_path", "")) / 1024 / 1024
             body.append(f"transcript size: {sz:.2f} MB\n", style="grey50")
@@ -1830,87 +1668,6 @@ class AgamApp(App):
             body.append("transcript size: unreadable\n", style="red")
         body.append("\nactions: s = force-sync   esc = close", style="green")
         self.push_screen(DetailScreen(f"queue row {idx}", body))
-
-    def _graph_cursor_row(self) -> tuple | None:
-        try:
-            tbl = self.query_one("#graph-table", DataTable)
-            if tbl.cursor_row is None:
-                return None
-            r = tbl.get_row_at(tbl.cursor_row)
-            # Plain text from styled cells
-            return tuple(getattr(c, "plain", str(c)) for c in r)
-        except Exception:
-            return None
-
-    def _graph_row_detail(self) -> None:
-        row = self._graph_cursor_row()
-        if not row:
-            return
-        name = row[0]
-        rows = _kg_query("SELECT id, type, description FROM entities WHERE name = ?", (name,))
-        if not rows:
-            self.notify(f"entity not found: {name}", severity="warning")
-            return
-        eid, etype, desc = rows[0]
-        rels = _kg_query("""
-            SELECT 'out' AS d, r.relation, e2.name, e2.type FROM relationships r
-            JOIN entities e2 ON r.target_id = e2.id WHERE r.source_id = ?
-            UNION ALL
-            SELECT 'in' AS d, r.relation, e1.name, e1.type FROM relationships r
-            JOIN entities e1 ON r.source_id = e1.id WHERE r.target_id = ?
-        """, (eid, eid))
-        props = _kg_query("SELECT key, value FROM properties WHERE entity_id = ?", (eid,))
-        body = Text()
-        body.append(f"{name}", style="bold yellow")
-        body.append(f"  [{etype}]\n\n", style="grey50")
-        body.append(desc or "(no description)\n", style="white")
-        body.append("\n\n")
-        if rels:
-            body.append("relationships:\n", style="bold")
-            for d, rel, other, otype in rels:
-                arrow = "->" if d == "out" else "<-"
-                body.append(f"  {arrow} [{rel}] {other} ({otype})\n", style="grey50")
-        if props:
-            body.append("\nproperties:\n", style="bold")
-            for k, v in props:
-                body.append(f"  {k}: ", style="yellow3")
-                body.append(f"{v}\n", style="grey50")
-        body.append("\nactions: ", style="grey50")
-        if etype == "project":
-            body.append("p = toggle paused  ", style="green")
-        body.append("esc = close", style="green")
-        self.push_screen(DetailScreen(name, body))
-
-    def _lessons_row_detail(self) -> None:
-        try:
-            tbl = self.query_one("#lessons-table", DataTable)
-            if tbl.cursor_row is None:
-                return
-            r = tbl.get_row_at(tbl.cursor_row)
-            name = getattr(r[0], "plain", str(r[0]))
-        except Exception:
-            return
-        rows = _kg_query("""
-            SELECT e.id, e.description FROM entities e
-            WHERE e.type = 'lesson' AND e.name = ?
-        """, (name,))
-        if not rows:
-            return
-        eid, desc = rows[0]
-        triggers = _kg_query(
-            "SELECT key, value FROM properties WHERE entity_id = ?", (eid,),
-        )
-        body = Text()
-        body.append(name, style="bold yellow")
-        body.append("\n\n")
-        body.append(desc or "(no body)\n", style="white")
-        if triggers:
-            body.append("\n\ntriggers:\n", style="bold")
-            for k, v in triggers:
-                body.append(f"  {k}: ", style="yellow3")
-                body.append(f"{v}\n", style="grey50")
-        body.append("\nesc = close", style="green")
-        self.push_screen(DetailScreen(name, body))
 
     # ---- table populators ----
 
@@ -2046,60 +1803,6 @@ class AgamApp(App):
                 _age_str(e["_age"]),
                 _age_str(e["_idle"]) if e["_idle"] >= 0 else "?",
                 short_path,
-            )
-
-    def _populate_graph(self, filter_str: str = "") -> None:
-        table = self.query_one("#graph-table", DataTable)
-        table.clear(columns=True)
-        table.add_columns("name", "type", "description", "updated")
-        if filter_str:
-            rows = _kg_query(
-                """SELECT name, type, description, datetime(updated, 'unixepoch')
-                   FROM entities WHERE name LIKE ? OR description LIKE ?
-                   ORDER BY updated DESC LIMIT 200""",
-                (f"%{filter_str}%", f"%{filter_str}%"),
-            )
-        else:
-            rows = _kg_query(
-                """SELECT name, type, description, datetime(updated, 'unixepoch')
-                   FROM entities ORDER BY updated DESC LIMIT 200"""
-            )
-        for name, type_name, desc, updated in rows:
-            short_desc = (desc or "").splitlines()[0][:60] if desc else ""
-            short_updated = (updated or "?").split(" ")[0]
-            table.add_row(
-                Text(name[:30], style="yellow"),
-                Text(type_name or "?", style="grey50"),
-                short_desc,
-                Text(short_updated, style="grey50"),
-            )
-
-    def _populate_lessons(self) -> None:
-        table = self.query_one("#lessons-table", DataTable)
-        table.clear(columns=True)
-        table.add_columns("name", "agent", "armed", "description")
-        rows = _kg_query("""
-            SELECT e.id, e.name, e.description FROM entities e
-            WHERE e.type = 'lesson' ORDER BY e.updated DESC
-        """)
-        for eid, name, desc in rows:
-            triggers = _kg_query(
-                "SELECT key FROM properties WHERE entity_id = ? AND key IN ('trigger_commands','trigger_errors','armed')",
-                (eid,),
-            )
-            agent_row = _kg_query(
-                "SELECT value FROM properties WHERE entity_id = ? AND key = 'source-agent'",
-                (eid,),
-            )
-            agent = agent_row[0][0] if agent_row else "?"
-            agent_color = _agent_style(agent)
-            armed = "yes" if triggers else "—"
-            short_desc = (desc or "").splitlines()[0][:80] if desc else ""
-            table.add_row(
-                Text(name[:30], style="yellow"),
-                Text(agent, style=agent_color),
-                Text(armed, style="green" if armed == "yes" else "grey50"),
-                short_desc,
             )
 
     def _populate_worklog(self) -> None:

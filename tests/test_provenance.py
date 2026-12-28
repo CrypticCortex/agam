@@ -6,7 +6,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 
 REPO = Path(__file__).parent.parent
 SCHEMA = REPO / "knowledge" / "graph-schema.sql"
@@ -153,7 +152,7 @@ def test_graph_update_stamps_source_agent(tmp_path):
     # Cursor-format transcript: 3+ user turns + a coding path + signal.
     transcript = tmp_path / "t.jsonl"
     lines = []
-    for i in range(4):
+    for _ in range(4):
         lines.append('{"role":"user","message":{"content":[{"type":"text","text":"work"}]}}')
     lines.append(
         '{"role":"assistant","message":{"content":[{"type":"text","text":'
@@ -182,6 +181,29 @@ def test_graph_update_stamps_source_agent(tmp_path):
     conn.close()
     assert any(name == "myproj" and val == "cursor" for name, val in rows), rows
 
+
+
+def test_lesson_update_repairs_missing_legacy_index_entries(tmp_path):
+    from agam.tools import apply_proposals as ap
+
+    graph = tmp_path / "graph.db"
+    _make_full_kg(graph)
+    with sqlite3.connect(graph) as db:
+        db.execute("""
+            INSERT INTO entities(name,type,description,created,updated)
+            VALUES('old-lesson','lesson','oldword','0','0')
+        """)
+        db.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
+
+    count = ap._write_lesson_entities(
+        graph, [{"title": "Old lesson", "body": "newword"}], "lesson", "claude", "2026-09-05"
+    )
+    assert count == 1
+    with sqlite3.connect(graph) as db:
+        for table in ("entities_fts", "entities_fts_v2"):
+            assert db.execute(f"SELECT name FROM {table} WHERE {table} MATCH 'newword'").fetchone() == ("old-lesson",)
+            assert db.execute(f"SELECT name FROM {table} WHERE {table} MATCH 'oldword'").fetchone() is None
+            db.execute(f"INSERT INTO {table}({table},rank) VALUES('integrity-check',1)")
 
 
 def test_updated_lesson_refreshes_search_terms(tmp_path):

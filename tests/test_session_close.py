@@ -24,25 +24,7 @@ import pytest
 
 HOOK = pathlib.Path(__file__).resolve().parent.parent / "src" / "agam" / "hooks" / "session_close.py"
 
-REAL_KG = pathlib.Path(os.path.expanduser("~/.claude/knowledge/graph.db"))
-REAL_AGAM_MD = pathlib.Path(os.path.expanduser("~/.claude/agam/AGAM.md"))
-REAL_PENDING = pathlib.Path(os.path.expanduser("~/.claude/agam/.pending-closes.jsonl"))
-
-
-def _mtime(path):
-    try:
-        st = path.stat()
-        return (st.st_mtime, st.st_size)
-    except FileNotFoundError:
-        return None
-
-
-def _snapshot_real():
-    return {
-        "kg": _mtime(REAL_KG),
-        "agam_md": _mtime(REAL_AGAM_MD),
-        "pending": _mtime(REAL_PENDING),
-    }
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
 def _queue_entries(agam_home):
@@ -53,14 +35,6 @@ def _queue_entries(agam_home):
 
 def _not_enqueued(agam_home):
     return not list((agam_home / "queue").glob("*.json"))
-
-
-def _assert_real_untouched(snapshots):
-    assert _mtime(REAL_KG) == snapshots["kg"], "Real graph.db was modified"
-    assert _mtime(REAL_AGAM_MD) == snapshots["agam_md"], "Real AGAM.md was modified"
-    assert _mtime(REAL_PENDING) == snapshots["pending"], (
-        "Real ~/.claude/agam/.pending-closes.jsonl was modified"
-    )
 
 
 def _write_transcript(root: pathlib.Path, *, human_turns: int, has_edit: bool, signal: bool, name: str = "sample"):
@@ -82,7 +56,7 @@ def _write_transcript(root: pathlib.Path, *, human_turns: int, has_edit: bool, s
 
 @pytest.fixture
 def hook_env(tmp_path):
-    """AGAM_SESSIONS_DIR + AGAM_HOME pointing at tmp dirs, plus real-file snapshots."""
+    """AGAM_SESSIONS_DIR + AGAM_HOME pointing at tmp dirs."""
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     agam_home = tmp_path / "agam-home"
@@ -96,7 +70,7 @@ def hook_env(tmp_path):
         "AGAM_HOST_HOME": "/Users/test",
         "AGAM_HOST_CODING_DIR": "/Users/test/coding",
     }
-    return env, sessions, agam_home, _snapshot_real()
+    return env, sessions, agam_home
 
 
 def _run_hook(env, payload, cwd):
@@ -114,35 +88,32 @@ def _run_hook(env, payload, cwd):
 # ---- Behavioural gates (ported from test_session_close_hook.py) ----
 
 def test_short_session_does_not_enqueue(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=3, has_edit=True, signal=True, name="s1")
     r = _run_hook(env, {"session_id": "s1", "cwd": "/Users/test"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     assert _not_enqueued(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_no_edit_or_write_does_not_enqueue(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=False, signal=True, name="s1")
     r = _run_hook(env, {"session_id": "s1", "cwd": "/Users/test"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert _not_enqueued(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_no_signal_keyword_does_not_enqueue(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=False, name="s1")
     r = _run_hook(env, {"session_id": "s1", "cwd": "/Users/test"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert _not_enqueued(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_all_gates_pass_enqueues_with_host_context(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-host")
     r = _run_hook(
         env,
@@ -155,11 +126,10 @@ def test_all_gates_pass_enqueues_with_host_context(hook_env, tmp_path):
     assert entries[0]["session_id"] == "s-host"
     assert entries[0]["context"] == "host"
     assert "ts" in entries[0]
-    _assert_real_untouched(snapshots)
 
 
 def test_devcontainer_cwd_detected_as_devcontainer_context(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-dc")
     r = _run_hook(
         env,
@@ -169,21 +139,19 @@ def test_devcontainer_cwd_detected_as_devcontainer_context(hook_env, tmp_path):
     assert r.returncode == 0, r.stderr
     entries = _queue_entries(agam_home)
     assert entries[0]["context"] == "devcontainer"
-    _assert_real_untouched(snapshots)
 
 
 def test_no_transcripts_exits_cleanly(hook_env, tmp_path):
-    env, _sessions, agam_home, snapshots = hook_env
+    env, _sessions, agam_home = hook_env
     r = _run_hook(env, {"session_id": "s", "cwd": "/"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert _not_enqueued(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_picks_transcript_matching_session_id_not_latest_mtime(hook_env, tmp_path):
     """Hook must select the jsonl whose basename is <session_id>.jsonl, not
     the latest-mtime jsonl across all projects."""
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     my_jsonl = _write_transcript(
         sessions / "p1", human_turns=10, has_edit=True, signal=True, name="my-sid"
     )
@@ -200,25 +168,23 @@ def test_picks_transcript_matching_session_id_not_latest_mtime(hook_env, tmp_pat
     assert len(entries) == 1
     assert entries[0]["session_id"] == "my-sid"
     assert entries[0]["transcript_path"].endswith("my-sid.jsonl")
-    _assert_real_untouched(snapshots)
 
 
 def test_skips_enqueue_when_no_matching_transcript(hook_env, tmp_path):
     """If no {session_id}.jsonl exists, hook must exit 0 without enqueueing."""
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(
         sessions / "p1", human_turns=10, has_edit=True, signal=True, name="other-sid"
     )
     r = _run_hook(env, {"session_id": "missing-sid", "cwd": "/Users/test"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert _not_enqueued(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_enqueue_normalizes_cwd_to_host_view(hook_env, tmp_path):
     """Container-view cwd (/workspaces/coding/...) is rewritten to host view in
     the queue row."""
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-dc")
     r = _run_hook(
         env,
@@ -229,7 +195,6 @@ def test_enqueue_normalizes_cwd_to_host_view(hook_env, tmp_path):
     entries = _queue_entries(agam_home)
     assert entries[0]["context"] == "devcontainer"
     assert entries[0]["cwd"] == "/Users/test/coding/bar"
-    _assert_real_untouched(snapshots)
 
 
 # ---- Env-var override + real-file guards ----
@@ -237,13 +202,12 @@ def test_enqueue_normalizes_cwd_to_host_view(hook_env, tmp_path):
 def test_uses_agam_home_and_sessions_dir_env_vars(hook_env, tmp_path):
     """Hook honors AGAM_SESSIONS_DIR for transcript discovery AND AGAM_HOME
     for the queue location -- NOT the ~/.claude defaults."""
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-env")
     r = _run_hook(env, {"session_id": "s-env", "cwd": "/Users/test"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     # Queue must land under AGAM_HOME, not real ~/.claude/agam
     assert _queue_entries(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_queue_path_independent_of_sessions_dir(tmp_path):
@@ -263,15 +227,13 @@ def test_queue_path_independent_of_sessions_dir(tmp_path):
         "AGAM_HOST_CODING_DIR": "/Users/test/coding",
     }
     _write_transcript(sessions / "p1", human_turns=10, has_edit=True, signal=True, name="s-sep")
-    snapshots = _snapshot_real()
     r = _run_hook(env, {"session_id": "s-sep", "cwd": "/Users/test/coding/x"}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert _queue_entries(agam_home)
-    _assert_real_untouched(snapshots)
 
 
 def test_enqueue_oserror_fails_soft_without_traceback(hook_env, tmp_path):
-    env, sessions, agam_home, snapshots = hook_env
+    env, sessions, agam_home = hook_env
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (agam_home / "queue").symlink_to(elsewhere, target_is_directory=True)
@@ -281,4 +243,3 @@ def test_enqueue_oserror_fails_soft_without_traceback(hook_env, tmp_path):
     assert "Traceback" not in r.stderr
     assert "session-close-hook: enqueue failed" in r.stderr
     assert list(elsewhere.iterdir()) == []
-    _assert_real_untouched(snapshots)

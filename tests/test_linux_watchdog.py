@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from agam import cli, installer, linux_watchdog as jobs
+from agam import cli, diagnostics, installer, linux_watchdog as jobs
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_install_is_repeatable_and_uses_shared_paths(home, monkeypatch):
     assert (root / "AGAM.md").read_text() == "preserve"
     monkeypatch.delenv("AGAM_LLM_CLI_PATH")
     monkeypatch.delenv("AGAM_LLM_CLI_PIN")
-    assert cli._configured_watchdog_cli(home) == ("codex", str(home / "app %u/codex"))
+    assert diagnostics._configured_watchdog_cli(home) == ("codex", str(home / "app %u/codex"))
 
 
 @pytest.mark.parametrize("link", [False, True])

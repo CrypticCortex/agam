@@ -12,8 +12,8 @@ Environment variables:
     AGAM_SESSIONS_DIR   Directory holding Claude Code session jsonl files
                         (default: ~/.claude/projects)
     AGAM_HOME           Directory holding the Agam sidecar state
-                        (default: ~/.claude/agam). The pending-close queue
-                        lives at $AGAM_HOME/.pending-closes.jsonl.
+                        (shared installs set ~/.agam, legacy default ~/.claude/agam).
+                        The worker drains $AGAM_HOME/queue/.
 """
 
 import json

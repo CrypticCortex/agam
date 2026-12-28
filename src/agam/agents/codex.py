@@ -7,7 +7,6 @@ only the scoped recall hook and its privacy guard under the owned namespace
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 from . import _copy
@@ -23,22 +22,6 @@ _PACKAGE_IMPORT_ROOT = Path(__file__).resolve().parents[2]
 
 class CodexAgent(AgentTarget):
     name = "codex"
-
-    def is_present(self, home: Path) -> bool:
-        if (home / ".codex").exists():
-            return True
-        return shutil.which("codex") is not None
-
-    def detect_evidence(self, home: Path) -> str:
-        if (home / ".codex").exists():
-            return f"{home / '.codex'} exists"
-        binary = shutil.which("codex")
-        if binary:
-            return f"{binary} on PATH"
-        return "not detected"
-
-    def hook_config_path(self, home: Path) -> Path:
-        return home / ".codex" / "hooks.json"
 
     def install(self, home: Path, *, data_home: Path | None = None):
         codex_dir = home / ".codex"
@@ -61,9 +44,7 @@ class CodexAgent(AgentTarget):
             codex_dir / "config.toml", scope_root.parent, agent="codex"
         )
 
-        _copy.copy_files(
-            CODEX_HOOK_FILES, _copy.hooks_src(), hooks_dir, executable=True
-        )
+        _copy.copy_hooks(CODEX_HOOK_FILES, hooks_dir)
 
         from agam.codex_hooks_merger import merge_hooks_into_file
 

@@ -465,24 +465,15 @@ def _cmd_wire(args: argparse.Namespace) -> int:
         "status": "configured",
         "agent": args.agent,
         "vaults": list(load_registry(root / "registry.json").agents.get(args.agent, ())),
+        "hook-trust": "review-required",
+        "permission-profile": permission.profile,
+        "permission-profile-state": (
+            "legacy-sandbox-conflict" if permission.legacy_sandbox_conflict else "select-required"
+        ),
+        "next-actions": [
+            "/hooks",
+            "/permissions" if permission.select_required else "resolve-legacy-sandbox-conflict",
+        ],
     }
-    if args.agent == "codex":
-        permission_state = (
-            "legacy-sandbox-conflict"
-            if permission.legacy_sandbox_conflict
-            else "select-required"
-        )
-        output.update(
-            {
-                "hook-trust": "review-required",
-                "permission-profile": permission.profile,
-                "permission-profile-state": permission_state,
-                "next-actions": (
-                    ["/hooks", "/permissions"]
-                    if permission.select_required
-                    else ["/hooks", "resolve-legacy-sandbox-conflict"]
-                ),
-            }
-        )
     print(json.dumps(output, sort_keys=True))
     return 0

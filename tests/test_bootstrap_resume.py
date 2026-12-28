@@ -128,7 +128,7 @@ def test_notify_invokes_osascript_command(monkeypatch):
 def test_run_bootstrap_happy_path(monkeypatch, tmp_path):
     """Two transcripts -> both extracted, reconcile called, state file deleted."""
     projects = tmp_path / "projects"
-    transcripts = _seed_transcripts(projects, 2)
+    _seed_transcripts(projects, 2)
 
     call_order = []
 

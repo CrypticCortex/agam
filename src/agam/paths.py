@@ -106,7 +106,3 @@ def prompts_dir() -> Path:
 def queue_dir() -> Path:
     """Watchdog pending-close queue directory."""
     return identity_dir() / "queue"
-
-
-def logs_dir() -> Path:
-    return identity_dir() / "logs"

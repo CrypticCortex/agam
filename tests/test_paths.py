@@ -1,6 +1,5 @@
 """Tests for the shared data-home path resolver."""
 
-from pathlib import Path
 
 from agam import paths
 

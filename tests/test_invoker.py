@@ -6,9 +6,7 @@ docker / claude invocations.
 
 from __future__ import annotations
 
-import os
-import subprocess as _sp
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest

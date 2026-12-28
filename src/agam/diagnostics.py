@@ -144,7 +144,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 conn.close()
                 kg_ok = True
             except Exception as exc:  # noqa: BLE001
-                _check("KG readable", False, str(exc), "agam init --force")
+                _check("KG readable", False, str(exc), "Check file permissions and restore a known-good backup if needed.")
                 fails += 1
         if kg_ok:
             _check(

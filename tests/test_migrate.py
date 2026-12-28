@@ -33,7 +33,7 @@ def test_fresh_when_nothing_present(tmp_path):
 
 
 def test_migrates_legacy_data(tmp_path):
-    legacy_db = _make_legacy(tmp_path)
+    _make_legacy(tmp_path)
     status, dest = migrate_if_needed(tmp_path)
     assert status == "migrated"
     assert dest == tmp_path / ".agam"

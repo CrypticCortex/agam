@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import sqlite3
 import pathlib
 import re
 import subprocess
@@ -9,20 +11,31 @@ import pytest
 from tests.test_watchdog_inner import _load_inner
 
 
-@pytest.mark.parametrize("sync_rc,apply_rc,expected", [(1, 0, 1), (0, 1, 1), (0, 0, 0)])
-def test_inventory_success_cannot_hide_failed_enrichment(tmp_path, monkeypatch, sync_rc, apply_rc, expected):
-    for variable in ("AGAM_HOME", "AGAM_DATA_HOME", "AGAM_PROMPTS_DIR", "AGAM_HOOKS_DIR", "AGAM_TOOLS_DIR"):
+def _watchdog(tmp_path, monkeypatch):
+    for variable in ("AGAM_HOME", "AGAM_DATA_HOME", "AGAM_HOOKS_DIR", "AGAM_TOOLS_DIR"):
         monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setenv("AGAM_WORK_LOG", str(tmp_path / "work-log.md"))
+    monkeypatch.setenv("AGAM_PROMPTS_DIR", str(pathlib.Path(__file__).resolve().parents[1] / "prompts"))
     inner = _load_inner()
     monkeypatch.setattr(inner, "GRAPH_ONLY", False)
-    monkeypatch.setattr(inner, "LLM_CLI", "codex")
     (tmp_path / "graph_update.py").write_text("synthetic")
     transcript = tmp_path / "chat.jsonl"
     transcript.write_text('{}\n')
-    monkeypatch.setattr(inner, "fill", lambda *args, **kwargs: "synthetic prompt")
     monkeypatch.setattr(inner, "_slice_transcript_for_sonnet", lambda path, since, sid: (path, 0, 0))
+    return inner
+
+
+@pytest.mark.parametrize("sync_rc,apply_rc,expected", [(1, 0, 1), (0, 1, 1), (0, 0, 0)])
+def test_inventory_success_cannot_hide_failed_enrichment(tmp_path, monkeypatch, sync_rc, apply_rc, expected):
+    inner = _watchdog(tmp_path, monkeypatch)
+    monkeypatch.setattr(inner, "LLM_CLI", "codex")
+    transcript = tmp_path / "chat.jsonl"
     def model(prompt, *, model, **kwargs):
+        assert "{{" not in prompt
+        assert str(inner.WORK_LOG_PATH) in prompt
+        assert ("Do not write files" in prompt) == (inner.LLM_CLI == "codex")
+        if "haiku" not in model:
+            assert f"in {inner.AGAM_HOME}." in prompt
         if "haiku" in model:
             return subprocess.CompletedProcess([], 0, stdout=json.dumps({"body": "SKIP"}), stderr="")
         proposals = {key: [] for key in inner.PROPOSALS_OUTPUT_SCHEMA["required"]}
@@ -40,23 +53,20 @@ def test_inventory_success_cannot_hide_failed_enrichment(tmp_path, monkeypatch, 
 
 def _claude_watchdog(tmp_path, monkeypatch, *, work_log_rcs, write_proposals=True, sync_rc=0, apply_rc=0):
     """Host `claude` flow with stubbed model + applier; returns (run_once, calls)."""
-    for variable in ("AGAM_HOME", "AGAM_DATA_HOME", "AGAM_PROMPTS_DIR", "AGAM_HOOKS_DIR", "AGAM_TOOLS_DIR"):
-        monkeypatch.setenv(variable, str(tmp_path))
-    monkeypatch.setenv("AGAM_WORK_LOG", str(tmp_path / "work-log.md"))
-    inner = _load_inner()
-    monkeypatch.setattr(inner, "GRAPH_ONLY", False)
+    inner = _watchdog(tmp_path, monkeypatch)
     monkeypatch.setattr(inner, "LLM_CLI", "claude")
-    (tmp_path / "graph_update.py").write_text("synthetic")
     transcript = tmp_path / "chat.jsonl"
-    transcript.write_text('{}\n')
-    monkeypatch.setattr(inner, "fill", lambda *args, **kwargs: "synthetic prompt")
-    monkeypatch.setattr(inner, "_slice_transcript_for_sonnet", lambda path, since, sid: (path, 0, 0))
     calls = {"work_log": 0, "sync": 0, "apply": 0}
     work_log_rcs = list(work_log_rcs)
 
     def model(prompt, *, model, **kwargs):
+        assert "{{" not in prompt
+        assert str(inner.WORK_LOG_PATH) in prompt
+        assert ("Do not write files" in prompt) == (inner.LLM_CLI == "codex")
+        if "haiku" not in model:
+            assert f"in {inner.AGAM_HOME}." in prompt
         if "haiku" in model:
-            # Never writes OUTPUT_PATH: the stubbed prompt carries no path.
+            # Simulate a clean model exit with no journal entry.
             calls["work_log"] += 1
             return subprocess.CompletedProcess([], work_log_rcs.pop(0), stdout="", stderr="")
         calls["sync"] += 1
@@ -150,3 +160,33 @@ def test_dead_lettered_entry_still_holds_the_session(tmp_path):
     deadletters = list((home / "queue-errors").glob("flap*.json"))
     assert len(deadletters) == 1
     assert json.loads(deadletters[0].read_text()) == json.loads(entry)
+
+
+def test_graph_only_drains_existing_codex_snapshot(tmp_path):
+    from agam.installer import run_install
+
+    run_install(
+        {"name": "Test", "platform": "other", "bootstrap-now": False,
+         "primary-goal": "test", "projects-dir": str(tmp_path / "coding")},
+        targets=["codex"], home=tmp_path, write_plist=False,
+    )
+    data = tmp_path / ".agam"
+    snapshot = data / "transcripts/codex/legacy-1.jsonl"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(
+        '{"type":"user","content":"request"}\n' * 6
+        + '{"type":"assistant","content":"Built /workspaces/coding/legacy/main.py"}\n'
+    )
+    graph = data / "knowledge/graph.db"
+    subprocess.run(
+        [str(data / "hooks/agam_watchdog_inner.py")],
+        input=json.dumps({"agent": "codex", "session_id": "legacy", "transcript_path": str(snapshot)}),
+        env={**os.environ, "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+             "AGAM_GRAPH_ONLY": "1", "AGAM_KG_PATH": str(graph)},
+        cwd=tmp_path, text=True, check=True, timeout=30,
+    )
+    with sqlite3.connect(graph) as db:
+        assert db.execute("""
+            SELECT p.value FROM entities e JOIN properties p ON p.entity_id=e.id
+            WHERE e.name='legacy' AND p.key='source-agent'
+        """).fetchone() == ("codex",)

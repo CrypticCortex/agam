@@ -6,6 +6,8 @@ import plistlib
 import sqlite3
 import tomllib
 
+import yaml
+
 from agam.codex_permissions_merger import PERMISSION_PROFILE
 from agam.installer import run_install
 from agam.vault_registry import VaultRole, load_registry
@@ -49,9 +51,12 @@ def test_installs_shared_home_and_both_agents(tmp_path):
         "capture": False,
     }
     assert not (agam / "knowledge" / "scopes" / "active.json").exists()
-    # Shared watchdog hooks/tools copy.
-    assert (agam / "hooks" / "agam_watchdog_inner.py").exists()
-    assert (agam / "tools" / "agam" / "transcripts.py").exists()
+    assert {p.name for p in (agam / "hooks").iterdir()} == {
+        "agam_watchdog.sh", "agam_watchdog_inner.py", "graph_update.py",
+    }
+    tools = agam / "tools" / "agam"
+    assert (tools / "knowledge_graph.py").is_file()
+    assert not (tools / "transcripts.py").exists()
     # Cursor wiring.
     assert (tmp_path / ".cursor" / "hooks" / "cursor_stop.py").exists()
     assert (tmp_path / ".cursor" / "hooks.json").exists()
@@ -186,6 +191,28 @@ def test_codex_plist_persists_resolved_executable(monkeypatch, tmp_path):
     assert env["AGAM_LLM_CLI_PIN"] == "codex"
     assert env["AGAM_LLM_CLI_PATH"] == str(codex.resolve())
     assert os.access(env["AGAM_LLM_CLI_PATH"], os.X_OK)
+
+
+def test_reinstall_seeds_only_missing_files_and_preserves_yaml_values(tmp_path):
+    home = tmp_path / "A & B"
+    data = home / ".agam"
+    data.mkdir(parents=True)
+    (data / "THISAI.md").write_text("Personal goals")
+    answers = {**_answers(home), "name": "yes", "primary-goal": "Ship: #1 & ü"}
+    run_install(answers, targets=["claude"], home=home, write_plist=True)
+
+    assert (data / "THISAI.md").read_text() == "Personal goals"
+    assert (data / "AGAM.md").is_file()
+    config = yaml.safe_load((data / "config.yaml").read_text())
+    assert config == {**answers, "container-mode": "auto"}
+    plist = home / "Library" / "LaunchAgents" / "com.agam.watchdog.plist"
+    assert str(data) in str(plistlib.loads(plist.read_bytes()))
+
+    (data / "AGAM.md").write_text("Edited identity")
+    (data / "MUGAM.md").unlink()
+    run_install(answers, targets=["claude"], home=home, write_plist=False)
+    assert (data / "AGAM.md").read_text() == "Edited identity"
+    assert (data / "MUGAM.md").is_file()
 
 
 def test_preserves_existing_graph(tmp_path):

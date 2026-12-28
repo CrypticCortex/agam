@@ -1,7 +1,7 @@
 """End-to-end tests for the Cursor hook scripts (run as subprocesses)."""
 
 import json
-import shutil
+import os
 import sqlite3
 import subprocess
 import sys
@@ -9,83 +9,84 @@ from pathlib import Path
 
 import pytest
 
+from agam.agents import CursorAgent
+
 REPO = Path(__file__).parent.parent
 HOOKS = REPO / "src" / "agam" / "hooks"
-TOOLS_SRC = REPO / "src" / "agam" / "tools"
-TRANSCRIPTS_SRC = REPO / "src" / "agam" / "transcripts.py"
 FIXTURES = Path(__file__).parent / "fixtures" / "cursor"
 
 
-@pytest.fixture
-def tools_dir(tmp_path):
-    """A tools dir holding everything the hooks vendor."""
-    d = tmp_path / "tools"
-    d.mkdir()
-    for name in ("pending_queue.py", "cursor_rule.py", "agam_context.py"):
-        shutil.copy2(TOOLS_SRC / name, d / name)
-    shutil.copy2(TRANSCRIPTS_SRC, d / "transcripts.py")
-    return d
-
-
-def _run(hook, stdin_obj, env_extra):
-    import os
-    env = {"PATH": os.defpath, **env_extra}
+def _run(hook, stdin_obj, data_home):
+    env = {"PATH": os.defpath, "AGAM_DATA_HOME": str(data_home)}
     return subprocess.run(
-        [sys.executable, str(HOOKS / hook)],
+        [sys.executable, str(hook)],
         input=json.dumps(stdin_obj),
         capture_output=True, text=True, env=env, timeout=30,
     )
 
 
-def test_session_end_enqueues_real_work(tmp_path, tools_dir):
+@pytest.fixture(params=["source", "installed"])
+def hooks(tmp_path, request):
+    if request.param == "source":
+        return HOOKS
+    CursorAgent().install(tmp_path)
+    return tmp_path / ".cursor" / "hooks"
+
+
+def test_session_end_enqueues_real_work(tmp_path, hooks):
     data_home = tmp_path / ".agam"
-    data_home.mkdir()
     r = _run(
-        "cursor_session_end.py",
+        hooks / "cursor_session_end.py",
         {
             "session_id": "sess-1",
             "transcript_path": str(FIXTURES / "transcript_with_tools.jsonl"),
             "workspace_roots": [str(tmp_path / "myproj")],
         },
-        {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
+        data_home,
     )
     assert r.returncode == 0, r.stderr
-    entries = list((data_home / 'queue').glob('*.json'))
-    assert len(entries) == 1
-    queue_file = entries[0]
-    entry = json.loads(queue_file.read_text().strip())
+    (queue_file,) = (data_home / "queue").glob("*.json")
+    entry = json.loads(queue_file.read_text())
     assert entry["session_id"] == "sess-1"
     assert entry["context"] == "cursor"
     assert entry["agent"] == "cursor"
+    assert entry["cwd"] == str(tmp_path / "myproj")
     assert entry["transcript_path"].endswith("transcript_with_tools.jsonl")
 
 
-def test_session_end_skips_trivial(tmp_path, tools_dir):
-    data_home = tmp_path / ".agam"
-    data_home.mkdir()
+@pytest.mark.parametrize(
+    "turns, edit, signal, queued",
+    [
+        (6, {"name": "StrReplace"}, "FIXED", True),
+        (6, {"file_path": "a.py"}, "x" * 20_000 + " merged", True),
+        (5, {"name": "Write"}, "shipped", False),
+        (6, {"name": "Read"}, "shipped", False),
+        (6, {"name": "Edit"}, "working", False),
+        (6, {"name": "Edit"}, "fixed " + "x" * 20_000, False),
+    ],
+    ids=["edit", "file-path", "too-short", "no-edit", "no-signal", "stale-signal"],
+)
+def test_session_end_gate_ignores_malformed_turns(tmp_path, turns, edit, signal, queued):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        '{"role":"user"\nnull\n\n'
+        + '{"role":"user"}\n' * turns
+        + json.dumps({"role": "assistant", "tool": edit, "text": signal})
+    )
+    r = _run(HOOKS / "cursor_session_end.py", {"transcript_path": str(transcript)}, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert any((tmp_path / "queue").glob("*.json")) == queued
+
+
+@pytest.mark.parametrize("filename", ["transcript_text_only.jsonl", "nope.jsonl"])
+def test_session_end_skips_trivial_or_missing_transcript(tmp_path, filename):
     r = _run(
-        "cursor_session_end.py",
-        {
-            "session_id": "sess-2",
-            "transcript_path": str(FIXTURES / "transcript_text_only.jsonl"),
-            "workspace_roots": [str(tmp_path)],
-        },
-        {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
+        HOOKS / "cursor_session_end.py",
+        {"session_id": "s", "transcript_path": str(FIXTURES / filename)},
+        tmp_path,
     )
     assert r.returncode == 0, r.stderr
-    assert not (data_home / "queue").exists()
-
-
-def test_session_end_no_transcript_is_noop(tmp_path, tools_dir):
-    data_home = tmp_path / ".agam"
-    data_home.mkdir()
-    r = _run(
-        "cursor_session_end.py",
-        {"session_id": "s", "transcript_path": str(tmp_path / "nope.jsonl")},
-        {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
-    )
-    assert r.returncode == 0
-    assert not (data_home / "queue").exists()
+    assert not (tmp_path / "queue").exists()
 
 
 def _seed_kg(path):
@@ -103,7 +104,7 @@ def _seed_kg(path):
     conn.close()
 
 
-def test_stop_writes_rule(tmp_path, tools_dir):
+def test_stop_writes_rule(tmp_path, hooks):
     data_home = tmp_path / ".agam"
     (data_home / "knowledge").mkdir(parents=True)
     (data_home / "config.yaml").write_text("name: Kalyan\nprimary-goal: ship\n")
@@ -113,9 +114,9 @@ def test_stop_writes_rule(tmp_path, tools_dir):
     (workspace / ".git" / "info").mkdir(parents=True)
 
     r = _run(
-        "cursor_stop.py",
+        hooks / "cursor_stop.py",
         {"status": "completed", "loop_count": 0, "workspace_roots": [str(workspace)]},
-        {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
+        data_home,
     )
     assert r.returncode == 0, r.stderr
     rule = workspace / ".cursor" / "rules" / "agam.mdc"
@@ -127,13 +128,11 @@ def test_stop_writes_rule(tmp_path, tools_dir):
     assert "/.cursor/rules/agam.mdc" in (workspace / ".git" / "info" / "exclude").read_text()
 
 
-def test_stop_noop_without_workspace(tmp_path, tools_dir):
-    data_home = tmp_path / ".agam"
-    data_home.mkdir()
+def test_stop_noop_without_workspace(tmp_path):
     r = _run(
-        "cursor_stop.py",
+        HOOKS / "cursor_stop.py",
         {"status": "completed", "loop_count": 0, "workspace_roots": []},
-        {"AGAM_DATA_HOME": str(data_home), "AGAM_TOOLS_DIR": str(tools_dir)},
+        tmp_path,
     )
     assert r.returncode == 0
     assert r.stdout.strip() == "{}"
