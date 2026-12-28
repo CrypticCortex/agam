@@ -1,138 +1,62 @@
-# Agam memory tasks
+# Agam memory roadmap
 
-Goal: coding agents that coordinate through Agam without the user relaying
-context between them.
+Agam should help agents coordinate without asking the user to relay the same
+context across sessions. Prioritize work that helps at least two clients and
+can use evidence they already produce.
 
-Evidence: [docs/research/2026-12-21-agent-memory-landscape.md](docs/research/2026-12-21-agent-memory-landscape.md)
-(industry systems, multi-agent prior art, forum pain points, all links opened).
+## Shipped
 
-## How this list is ranked
+| Capability | Current scope | Limit |
+|---|---|---|
+| Conversation continuity | Opt-in capture and quoted recall through `agam history wire` | Source writers, readers and agent switches control visibility. Cursor delivery depends on its hooks. |
+| Live activity | Claude and Codex report edited paths and advisory overlap warnings | Shell edits and Cursor are outside the trace. Traces expire after two hours. |
+| Work notes | Handoffs, failures and decisions keyed by source and work item | A structured assistant reply or explicit CLI command is required. |
+| Graph lifecycle | Provenance, lessons, `agam obsolete` and `agam supersede` | Retraction of a history session leaves independently stored graph facts intact. |
+| Recall receipts | Complete delivered history events, citations and explicit ratings | Receipts measure delivery. Correctness needs separate evaluation. |
+| Scoped knowledge | Vault registry, sealed classification, review, publication and Codex recall | Claude and Cursor still use the shared graph. |
+| Operations | Multi-agent install, launchd, systemd user timer, foreground watchdog and dashboard | Live client trust and profile selection require separate checks. |
 
-Agam's unique position: hooks already see every prompt, edit and session end in
-Claude Code, Codex and Cursor. Competitors (agent-coord, mcp_agent_mail,
-shared-agent-memory, agent-work-mem) depend on agents *choosing* to announce,
-claim or hand off, and they all admit agents forget. So Agam should coordinate
-from traces agents leave anyway (stigmergy), not from new tools agents must
-remember to call.
+See [setup and usage](README.md), [Codex publication](docs/architecture/codex-integration.md)
+and the [vault implementation map](docs/plans/2026-07-19-user-defined-vaults.md).
 
-Rank = (value for collaborating agents) x (uniqueness) / (cost), with two gates:
+## Next work
 
-- **Reach:** works for at least two of Claude, Codex, Cursor. Each item names its Cursor fallback.
-- **Trust:** anything that moves one session's text into another agent's prompt
-  must carry source agent + session, pass `conversations.redact`, respect the
-  continuity vault policy (sources / profiles / readers), and be framed as quoted
-  evidence. This is the poisoning path the forums warn about, so it is part of
-  each item, not a later task.
+1. **Work-item aliases and forks.** Let users map a closed item to its successors.
+   Deduplicate repeated prompts from forks while preserving deliberate reversions.
+   The [weekly status case](docs/research/2026-12-21-use-case-work-item-handoff.md)
+   shows why a project path alone loses detail.
+2. **Evidence links and retraction.** Associate distilled graph facts with source
+   sessions and event IDs. Define what to do when one of several sources is
+   withdrawn, including how a later publication should treat that fact.
+3. **Failed approaches.** Connect confirmed failures to commands or entities.
+   Keep speculative explanations out of the trigger path. Validate automatic
+   extraction separately from the existing explicit failure notes.
+4. **Graph recall measurement.** Count complete injected entities and evaluate
+   stale facts, changed decisions and cases where recall should abstain. Measure
+   quality before using these counts for ranking or retention.
+5. **Cursor coordination.** Evaluate the workspace rule as a delivery channel
+   for permitted activity. Test freshness, removal after policy changes and
+   isolation between projects before adding any shared traces.
 
-Hook reach today (from the code on `main`):
+## Later experiments
 
-- Claude: SessionStart, UserPromptSubmit, PreToolUse (Bash, Edit|Write), PostToolUse (Bash), Stop.
-- Codex: SessionStart, UserPromptSubmit, PreToolUse (`*`), Stop. Edits arrive as `apply_patch` with `*** Update File:` headers.
-- Cursor: the always-on rule file is the one reliable channel. `cursor_stop.py` records that `sessionStart` and `postToolUse` injection are dropped by Cursor.
+- Link worktrees and clones by repository identity while keeping work keys for
+  sessions outside repositories.
+- Match unresolved questions with later, cited answers.
+- Evaluate consolidation and forgetting policies against a regression set
+  with conflicting evidence, failed approaches and missing information.
 
-Already shipped, so not on this list: cross-session conversation continuity for
-all three agents (PR #12). It covers most of "automatic handoff": the next
-session in a source sees the last turns of the previous one. A structured
-handoff (state / next step / open loops) is item 7. Also shipped: soft `obsolete`, per-entity `source-agent`,
-command/file/error-triggered lessons, classifier review queue.
+## Constraints
 
-## Tier 1: build now (this PR)
+Treat other sessions' text as quoted evidence. Keep source attribution, apply
+redaction and check both write and read permissions. Respect the source that
+owns a file even when the session began elsewhere. Agent coordination stays
+advisory. Messaging, exclusive file locks and network protocols remain outside
+this roadmap.
 
-1. **Live activity traces (stigmergy board).** [DONE in this PR]
-   - What: edit hooks record which files each live session touches. Other
-     sessions in the same continuity source get a short "who is touching what"
-     packet on session start and on a prompt, only when it changed since they
-     last saw it.
-   - Overlap warning: a PreToolUse edit (Claude and Codex) on a file that
-     another session edited more recently than this one gets a one-line
-     advisory note. The trace itself is written on PostToolUse, after the edit
-     ran. It never blocks.
-   - Difference from prior art: agent-coord also tracks edits passively through
-     a PreToolUse hook, so passive tracking alone is not new. Agam's version
-     spans Claude and Codex with no daemon, is bound to the vault policy, and
-     each trace carries the continuity `session_id`, so a reader can look up
-     what that session was asked (`agam history`).
-   - Why first: no LLM, deterministic, testable in a container.
-   - Trust: each trace is keyed by the source that owns the *file path* (not
-     the session cwd), and only if the agent is a writer of that source; paths
-     under no source are dropped. Readers see only their profile's view. Only
-     relative paths are stored, no file content. Paths are emitted JSON-quoted
-     under an evidence header with a byte cap. Traces expire by TTL.
-   - Gate: active only where the user ran `agam history wire` (opt-in
-     continuity policy). A default install is unchanged.
-   - Limits: edits made through shell commands (`sed`, heredocs, formatters)
-     leave no trace. Existing continuity users must re-run
-     `agam history wire` and restart the agent (Codex may need `/hooks` trust).
-   - Cursor fallback: none in this slice. Cursor hook injection is unreliable
-     (`cursor_stop.py`); the rule-file digest is the follow-up channel.
-   - Payload shapes: checked against the official hook docs
-     (https://learn.chatgpt.com/docs/hooks, https://code.claude.com/docs/en/hooks)
-     and run through the installed hooks in a container. A live Claude Code
-     2.1.353 run in a container recorded a real Write and a second real session
-     reported it. No live Codex binary run (no Codex credentials in the container).
+## Evidence
 
-## Tier 2 implementation status
-
-- Structured failures, handoffs and decisions are indexed from full assistant
-  summaries or `agam history` commands. There is no model inference from free text.
-- `agam supersede` closes old graph entries. `agam kg` exposes the operator tool.
-- Session retraction covers conversation events and their work notes. Linking
-  separately distilled graph facts to those events remains open.
-- Receipt counts cover complete conversation events. Automatic citations and
-  explicit ratings are supported. Graph-level instrumentation, automatic pruning,
-  work aliases and fork detection remain future work.
-
-## Tier 2 design notes
-
-2. **Negative knowledge ("tried X, failed because Y").** The distiller extracts
-   failed approaches and attaches them to an entity or command; lesson triggers
-   surface them before another agent repeats them. Needs an LLM pass, so it
-   needs a live test with credentials. Claude PostToolUse can also record failed
-   commands deterministically once the failure signal is verified.
-3. **Close, don't delete (temporal supersession).** `valid-from`,
-   `superseded-by`, `superseded-at` on entities; a new decision on the same
-   entity closes the old one instead of piling up contradictions. Extends the
-   existing `obsolete` property.
-4. **Evidence links + cascade retract.** Every distilled item records the
-   session id and continuity `event_id` it came from; `agam retract <session>`
-   closes everything derived from a bad session (self-poisoning fix).
-5. **Recall receipts + used/ignored counters.** Log what each prompt injected;
-   count when an injected entity is later cited or edited; rank and prune by it.
-6. **Agent write path mid-session.** The operator CLI now exposes `agam kg`
-   and the Claude template points to the shared data home.
-7. **Structured handoff keyed by work item.** Distilled state / next step /
-   open loops per *work item*, on top of continuity, each line citing its
-   session id and `event_id` (item 4). Needs a user-confirmed alias map
-   (closed item -> open items) and fork dedup (forked sessions repeat the same
-   prompts). Evidence: [use-case note](docs/research/2026-12-21-use-case-work-item-handoff.md),
-   a weekly status task that read ~100 MB of transcripts for a <5 KB result.
-   Moved up from Tier 3 because it is observed real use, not a guess.
-
-## Tier 3: later
-
-8. **Open-question queue.** Unresolved questions from one session are matched
-   (FTS) against later sessions' distillations and the answer is routed back.
-9. **Repo identity by git remote**, not absolute path, so worktrees and clones
-   share memory. Not enough alone: the use-case note shows work in a non-git
-   parent folder, where the work item (item 7) is the real key.
-10. **Decay / forgetting policy** driven by item 5's counters.
-11. **Periodic consolidation pass** with cited evidence (reflection, Letta-style
-    sleep-time).
-12. **Memory eval harness**: knowledge-update and abstention cases modelled on
-    LongMemEval, plus coding-specific cases.
-
-## Rejected
-
-- Building agent-to-agent messaging or file locks: Claude Code has
-  cross-session messaging, and agent-coord / mcp_agent_mail already do locks.
-  Interoperate instead.
-- Same-file locking as a headline feature: commodity. Agam's overlap warning is
-  advisory and passive only.
-- A2A protocol: built for networked agents across vendors, hides memory on
-  purpose; wrong fit for one machine.
-
-## Vocabulary
-
-See section 4 of the research file (`/reframe`): stigmergy, blackboard,
-lease, bi-temporal validity, provenance, context poisoning, context rot,
-procedural memory, ready work.
+The [December 2026 landscape review](docs/research/2026-12-21-agent-memory-landscape.md)
+records the original references and tradeoffs. Historical live activity checks
+included a Claude Code container run. The repository's synthetic tests cover
+Codex payloads and policy behavior. A live Codex client requires separate verification.

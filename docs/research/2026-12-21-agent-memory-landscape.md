@@ -1,9 +1,9 @@
 # Agent memory landscape (non-embedding), 2026-12-21
 
-Scope: structure, lifecycle and control mechanisms of agent memory. Vector
-retrieval is out of scope. Every link below was opened during the research;
-claims that could not be confirmed were dropped. The ranked work list lives in
-[`tasks.md`](../../tasks.md).
+This is a dated review of memory structure, lifecycle and access controls.
+The links and product observations below describe the December 21 research.
+See the [roadmap](../../tasks.md) for current implementation status and the
+[weekly handoff case](2026-12-21-use-case-work-item-handoff.md) for the local evidence.
 
 ## 1. Mechanisms in the field
 
@@ -45,10 +45,9 @@ claims that could not be confirmed were dropped. The ranked work list lives in
 | Stigmergy | Coordination through traces left in a shared environment | https://en.wikipedia.org/wiki/Stigmergy |
 | Leases | Time-limited rights; expiry frees crashed holders | https://en.wikipedia.org/wiki/Lease_(computer_science) |
 
-Pattern: every tool that depends on agents *choosing* to announce, claim or
-hand off admits that agents forget. Agam already observes every prompt, tool
-call and session end through hooks, so it can coordinate from traces agents
-leave anyway (stigmergy) instead of asking them to cooperate.
+Several tools in the review depend on agents remembering to announce work.
+Agam can use the events a client already exposes. Coverage varies by client,
+tool and whether the user has enabled history.
 
 ## 3. What practitioners complain about
 
@@ -153,19 +152,15 @@ Neighbouring fields that solved the same shape:
   not atomic rows, so "contradiction" needs judgement. Terms back: valid time,
   supersession, provenance.
 
-What the description did not mention but should care about:
+## 5. Implications for Agam
 
-- Trust: any shared memory is an injection path between agents.
-- Measurement: no receipts today show what was injected or whether it was used.
-- Reach: Cursor cannot take hook injection reliably, so "all agents" needs a
-  per-agent fallback.
+- Shared text needs attribution, redaction and an explicit reader policy.
+  History packets quote evidence from permitted sources.
+- Conversation receipts now count delivered events, citations and ratings.
+  Measuring the usefulness of graph recall remains open.
+- Claude Code and Codex can report tool edits when continuity is wired.
+  Cursor uses the workspace rule for graph context. Activity delivery through
+  that channel remains a proposal.
 
-Rewritten description:
-
-> Agam is a stigmergic blackboard for coding agents. Claude Code, Codex and
-> Cursor leave traces through hooks (prompts, edits, session ends) that Agam
-> records without the agent calling a tool. Other agents read those traces as
-> quoted, attributed, lease-bound evidence, scoped by vault policy and
-> injected only when they change. Durable knowledge is distilled off the hot
-> path, keeps its provenance and validity time, and is closed rather than
-> deleted when it stops being true.
+See [history and activity](../../README.md#conversation-continuity-and-live-activity-opt-in)
+for the current coverage and limits.
