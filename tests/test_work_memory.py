@@ -11,9 +11,7 @@ from agam import cli, conversations, recall_receipts
 from agam.continuity import context_for
 from agam.continuity_install import wire
 from agam.hooks.conversation_capture import handle
-from tests import test_conversations as fixtures
-
-history, nested, capture = fixtures.history, fixtures.nested, fixtures.capture
+from tests.test_conversations import capture
 
 
 def command(history, capsys, *args, agent="claude", session="writer-1", status=0):

@@ -5,11 +5,9 @@ import os
 import subprocess
 import sys
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
-from tests.test_conversations import history, nested  # noqa: F401  (fixtures)
 
 
 def hook(root, agent, event, **fields):
@@ -121,7 +119,7 @@ def test_sessions_cut_by_the_budget_are_offered_next_time(history):
     for index in range(6):
         claude_edit(root, project, f"module_{index}.py", session=f"claude-{index}")
     seen = set()
-    for turn in range(6):
+    for _ in range(6):
         text = activity.context_for(root, agent="codex", session_id="cx", cwd=str(project), prompt="p", limit_bytes=700)
         seen.update(entry["session_id"] for entry in live_entries(text))
     assert seen == {f"claude-{index}" for index in range(6)}

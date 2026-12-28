@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_conversations import history, nested
 
 
 def run_hook(history, pinned_agent, event, **fields):

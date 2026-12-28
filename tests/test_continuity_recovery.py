@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from tests.test_conversations import history, capture
+from tests.test_conversations import capture
 from tests.test_conversation_ingest import write_jsonl, ingest
 
 

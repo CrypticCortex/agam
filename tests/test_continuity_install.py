@@ -1,10 +1,8 @@
 import json
 import shlex
-from pathlib import Path
 
 import pytest
 
-from tests.test_conversations import history
 
 
 @pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])

@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from tests.test_conversations import history, capture
+from tests.test_conversations import capture
 
 
 def write_jsonl(path, records):
