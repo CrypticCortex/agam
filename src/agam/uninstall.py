@@ -46,19 +46,24 @@ def _clean_config(
     """Remove managed commands and environment entries, leaving user hooks intact."""
     config = read_config(path)
     names = {script.name for script in scripts}
+    paths = {str(script) for script in scripts}
+    if agent == "codex":
+        # Install records absolute paths after resolving a relocated ~/.codex.
+        root = path.parent.resolve() / "hooks" / "agam"
+        paths.update(str(root / name) for name in names)
 
     def managed(command: str) -> bool:
-        # Codex only owns the nested hooks/agam directory. Older Claude and
-        # Cursor commands may refer to scripts under a previous home.
-        if agent != "codex" and command.startswith("/") and Path(command).name in names:
+        if command in paths:  # Cursor writes raw paths, including spaces.
             return True
         try:
             tokens = shlex.split(command)
         except ValueError:
             return False
-        if agent == "codex":
-            return any(Path(token) in scripts for token in tokens)
-        return any(Path(token).name in names for token in tokens)
+        # Legacy Claude and Cursor registrations may point to a previous home.
+        match tokens:
+            case [script] | ["[", "-x", script, "]", "&&", *_]:
+                return script in paths if agent == "codex" else Path(script).name in names
+        return False
 
     changed = remove_commands(config, managed)
     env = config.get("env")

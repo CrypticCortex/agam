@@ -402,6 +402,7 @@ def test_cli_uninstall_target_cursor_cleans_cursor_only(monkeypatch, tmp_path):
     (cursor / "hooks.json").write_text(
         '{"version":1,"hooks":{"stop":['
         '{"command":"/tmp/cursor_stop.py"},'
+        '{"command":"/usr/bin/echo /tmp/cursor_stop.py"},'
         '{"command":"/tmp/keep-me.sh"}'
         ']}}\n'
     )
@@ -415,8 +416,10 @@ def test_cli_uninstall_target_cursor_cleans_cursor_only(monkeypatch, tmp_path):
     assert not (cursor / "hooks" / "cursor_stop.py").exists()
     assert not (cursor / "hooks" / "cursor_session_end.py").exists()
     assert not (cursor / "tools" / "agam").exists()
-    assert "/tmp/cursor_stop.py" not in (cursor / "hooks.json").read_text()
-    assert "/tmp/keep-me.sh" in (cursor / "hooks.json").read_text()
+    assert json.loads((cursor / "hooks.json").read_text())["hooks"]["stop"] == [
+        {"command": "/usr/bin/echo /tmp/cursor_stop.py"},
+        {"command": "/tmp/keep-me.sh"},
+    ]
     assert claude_agam.exists()
     assert (tmp_path / ".agam").exists()
 
@@ -464,6 +467,21 @@ def test_cli_uninstall_target_codex_cleans_codex_only(monkeypatch, tmp_path):
     assert shared.exists()
 
 
+def test_uninstall_removes_guard_from_relocated_codex_home(monkeypatch, tmp_path):
+    from agam.agents import CodexAgent
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    relocated = tmp_path / "codex home"
+    relocated.mkdir()
+    (tmp_path / ".codex").symlink_to(relocated, target_is_directory=True)
+    CodexAgent().install(tmp_path)
+    config = relocated / "hooks.json"
+    assert "scope_guard.py" in config.read_text()
+
+    assert cli.main(["uninstall", "--target", "codex", "--confirm"]) == 0
+    assert json.loads(config.read_text())["hooks"] == {}
+
+
 def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     settings = tmp_path / ".claude" / "settings.json"
@@ -483,6 +501,7 @@ def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
                     {"command": "/tmp/keep.sh"},
                 ]},
                 {"command": "/tmp/graph_update.py"},
+                {"command": "echo /tmp/graph_update.py"},
                 {"command": "/tmp/my_graph_recall.py"},
             ],
         },
@@ -498,6 +517,7 @@ def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
     assert "AGAM_RECALL_AGENT" not in cleaned["env"]
     assert cleaned["hooks"]["Stop"] == [
         {"matcher": "keep", "hooks": [{"command": "/tmp/keep.sh"}]},
+        {"command": "echo /tmp/graph_update.py"},
         {"command": "/tmp/my_graph_recall.py"},
     ]
 
