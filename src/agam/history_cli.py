@@ -69,7 +69,7 @@ def _run(options, parser):
     elif options.action == "feedback":
         if options.query not in ("used", "ignored") or not options.event_id:
             parser.error("feedback requires used or ignored and --event-id")
-        result = recall_receipts.feedback(options.root, agent=options.agent, cwd=options.cwd,
+        result = recall_receipts.feedback(options.root, agent=options.agent,
                                           session_id=options.session, event_ids=[options.event_id], outcome=options.query)
     elif options.action == "status":
         policy = conversations.load_policy(options.root)

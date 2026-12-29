@@ -8,39 +8,80 @@ that defaults to a real graph path silently mutates the user's knowledge graph
 during a test run.
 """
 
-import pytest
+import json
+import os
+from pathlib import Path
 
-_AGAM_ENV_VARS = (
-    "AGAM_KG_PATH",
-    "AGAM_KG_DIR",
-    "AGAM_HOME",
-    "AGAM_DATA_HOME",
-    "AGAM_SOURCE_AGENT",
-    "AGAM_PROMPTS_DIR",
-    "AGAM_SESSIONS_DIR",
-    "AGAM_TOOLS_DIR",
-    "AGAM_TOOLS",
-    "AGAM_HOOKS_DIR",
-    "AGAM_HOOKS",
-    "AGAM_WORK_LOG",
-    "AGAM_WORKLOG",
-    "AGAM_LLM_CLI",
-    "AGAM_LLM_CLI_PIN",
-    "AGAM_LLM_CLI_PATH",
-    "AGAM_GRAPH_ONLY",
-    "AGAM_KNOWLEDGE_PROFILE",
-    "AGAM_KNOWLEDGE_SCOPES",
-    "AGAM_KNOWLEDGE_SCOPE_ROOT",
-    "AGAM_KNOWLEDGE_CONFIG",
-    "AGAM_ACTIVE_MANIFEST",
-    "AGAM_RESTRICTED_KNOWLEDGE_ROOTS",
-    "AGAM_SCOPES_ROOT",
-    "AGAM_SEALED_KNOWLEDGE_ROOT",
-    "AGAM_STAGING_ROOT",
-)
+import pytest
 
 
 @pytest.fixture(autouse=True)
 def _isolate_agam_env(monkeypatch):
-    for var in _AGAM_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
+    for key in tuple(os.environ):
+        if key.startswith("AGAM_") and key != "AGAM_OSS_LIVE":
+            monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def guard_claude_files():
+    """Check for writes even when a standalone hook test fails before its assertions."""
+    root = Path.home() / ".claude"
+    files = (
+        "knowledge/graph.db", "knowledge/entity-names.txt", "knowledge/vault-stale.marker",
+        "agam/AGAM.md", "agam/.pending-closes.jsonl", "work-log.md",
+    )
+
+    def snapshot():
+        state = {}
+        for name in files:
+            try:
+                st = (root / name).stat()
+                state[name] = st.st_mtime_ns, st.st_size
+            except FileNotFoundError:
+                pass
+        return state
+
+    before = snapshot()
+    yield
+    assert snapshot() == before, f"Files changed under {root}"
+
+
+@pytest.fixture
+def history(tmp_path):
+    root = tmp_path / "history"
+    root.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    agents = ["claude", "codex", "cursor"]
+    config = {
+        "version": 1,
+        "sources": {"agam": {"root": str(project), "writers": agents}},
+        "profiles": {"shared": {"sources": ["agam"], "readers": agents}},
+        "agents": {agent: {"capture": True, "recall": True, "profile": "shared"} for agent in agents},
+    }
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    # load_policy rejects a group-writable policy; do not depend on the host umask.
+    (root / "config.json").chmod(0o644)
+    return root, project, config
+
+
+@pytest.fixture
+def nested(history, tmp_path):
+    """A broad source shared by claude and codex, with a claude-only source nested inside it."""
+    root, _, config = history
+    projects = tmp_path / "projects"
+    (projects / "private" / "x").mkdir(parents=True)
+    (projects / "other").mkdir()
+    config["sources"] = {
+        "shared": {"root": str(projects), "writers": ["claude", "codex"]},
+        "private": {"root": str(projects / "private"), "writers": ["claude"]},
+    }
+    config["profiles"] = {
+        "team": {"sources": ["shared"], "readers": ["claude", "codex", "cursor"]},
+        "solo": {"sources": ["shared", "private"], "readers": ["claude"]},
+    }
+    config["agents"]["claude"]["profile"] = "solo"
+    config["agents"]["codex"]["profile"] = "team"
+    config["agents"]["cursor"]["profile"] = "team"
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return projects

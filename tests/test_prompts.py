@@ -40,6 +40,7 @@ def test_prompt_exists(path: pathlib.Path) -> None:
 
 
 WORK_LOG_REQUIRED = (
+    "{{WORK_LOG_PATH}}",
     "{{SESSION_SIGNALS}}",
     "{{CONTEXT_SUMMARY}}",
     "{{PROJECT_NAME}}",
@@ -51,6 +52,8 @@ WORK_LOG_REQUIRED = (
 )
 
 AGAM_SYNC_REQUIRED = (
+    "{{WORK_LOG_PATH}}",
+    "{{AGAM_HOME}}",
     "{{SESSION_SIGNALS}}",
     "{{CONTEXT_SUMMARY}}",
     "{{JSONL_PATH}}",
@@ -104,12 +107,10 @@ def test_prompt_is_ascii(path: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-import re as _re
-
 PERSONAL_PATTERNS = (
-    ("email address",     _re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("home path /Users",  _re.compile(r"/Users/[a-z][a-z0-9_-]*/")),
-    ("home path /home",   _re.compile(r"/home/[a-z][a-z0-9_-]*/")),
+    ("email address",     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("home path /Users",  re.compile(r"/Users/[a-z][a-z0-9_-]*/")),
+    ("home path /home",   re.compile(r"/home/[a-z][a-z0-9_-]*/")),
 )
 
 

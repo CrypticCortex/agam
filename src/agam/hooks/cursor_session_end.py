@@ -14,8 +14,8 @@ Input (stdin JSON): ``{session_id, reason, duration_ms, ...}`` + common schema
 
 Environment:
     AGAM_DATA_HOME   Shared data root (default ~/.agam). Queue lives at
-                     $AGAM_DATA_HOME/.pending-closes.jsonl.
-    AGAM_TOOLS_DIR   Dir holding pending_queue.py + transcripts.py.
+                     $AGAM_DATA_HOME/queue/.
+    AGAM_TOOLS_DIR   Dir holding pending_queue.py.
     CURSOR_TRANSCRIPT_PATH  Fallback for transcript_path.
     CURSOR_PROJECT_DIR      Fallback for workspace_roots.
 """
@@ -23,9 +23,16 @@ Environment:
 import json
 import os
 import pathlib
+import re
 import sys
 
 _HOOK_DIR = pathlib.Path(__file__).resolve().parent
+_EDIT_RE = re.compile(r'"(?:Write|StrReplace|Edit|MultiEdit|EditNotebook|file_path)"')
+_SIGNAL_RE = re.compile(
+    r"\b(shipped|deployed|committed|decided|fixed|broke|learned|built|"
+    r"resolved|debugged|implemented|merged|released)\b",
+    re.IGNORECASE,
+)
 
 
 def _data_home() -> pathlib.Path:
@@ -43,9 +50,28 @@ def _tools_dir() -> pathlib.Path:
     return _HOOK_DIR.parent / "tools" / "agam"
 
 
-def _resolve_transcript(data: dict) -> str:
-    tp = data.get("transcript_path") or os.environ.get("CURSOR_TRANSCRIPT_PATH", "")
-    return tp or ""
+def _should_enqueue(path: str) -> bool:
+    """Count user turns in JSONL, but scan raw text for Cursor's varied tool formats."""
+    turns_needed = 6
+    edited = False
+    tail = ""
+    try:
+        with open(path, errors="replace") as transcript:
+            for line in transcript:
+                tail = (tail + line)[-20_000:]
+                if not edited and _EDIT_RE.search(line):
+                    edited = True
+                if not turns_needed:
+                    continue
+                try:
+                    event = json.loads(line.strip())
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("role") == "user":
+                    turns_needed -= 1
+    except OSError:
+        return False
+    return turns_needed == 0 and edited and _SIGNAL_RE.search(tail) is not None
 
 
 def _workspace_root(data: dict) -> str:
@@ -61,8 +87,8 @@ def main() -> int:
     except (json.JSONDecodeError, ValueError):
         return 0
 
-    transcript = _resolve_transcript(data)
-    if not transcript or not os.path.exists(transcript):
+    transcript = data.get("transcript_path") or os.environ.get("CURSOR_TRANSCRIPT_PATH")
+    if not isinstance(transcript, str) or not _should_enqueue(transcript):
         return 0
 
     tools_dir = _tools_dir()
@@ -70,19 +96,12 @@ def main() -> int:
         sys.path.insert(0, str(tools_dir))
 
     try:
-        import transcripts as tx  # type: ignore[import-not-found]
         import pending_queue as pq  # type: ignore[import-not-found]
     except ImportError:
         return 0
 
-    if not tx.cursor_should_enqueue(transcript):
-        return 0
-
     session_id = data.get("session_id") or data.get("conversation_id") or "cursor-unknown"
     workspace = _workspace_root(data)
-    # File-per-session queue under ~/.agam/queue -- drained host-mode by
-    # agam_watchdog.sh. This is Cursor's standalone enrichment path; it does not
-    # touch Claude's .pending-closes.jsonl flow.
     queue_dir = _data_home() / "queue"
     try:
         pq.enqueue_file(

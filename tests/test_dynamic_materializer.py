@@ -62,7 +62,7 @@ def _graph(path: Path) -> Path:
 def test_materializer_publishes_one_opaque_store_per_active_vault(tmp_path):
     root = tmp_path / "scopes"
     registry_path = root / "registry.json"
-    initialized = initialize_registry(
+    initialize_registry(
         registry_path,
         guidance_name="Craft Notes",
         solutions_name="Repair Notes",

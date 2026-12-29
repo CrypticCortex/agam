@@ -373,7 +373,8 @@ def test_apply_obsolete_silently_skips_missing_entity(tmp_path):
 @pytest.mark.parametrize("filename", ["../escape.md", "ABSOLUTE", "sub/file.md", "..\\escape.md", "", None, ["name.md"], "file.txt"])
 def test_memory_destination_rejects_unsafe_names_before_writing(tmp_path, filename):
     directory = tmp_path / "memory"
-    if filename == 'ABSOLUTE': filename = str(tmp_path / 'absolute.md')
+    if filename == "ABSOLUTE":
+        filename = str(tmp_path / "absolute.md")
     with pytest.raises(mod.ApplyError):
         mod._write_memory_file(directory, filename, "feedback", "description", "body")
     assert not directory.exists()

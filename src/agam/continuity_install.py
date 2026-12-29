@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import shlex
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from . import conversations
 from .agents import _copy
+from .hook_config import remove_commands
 
 
 _MARKER = "agam-continuity/conversation_capture.py"
@@ -45,7 +45,7 @@ def _atomic_update(path, data):
     return backup
 
 
-def _without_stale_capture(existing, entries, command):
+def _remove_stale_capture(existing, entries, command):
     """Drop this agent's earlier continuity capture hooks (another interpreter or history
     root) for our events; capture hooks generated for other agents are kept."""
     def generated(text):
@@ -61,26 +61,12 @@ def _without_stale_capture(existing, entries, command):
 
     agent = generated(command)
 
-    def stale(handler):
-        return (isinstance(handler, dict) and isinstance(handler.get("command"), str)
-                and handler["command"] != command and agent is not None and generated(handler["command"]) == agent)
-    result = copy.deepcopy(existing)
-    section = result.get("hooks") if isinstance(result, dict) else None
-    for event in entries if isinstance(section, dict) else ():
-        blocks = section.get(event)
-        if not isinstance(blocks, list):
-            continue
-        kept = []
-        for block in blocks:
-            if stale(block):
-                continue
-            if isinstance(block, dict) and isinstance(block.get("hooks"), list) and any(stale(handler) for handler in block["hooks"]):
-                block["hooks"] = [handler for handler in block["hooks"] if not stale(handler)]
-                if not block["hooks"]:
-                    continue
-            kept.append(block)
-        section[event] = kept
-    return result
+    if agent is not None:
+        remove_commands(
+            existing,
+            lambda old: old != command and generated(old) == agent,
+            events=set(entries),
+        )
 
 
 def _read_settings(path, limit=5 * 1024 * 1024):
@@ -126,11 +112,12 @@ def wire(*, home, agent, history_root):
         edit_tools = "Edit|Write|MultiEdit|NotebookEdit" if agent == "claude" else "apply_patch"
         for event in ("PreToolUse", "PostToolUse"):
             entries[event] = [{"matcher": edit_tools, "hooks": [{"type": "command", "command": command, "timeout": 10}]}]
-    merged = merge_hooks(_without_stale_capture(existing, entries, command), entries)
+    _remove_stale_capture(existing, entries, command)
+    merged = merge_hooks(existing, entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     # Modules first: the new hook script imports them, and a hook may run between the two copies.
     _copy.copy_files(["conversations.py", "continuity.py", "activity.py", "work_memory.py", "history_view.py", "recall_receipts.py"], Path(__file__).parent, hooks_dir, executable=False)
-    _copy.copy_files(["conversation_capture.py"], _copy.hooks_src(), hooks_dir, executable=True)
+    _copy.copy_hooks(["conversation_capture.py"], hooks_dir)
     backup = _atomic_update(configuration, data)
     return {"agent": agent, "configured": True, "restart_required": True,
             "policy": policy["agents"][agent]["profile"], "backup": str(backup) if backup else None,

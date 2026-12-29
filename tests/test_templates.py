@@ -99,13 +99,11 @@ def test_claude_md_template_has_no_emdash() -> None:
 # match NONE of these. The regex is shown on failure but the matched value
 # is intentionally suppressed so a broken test on someone else's fork never
 # echoes their personal data.
-import re as _re
-
 PERSONAL_PATTERNS = (
-    ("email address", _re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("home path",     _re.compile(r"/Users/[a-z][a-z0-9_-]*/")),
-    ("home path",     _re.compile(r"/home/[a-z][a-z0-9_-]*/")),
-    ("phone number",  _re.compile(r"\b\+?\d{1,3}[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}\b")),
+    ("email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("home path",     re.compile(r"/Users/[a-z][a-z0-9_-]*/")),
+    ("home path",     re.compile(r"/home/[a-z][a-z0-9_-]*/")),
+    ("phone number",  re.compile(r"\b\+?\d{1,3}[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}\b")),
 )
 
 
@@ -189,7 +187,9 @@ def test_claude_md_mentions_agam_core() -> None:
     text = CLAUDE_MD_TEMPLATE.read_text(encoding="utf-8")
     for needle in (
         "## Agam Integration",
+        "~/.agam/",
         "~/.claude/agam/",
+        "graph_recall.py",
         "AGAM.md",
         "THISAI.md",
         "MUGAM.md",

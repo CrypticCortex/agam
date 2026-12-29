@@ -110,7 +110,7 @@ def handle(payload, *, agent, root):
                                            role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
             if event == response_event and result["status"] == "ready":
                 try:
-                    recall_receipts.record_citations(root, agent=agent, cwd=cwd, session_id=session, text=body)
+                    recall_receipts.record_citations(root, agent=agent, session_id=session, text=body)
                 except (OSError, TypeError, ValueError, sqlite3.Error):
                     pass
             if result["status"] not in ("ready", "disabled") and not (result["status"] == "denied" and _outside_every_source(policy, cwd)):

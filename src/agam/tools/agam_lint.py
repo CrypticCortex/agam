@@ -338,7 +338,7 @@ def lint_watchdog_health(_db=None):
             pass
 
     if not log_path.exists():
-        print(f"   Log: (not present)")
+        print("   Log: (not present)")
         print(f"   Queue depth: {queue_depth}")
         if queue_depth > 0:
             findings.append(f"   Watchdog log missing but queue has {queue_depth} entries -- is launchd plist loaded?")
@@ -406,7 +406,7 @@ def lint_graph_health(db):
     if avg_rels < 1.0:
         findings.append(f"   Low connectivity: {avg_rels:.2f} avg rels/entity (target: >1.5)")
     if entities > 500 and avg_rels < 1.2:
-        findings.append(f"   Graph growing faster than connections -- consider enrichment pass")
+        findings.append("   Graph growing faster than connections -- consider enrichment pass")
 
     print()
     return findings
@@ -593,7 +593,7 @@ def main():
     if quick:
         print("(quick mode -- 4 audits)\n")
     else:
-        print(f"(full mode -- 10 audits)\n")
+        print("(full mode -- 10 audits)\n")
 
     db = get_db()
 

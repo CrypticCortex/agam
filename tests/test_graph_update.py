@@ -26,38 +26,7 @@ import pytest
 HOOK = pathlib.Path(__file__).resolve().parent.parent / "src" / "agam" / "hooks" / "graph_update.py"
 SCHEMA = pathlib.Path(__file__).resolve().parent.parent / "knowledge" / "graph-schema.sql"
 
-REAL_KG = pathlib.Path(os.path.expanduser("~/.claude/knowledge/graph.db"))
-REAL_AGAM_MD = pathlib.Path(os.path.expanduser("~/.claude/agam/AGAM.md"))
-REAL_NAMES_CACHE = pathlib.Path(os.path.expanduser("~/.claude/knowledge/entity-names.txt"))
-REAL_VAULT_MARKER = pathlib.Path(os.path.expanduser("~/.claude/knowledge/vault-stale.marker"))
-
-
-def _mtime(path):
-    try:
-        st = path.stat()
-        return (st.st_mtime, st.st_size)
-    except FileNotFoundError:
-        return None
-
-
-def _snapshot_real():
-    return {
-        "kg": _mtime(REAL_KG),
-        "agam_md": _mtime(REAL_AGAM_MD),
-        "names_cache": _mtime(REAL_NAMES_CACHE),
-        "vault_marker": _mtime(REAL_VAULT_MARKER),
-    }
-
-
-def _assert_real_untouched(snapshots):
-    assert _mtime(REAL_KG) == snapshots["kg"], "Real graph.db was modified"
-    assert _mtime(REAL_AGAM_MD) == snapshots["agam_md"], "Real AGAM.md was modified"
-    assert _mtime(REAL_NAMES_CACHE) == snapshots["names_cache"], (
-        "Real ~/.claude/knowledge/entity-names.txt was modified"
-    )
-    assert _mtime(REAL_VAULT_MARKER) == snapshots["vault_marker"], (
-        "Real ~/.claude/knowledge/vault-stale.marker was modified"
-    )
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
 def _make_transcript(path: pathlib.Path, *, human_turns: int, text: str = ""):
@@ -75,7 +44,7 @@ def _make_transcript(path: pathlib.Path, *, human_turns: int, text: str = ""):
 
 @pytest.fixture
 def hook_env(tmp_path):
-    """Fresh KG + sessions dir + stub KG tool + missing vault dir + real-file snapshots."""
+    """Fresh KG + sessions dir + stub KG tool + missing vault dir."""
     kg_dir = tmp_path / "knowledge"
     kg_dir.mkdir()
     kg = kg_dir / "graph.db"
@@ -121,7 +90,7 @@ def hook_env(tmp_path):
         "AGAM_HOST_CODING_DIR": "/Users/test/coding",
         "TMPDIR": str(fake_tmp),
     }
-    return env, kg, kg_dir, sessions, _snapshot_real()
+    return env, kg, kg_dir, sessions
 
 
 def _run_hook(env, payload, cwd):
@@ -155,16 +124,14 @@ def test_missing_kg_exits_cleanly(tmp_path):
         "AGAM_VAULT_DIR": str(tmp_path / "no-vault"),
         "TMPDIR": str(fake_tmp),
     }
-    snapshots = _snapshot_real()
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
-    _assert_real_untouched(snapshots)
 
 
 def test_no_transcripts_exits_cleanly(hook_env, tmp_path):
     """Empty sessions dir -> exit 0, no KG writes."""
-    env, kg, _, _, snapshots = hook_env
+    env, kg, _, _ = hook_env
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
@@ -174,12 +141,11 @@ def test_no_transcripts_exits_cleanly(hook_env, tmp_path):
     count = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
     conn.close()
     assert count == 1
-    _assert_real_untouched(snapshots)
 
 
 def test_trivial_transcript_skipped(hook_env, tmp_path):
     """Transcript with <3 human turns -> treated as trivial, no extraction."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
     _make_transcript(sessions / "p" / "t.jsonl", human_turns=2, text="ignored")
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
@@ -187,7 +153,6 @@ def test_trivial_transcript_skipped(hook_env, tmp_path):
     count = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
     conn.close()
     assert count == 1  # no new entities
-    _assert_real_untouched(snapshots)
 
 
 # ---- Extraction semantics ----
@@ -195,7 +160,7 @@ def test_trivial_transcript_skipped(hook_env, tmp_path):
 def test_extracts_project_from_coding_path(hook_env, tmp_path):
     """Transcript mentioning /Users/test/coding/<proj>/ -> new `project` entity
     + `Kalyan -- works-on -- <proj>` relation + last-worked property."""
-    env, kg, kg_dir, sessions, snapshots = hook_env
+    env, kg, kg_dir, sessions = hook_env
     text = "Worked on /Users/test/coding/agam/src/x.py today."
     _make_transcript(sessions / "p" / "t.jsonl", human_turns=5, text=text)
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
@@ -228,12 +193,11 @@ def test_extracts_project_from_coding_path(hook_env, tmp_path):
     # entity-names cache refreshed in kg_dir, NOT in real ~/.claude/knowledge.
     cache = (kg_dir / "entity-names.txt").read_text()
     assert "agam" in cache.splitlines()
-    _assert_real_untouched(snapshots)
 
 
 def test_extracts_npm_package_and_relates_to_project(hook_env, tmp_path):
     """`npm install <pkg>` -> new `package` entity + `<proj> -- uses-package -- <pkg>`."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
     text = (
         "Ran `npm install axios` in /Users/test/coding/agam.\n"
         "Installed it fine."
@@ -255,12 +219,31 @@ def test_extracts_npm_package_and_relates_to_project(hook_env, tmp_path):
     assert rel is not None
     assert rel["relation"] == "uses-package"
     conn.close()
-    _assert_real_untouched(snapshots)
+
+
+def test_normalized_project_keeps_its_properties_and_relations(hook_env, tmp_path):
+    env, kg, _, sessions = hook_env
+    text = "Ran npm install axios in /Users/test/coding/My_App"
+    _make_transcript(sessions / "p" / "t.jsonl", human_turns=5, text=text)
+    result = _run_hook(env, {"session_id": _fresh_sid(), "agent": "claude"}, cwd=str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect(kg) as db:
+        assert db.execute("""
+            SELECT p.value FROM properties p JOIN entities e ON e.id=p.entity_id
+            WHERE p.key='last-worked' AND e.name='my-app'
+        """).fetchone()
+        assert db.execute("""
+            SELECT s.name,t.name FROM relationships r
+            JOIN entities s ON s.id=r.source_id JOIN entities t ON t.id=r.target_id
+            WHERE r.relation='uses-package'
+        """).fetchone() == ("my-app", "axios")
+        for table in ("entities_fts", "entities_fts_v2"):
+            assert db.execute(f"SELECT name FROM {table} WHERE {table} MATCH 'axios'").fetchone() == ("axios",)
 
 
 def test_skips_blacklisted_dir_names(hook_env, tmp_path):
     """`/Users/test/coding/node_modules/...` must NOT become a 'project' entity."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
     text = "Saw /Users/test/coding/node_modules/axios/package.json in the dump."
     _make_transcript(sessions / "p" / "t.jsonl", human_turns=5, text=text)
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
@@ -270,14 +253,13 @@ def test_skips_blacklisted_dir_names(hook_env, tmp_path):
     row = conn.execute("SELECT COUNT(*) FROM entities WHERE name = 'node_modules'").fetchone()
     conn.close()
     assert row[0] == 0
-    _assert_real_untouched(snapshots)
 
 
 # ---- Session dedup + env-var isolation ----
 
 def test_session_dedup_flag_prevents_reruns(hook_env, tmp_path):
     """Second invocation with same session_id -> short-circuit, no new entities."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
     _make_transcript(
         sessions / "p" / "t.jsonl",
         human_turns=5,
@@ -306,13 +288,12 @@ def test_session_dedup_flag_prevents_reruns(hook_env, tmp_path):
     count_b = conn.execute("SELECT COUNT(*) FROM entities WHERE name = 'project-b'").fetchone()[0]
     conn.close()
     assert count_b == 0
-    _assert_real_untouched(snapshots)
 
 
 def test_respects_agam_kg_dir_for_names_cache(hook_env, tmp_path):
     """AGAM_KG_DIR must be where the entity-names cache is written -- not
     the KG's implicit parent."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
 
     alt_dir = tmp_path / "alt-kg-dir"
     alt_dir.mkdir()
@@ -332,13 +313,12 @@ def test_respects_agam_kg_dir_for_names_cache(hook_env, tmp_path):
     # Default parent-of-KG location must NOT have been used.
     default_cache = kg.parent / "entity-names.txt"
     assert not default_cache.exists()
-    _assert_real_untouched(snapshots)
 
 
 def test_missing_kg_tool_does_not_crash(hook_env, tmp_path):
     """If AGAM_KG_TOOL points at a non-existent path, the hook silently
     skips the build-index rebuild step and still exits 0."""
-    env, kg, _, sessions, snapshots = hook_env
+    env, kg, _, sessions = hook_env
     env = {**env, "AGAM_KG_TOOL": str(tmp_path / "definitely-missing.py")}
     _make_transcript(
         sessions / "p" / "t.jsonl",
@@ -353,12 +333,11 @@ def test_missing_kg_tool_does_not_crash(hook_env, tmp_path):
         "SELECT COUNT(*) FROM entities WHERE name = 'beta'"
     ).fetchone()[0] == 1
     conn.close()
-    _assert_real_untouched(snapshots)
 
 
 def test_missing_vault_dir_skips_drift_marker(hook_env, tmp_path):
     """If AGAM_VAULT_DIR doesn't exist, no vault-stale.marker is written."""
-    env, _, kg_dir, sessions, snapshots = hook_env
+    env, _, kg_dir, sessions = hook_env
     _make_transcript(
         sessions / "p" / "t.jsonl",
         human_turns=5,
@@ -367,4 +346,3 @@ def test_missing_vault_dir_skips_drift_marker(hook_env, tmp_path):
     r = _run_hook(env, {"session_id": _fresh_sid()}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert not (kg_dir / "vault-stale.marker").exists()
-    _assert_real_untouched(snapshots)

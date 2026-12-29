@@ -5,25 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 
-@pytest.fixture
-def history(tmp_path):
-    root = tmp_path / "history"
-    root.mkdir()
-    project = tmp_path / "project"
-    project.mkdir()
-    agents = ["claude", "codex", "cursor"]
-    config = {
-        "version": 1,
-        "sources": {"agam": {"root": str(project), "writers": agents}},
-        "profiles": {"shared": {"sources": ["agam"], "readers": agents}},
-        "agents": {agent: {"capture": True, "recall": True, "profile": "shared"} for agent in agents},
-    }
-    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    # load_policy rejects a group-writable policy; do not depend on the host umask.
-    (root / "config.json").chmod(0o644)
-    return root, project, config
-
-
 def capture(history, **changes):
     from agam import conversations
 
@@ -75,7 +56,6 @@ def test_changed_response_replaces_search_result_without_reverting_on_retry(hist
 
 
 def test_disabled_capture_does_not_create_private_storage(history):
-    from agam import conversations
 
     root, _, config = history
     config["agents"]["codex"]["capture"] = False
@@ -106,28 +86,6 @@ def test_source_policy_prevents_cross_project_release(history, tmp_path):
     assert result["status"] == "captured"
     assert conversations.search(root, agent="codex", query="restricted-sentinel") == []
     assert capture(history, cwd=str(tmp_path / "unknown"))["status"] == "denied"
-
-
-@pytest.fixture
-def nested(history, tmp_path):
-    """A broad source shared by claude and codex, with a claude-only source nested inside it."""
-    root, _, config = history
-    projects = tmp_path / "projects"
-    (projects / "private" / "x").mkdir(parents=True)
-    (projects / "other").mkdir()
-    config["sources"] = {
-        "shared": {"root": str(projects), "writers": ["claude", "codex"]},
-        "private": {"root": str(projects / "private"), "writers": ["claude"]},
-    }
-    config["profiles"] = {
-        "team": {"sources": ["shared"], "readers": ["claude", "codex", "cursor"]},
-        "solo": {"sources": ["shared", "private"], "readers": ["claude"]},
-    }
-    config["agents"]["claude"]["profile"] = "solo"
-    config["agents"]["codex"]["profile"] = "team"
-    config["agents"]["cursor"]["profile"] = "team"
-    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    return projects
 
 
 def test_nested_source_without_writer_denies_instead_of_falling_back_to_broader_source(history, nested):
@@ -309,7 +267,6 @@ def test_world_writable_policy_is_rejected(history):
     (history[0] / "config.json").chmod(0o666)
     assert capture(history)["status"] == "disabled"
     assert not (history[0] / "private").exists()
-
 
 
 def test_private_archive_does_not_duplicate_search_index(history):

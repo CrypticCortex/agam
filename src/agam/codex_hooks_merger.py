@@ -23,14 +23,14 @@ an interrupted install cannot truncate the user's hook configuration.
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import shlex
 import stat
-import tempfile
 from pathlib import Path
 from typing import Any
+
+from .hook_config import merge_groups as merge_hooks, remove_commands, write_config
 
 
 _AGAM_HOOKS: tuple[tuple[str, str, str | None], ...] = (
@@ -106,9 +106,7 @@ def _guarded(
         f"{name}={shlex.quote(str(value))}" for name, value in assignments.items()
     )
     if fail_closed:
-        fallback = (
-            "{ printf '%s\\n' agam_scope_guard_unavailable >&2; exit 2; }"
-        )
+        fallback = "{ printf '%s\\n' agam_scope_guard_unavailable >&2; exit 2; }"
         # Keep the shell alive so a hook that starts successfully but crashes
         # still reaches the blocking fallback. ``exec`` would replace the
         # shell and turn the hook's non-zero exit into a silent bypass.
@@ -178,126 +176,6 @@ def _command_points_into_namespace(command: str, hooks_dir: Path) -> bool:
     return False
 
 
-def _prune_owned_hooks(existing: dict[str, Any], hooks_dir: Path) -> dict[str, Any]:
-    """Remove stale Agam-owned handlers while preserving every user handler."""
-    result = copy.deepcopy(existing)
-    section = result.get("hooks")
-    if not isinstance(section, dict):
-        return result
-
-    for event, groups in tuple(section.items()):
-        if not isinstance(groups, list):
-            continue
-        retained_groups: list[Any] = []
-        for group in groups:
-            if not isinstance(group, dict):
-                retained_groups.append(group)
-                continue
-            handlers = group.get("hooks")
-            if not isinstance(handlers, list):
-                retained_groups.append(group)
-                continue
-            retained_handlers = [
-                handler
-                for handler in handlers
-                if not (
-                    isinstance(handler, dict)
-                    and isinstance(handler.get("command"), str)
-                    and _command_points_into_namespace(
-                        handler["command"], hooks_dir
-                    )
-                )
-            ]
-            if retained_handlers:
-                retained_group = copy.deepcopy(group)
-                retained_group["hooks"] = retained_handlers
-                retained_groups.append(retained_group)
-        if retained_groups:
-            section[event] = retained_groups
-        else:
-            del section[event]
-    return result
-
-
-def _group_identities(group: dict[str, Any]) -> list[tuple[str, str]]:
-    """Return ``(matcher, command)`` identities from one nested group."""
-    matcher = group.get("matcher", "")
-    if not isinstance(matcher, str):
-        return []
-    handlers = group.get("hooks")
-    if not isinstance(handlers, list):
-        return []
-    return [
-        (matcher, handler["command"])
-        for handler in handlers
-        if isinstance(handler, dict) and isinstance(handler.get("command"), str)
-    ]
-
-
-def merge_hooks(
-    existing: dict[str, Any],
-    new_hooks: dict[str, list[dict[str, Any]]],
-) -> dict[str, Any]:
-    """Return a deep-copied Codex config with ``new_hooks`` merged into it."""
-    if not isinstance(existing, dict):
-        raise TypeError("existing hooks config must be an object")
-
-    result = copy.deepcopy(existing)
-    section = result.setdefault("hooks", {})
-    if not isinstance(section, dict):
-        raise TypeError("hooks must be an object")
-
-    for event, groups in new_hooks.items():
-        if not isinstance(groups, list):
-            raise TypeError(f"new_hooks[{event!r}] must be a list")
-
-        existing_groups = section.setdefault(event, [])
-        if not isinstance(existing_groups, list):
-            raise TypeError(f"hooks[{event!r}] must be a list")
-
-        identities: set[tuple[str, str]] = set()
-        for group in existing_groups:
-            if isinstance(group, dict):
-                identities.update(_group_identities(group))
-
-        for candidate in groups:
-            if not isinstance(candidate, dict):
-                raise TypeError(f"new_hooks[{event!r}] entries must be objects")
-            group = copy.deepcopy(candidate)
-            handlers = group.get("hooks")
-            if not isinstance(handlers, list):
-                raise TypeError(
-                    f"new_hooks[{event!r}] entries must contain a hooks list"
-                )
-
-            matcher = group.get("matcher", "")
-            if not isinstance(matcher, str):
-                raise TypeError(f"new_hooks[{event!r}] matcher must be a string")
-
-            novel_handlers: list[dict[str, Any]] = []
-            for handler in handlers:
-                if not isinstance(handler, dict):
-                    raise TypeError(
-                        f"new_hooks[{event!r}] handlers must be objects"
-                    )
-                command = handler.get("command")
-                if not isinstance(command, str):
-                    raise TypeError(
-                        f"new_hooks[{event!r}] command handlers need a command"
-                    )
-                identity = (matcher, command)
-                if identity in identities:
-                    continue
-                novel_handlers.append(handler)
-                identities.add(identity)
-
-            if novel_handlers:
-                group["hooks"] = novel_handlers
-                existing_groups.append(group)
-
-    return result
-
-
 def merge_hooks_into_file(
     hooks_path: str | os.PathLike[str],
     hooks_dir: str | os.PathLike[str],
@@ -316,9 +194,11 @@ def merge_hooks_into_file(
 
     existing = _read_existing_hooks(hooks_path)
 
-    pruned = _prune_owned_hooks(existing, hooks_dir)
+    remove_commands(
+        existing, lambda cmd: _command_points_into_namespace(cmd, hooks_dir)
+    )
     merged = merge_hooks(
-        pruned,
+        existing,
         agam_hook_entries(
             hooks_dir,
             scope_root=resolved_scope_root,
@@ -328,22 +208,5 @@ def merge_hooks_into_file(
         ),
     )
 
-    hooks_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".hooks-",
-        suffix=".json.tmp",
-        dir=str(hooks_path.parent),
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(merged, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(tmp_name, hooks_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
-        raise
-
+    write_config(hooks_path, merged)
     return merged

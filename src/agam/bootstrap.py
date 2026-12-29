@@ -1,32 +1,8 @@
-"""Bootstrap pipeline primitives for Agam.
+"""Collect Claude transcripts, extract candidates and reconcile the graph.
 
-This module feeds Claude Code session transcripts (JSONL files under
-``~/.claude/projects/<path-slug>/<session-id>.jsonl``) through an
-extraction + reconciliation pipeline to seed the knowledge graph.
-
-Task 19 primitives (pre-LLM):
-
-- ``scan_transcripts`` -- enumerate candidate JSONL files, filtered by mtime.
-- ``estimate_cost`` -- rough USD estimate for a Haiku extraction + Sonnet
-  reconciliation sweep across N tokens.
-- ``count_tokens_in_file`` -- ~4-chars-per-token heuristic. Intentionally
-  avoids a real tokenizer dependency; we are estimating, not metering.
-
-Task 20 adds the Haiku extraction pass:
-
-- ``_discover_container`` -- find a running claude-code devcontainer.
-- ``_run_claude`` -- shared helper that shells out to
-  ``docker exec <container> claude -p``. Task 21 (Sonnet reconciliation)
-  reuses this same helper -- only the ``model`` arg differs.
-- ``extract_from_transcript`` -- chunk a JSONL transcript, prompt Haiku
-  for entities + relationships, parse the stream-json output.
-- ``extract_all`` -- thread-pool fan-out across many transcripts.
-
-LLM calls reuse whatever auth Claude Code already has (Keychain on
-macOS host, ``~/.claude/.credentials.json`` in a devcontainer, etc.) --
-we do NOT take an Anthropic API key. The actual invocation goes through
-``agam.invoker.resolve_invoker()`` which picks host or container at
-runtime; see that module for the cascade contract.
+The CLI previews token and cost estimates before the first model call.
+run_bootstrap checkpoints completed transcripts and resumes by default.
+Both model passes use the same authenticated host or container Claude CLI.
 """
 
 from __future__ import annotations
@@ -62,7 +38,7 @@ def scan_transcripts(
 
     Missing ``projects_dir`` is handled gracefully: returns an empty list
     and logs a warning to stderr. Zero-byte files are skipped. Validation
-    of JSONL contents is deferred to Task 20 (the extractor).
+    of JSONL contents is deferred to the extractor.
     """
     if not projects_dir.exists() or not projects_dir.is_dir():
         print(
@@ -716,7 +692,7 @@ def _install_sigint_handler(flush_fn: Callable[[], None]):
     """
     previous = signal.getsignal(signal.SIGINT)
 
-    def handler(signum, frame):
+    def handler(_signum, _frame):
         try:
             flush_fn()
         except Exception as exc:  # noqa: BLE001 -- best-effort flush
@@ -734,7 +710,7 @@ def _install_sigint_handler(flush_fn: Callable[[], None]):
 
 def run_bootstrap(
     projects_dir: Path,
-    days: int = 30,
+    days: int | None = 30,
     *,
     model_haiku: str = "haiku",
     model_sonnet: str = "sonnet",

@@ -33,11 +33,11 @@ Event choices reflect three Cursor constraints (see the design doc):
 from __future__ import annotations
 
 import copy
-import json
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
+
+from .hook_config import read_config, write_config
 
 SCHEMA_VERSION = 1
 
@@ -46,8 +46,7 @@ def agam_hook_entries(hooks_dir: Path) -> dict[str, list[dict[str, Any]]]:
     """Canonical Agam hook registration map for Cursor."""
     hooks_dir = Path(hooks_dir)
     return {
-        # Cheap, fire-and-forget: refresh the .cursor/rules/agam.mdc digest and
-        # do a best-effort heuristic graph update with whatever is on disk.
+        # Refresh the workspace digest on each stop.
         "stop": [
             {"command": str(hooks_dir / "cursor_stop.py"), "timeout": 30},
         ],
@@ -95,29 +94,6 @@ def merge_hooks_into_file(
     hooks_path = Path(hooks_path)
     hooks_dir = Path(hooks_dir)
 
-    if hooks_path.exists():
-        raw = hooks_path.read_text(encoding="utf-8").strip()
-        existing = json.loads(raw) if raw else {}
-        if not isinstance(existing, dict):
-            raise TypeError(f"{hooks_path} root must be a JSON object")
-    else:
-        existing = {}
-
-    merged = merge_hooks(existing, agam_hook_entries(hooks_dir))
-
-    hooks_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".hooks-", suffix=".json.tmp", dir=str(hooks_path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(merged, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(tmp_name, hooks_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
-        raise
+    merged = merge_hooks(read_config(hooks_path), agam_hook_entries(hooks_dir))
+    write_config(hooks_path, merged)
     return merged

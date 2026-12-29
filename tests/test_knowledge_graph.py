@@ -52,6 +52,69 @@ def _run(db_path, *args, input_text=None):
 # ---- core CRUD + query ----------------------------------------------------
 
 
+def test_fresh_graph_and_indexes_follow_entity_lifecycle(tmp_path):
+    graph = tmp_path / "fresh.db"
+    for args in (
+        ("entity", "demo", "tool", "oldword"),
+        ("entity", "other", "tool", "otherword"),
+        ("entity", "demo", "tool", "newword"),
+    ):
+        result = _run(graph, *args)
+        assert result.returncode == 0, result.stderr
+
+    def matches(db, table, token):
+        return db.execute(
+            f"SELECT name FROM {table} WHERE {table} MATCH ?", (token,)
+        ).fetchall()
+
+    tables = ("entities_fts", "entities_fts_v2")
+    with sqlite3.connect(graph) as db:
+        assert db.execute("SELECT last_referenced FROM entities LIMIT 1").fetchone() == (None,)
+        for table in tables:
+            assert matches(db, table, "oldword") == []
+            assert matches(db, table, "newword") == [("demo",)]
+
+        assert _run(graph, "merge", "demo", "other").returncode == 0
+        for table in tables:
+            assert matches(db, table, "newword") == []
+            assert matches(db, table, "otherword") == [("other",)]
+
+        assert _run(graph, "delete-entity", "other").returncode == 0
+        for table in tables:
+            assert matches(db, table, "otherword") == []
+
+
+def test_name_cache_stays_beside_a_symlinked_graph(kg_db, tmp_path):
+    link = tmp_path / "link" / "graph.db"
+    link.parent.mkdir()
+    link.symlink_to(kg_db)
+
+    result = _run(link, "entity", "beta-two", "tool", "x")
+
+    assert result.returncode == 0, result.stderr
+    assert "beta-two" in (link.parent / "entity-names.txt").read_text()
+
+
+def test_get_db_accepts_a_graph_created_after_its_check(tmp_path, monkeypatch):
+    from agam.tools import knowledge_graph
+
+    graph = tmp_path / "graph.db"
+
+    def create_first():
+        with sqlite3.connect(graph) as other:
+            other.executescript(SCHEMA.read_text())
+        other.close()
+        return SCHEMA
+
+    monkeypatch.setattr(knowledge_graph, "schema_path", create_first)
+    db = knowledge_graph.get_db(graph)
+    try:
+        assert db.execute("SELECT COUNT(*) FROM entities").fetchone() == (0,)
+        assert not db.in_transaction
+    finally:
+        db.close()
+
+
 def test_entity_add_then_query(kg_db):
     r = _run(kg_db, "entity", "voice-fnol-poc", "project", "Voice-driven claim intake")
     assert r.returncode == 0, r.stderr
@@ -68,6 +131,24 @@ def test_relate_then_traverse(kg_db):
     r = _run(kg_db, "traverse", "a", "2")
     assert r.returncode == 0
     assert "b" in r.stdout.lower()
+
+
+def test_traverse_and_dot_keep_directed_edges_and_limit_depth(kg_db):
+    for name in ("a", "b", "c", "d"):
+        assert _run(kg_db, "entity", name, "concept", name).returncode == 0
+    for source, target in (("a", "b"), ("b", "c"), ("c", "d")):
+        assert _run(kg_db, "relate", source, "links", target, "0.5").returncode == 0
+
+    walk = _run(kg_db, "traverse", "b", "1")
+    assert walk.returncode == 0, walk.stderr
+    assert walk.stdout.count("--[links]-->") == 3
+    assert "a --[links]--> b [0.5]" in walk.stdout
+    assert "Nodes visited: 3, Edges: 3" in walk.stdout
+    ego = _run(kg_db, "dot", "b")
+    assert ego.returncode == 0, ego.stderr
+    assert "a -->|links| b" in ego.stdout and "b -->|links| c" in ego.stdout
+    assert ego.stdout.count("b[b]") == 1 and "d[d]" not in ego.stdout
+    assert "c -->|links| d" in _run(kg_db, "dot").stdout
 
 
 def test_search_fts(kg_db):

@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import TypeVar
 
 
 _VAULT_ID_RE = re.compile(r"vault_[0-9a-f]{24}")
@@ -198,14 +198,17 @@ def _read_regular(path: Path) -> bytes:
         raise RegistryError("registry_unavailable") from None
     finally:
         os.close(descriptor)
-    identity = lambda item: (
-        item.st_dev,
-        item.st_ino,
-        item.st_mode,
-        item.st_size,
-        item.st_mtime_ns,
-        item.st_ctime_ns,
-    )
+
+    def identity(item: os.stat_result):
+        return (
+            item.st_dev,
+            item.st_ino,
+            item.st_mode,
+            item.st_size,
+            item.st_mtime_ns,
+            item.st_ctime_ns,
+        )
+
     if identity(opened) != identity(closed):
         raise RegistryError("registry_changed")
     return b"".join(chunks)

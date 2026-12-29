@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -193,9 +194,11 @@ def test_denies_mcp_relative_path_using_tool_input_workdir(roots):
 
 
 def test_denies_named_user_tilde_alias_without_opening_it():
-    home = Path.home()
+    # ~username uses the OS account database even when HOME is a temp directory.
+    account = pwd.getpwuid(os.getuid())
+    home = Path(account.pw_dir)
     restricted = home / ".synthetic-scope-guard" / "vault_222222222222222222222222"
-    username = home.name
+    username = account.pw_name
     payload = _bash(
         f"cat ~{username}/.synthetic-scope-guard/vault_222222222222222222222222/graph.db",
         cwd=home,

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from tests.test_conversations import history, capture, nested
+from tests.test_conversations import capture
 
 
 def context(history, **changes):

@@ -14,6 +14,13 @@ import re
 import tempfile
 from datetime import date
 
+if __package__:
+    from .knowledge_graph import normalize_name, observe_entity
+else:
+    # Standalone scripts are installed together in the agent's tools directory.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from knowledge_graph import normalize_name, observe_entity
+
 
 AGAM_HOME = pathlib.Path(
     os.environ.get("AGAM_HOME", os.path.expanduser("~/.claude/agam"))
@@ -92,8 +99,6 @@ def _append_thisai_project(thisai_text: str, project_name: str, note: str, today
 
 
 def _append_lesson(agam_text: str, lesson_body: str) -> str:
-    if "## What I've Learned" not in agam_text:
-        raise ApplyError("AGAM.md missing '## What I've Learned' section")
     # Append under the last existing lesson subsection if present,
     # otherwise directly under "## What I've Learned".
     subsection_re = re.compile(r"^### [^\n]*Lessons[^\n]*\n(.*?)(?=^### |^## |\Z)", re.MULTILINE | re.DOTALL)
@@ -104,15 +109,10 @@ def _append_lesson(agam_text: str, lesson_body: str) -> str:
         before = agam_text[: m.end()].rstrip("\n")
         after = agam_text[m.end():]
         return before + "\n\n" + insertion + after
-    # No subsection: append after "## What I've Learned" header block
-    idx = agam_text.index("## What I've Learned")
-    # insert at the end of the file
     return agam_text.rstrip("\n") + "\n\n" + insertion
 
 
 def _append_insight_or_correction(agam_text: str, body: str) -> str:
-    if "## What I've Learned" not in agam_text:
-        raise ApplyError("AGAM.md missing '## What I've Learned' section")
     return agam_text.rstrip("\n") + "\n\n" + body.strip() + "\n"
 
 
@@ -167,15 +167,7 @@ def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "") -> bool:
     import sqlite3
     from datetime import datetime, timezone
 
-    # Entities are written through normalize_name (PascalCase -> kebab-case),
-    # so any input form (Camel, snake, kebab) must be normalized before lookup.
-    # We re-implement the normalization inline to avoid a hard dep from this
-    # PEP 723 script on the agam.tools.knowledge_graph module.
-    s = re.sub(r"([a-z])([A-Z])", r"\1-\2", name)
-    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", s)
-    s = s.replace("_", "-").lower()
-    normalized = re.sub(r"-+", "-", s).strip("-")
-
+    normalized = normalize_name(name)
     conn = sqlite3.connect(str(kg_path), timeout=5)
     try:
         row = conn.execute(
@@ -208,11 +200,7 @@ def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "") -> bool:
 
 def _normalize_name(name: str) -> str:
     """Slugify a lesson title into a stable kebab-case entity name."""
-    s = re.sub(r"([a-z])([A-Z])", r"\1-\2", name)
-    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", s)
-    s = s.replace("_", "-").lower()
-    s = re.sub(r"[^a-z0-9-]", "-", s)
-    return re.sub(r"-+", "-", s).strip("-")[:60]
+    return re.sub(r"[^a-z0-9]+", "-", normalize_name(name)).strip("-")[:60]
 
 
 def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
@@ -241,49 +229,7 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                 continue
             severity = (item.get("severity") or "medium").strip()
             try:
-                row = conn.execute("SELECT id,name,type,description FROM entities WHERE name=?", (name,)).fetchone()
-                if row:
-                    eid = row[0]
-                    conn.execute(
-                        "UPDATE entities SET description=?, updated=? WHERE id=?",
-                        (body[:500], today, eid),
-                    )
-                else:
-                    try:
-                        cur = conn.execute(
-                            "INSERT INTO entities (name, type, description, created, updated) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (name, etype, body[:500], today, today),
-                        )
-                        eid = cur.lastrowid
-                    except sqlite3.IntegrityError:
-                        # A concurrent enrichment run inserted this name between
-                        # our SELECT and INSERT. Re-fetch and treat as an update
-                        # so the provenance/severity properties below still land
-                        # (mirrors graph_update.ensure_entity).
-                        row = conn.execute(
-                            "SELECT id,name,type,description FROM entities WHERE name=?", (name,)
-                        ).fetchone()
-                        if not row:
-                            continue
-                        eid = row[0]
-                        conn.execute(
-                            "UPDATE entities SET description=?, updated=? WHERE id=?",
-                            (body[:500], today, eid),
-                        )
-                for index in ("entities_fts", "entities_fts_v2"):
-                    try:
-                        if row is not None:
-                            conn.execute(f"INSERT INTO {index}({index},rowid,name,type,description) VALUES('delete',?,?,?,?)", tuple(row))
-                        conn.execute(
-                            f"INSERT INTO {index}(rowid,name,type,description) SELECT id,name,type,description FROM entities WHERE id=?",
-                            (eid,),
-                        )
-                    except sqlite3.Error:
-                        try:
-                            conn.execute(f"INSERT INTO {index}({index}) VALUES('rebuild')")
-                        except sqlite3.Error:
-                            pass
+                eid = observe_entity(conn, name, etype, body[:500], today)
                 for k, v in (("source-agent", agent), ("severity", severity)):
                     if v and v != "unknown":
                         conn.execute(
@@ -311,42 +257,41 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                "corrections": 0, "insights": 0, "obsoleted": 0}
     suvadu_lines: list[str] = []
 
-    needs_agam = bool(proposals.get("lesson") or proposals.get("insight") or proposals.get("correction"))
+    learning_types = {
+        "lesson": _append_lesson,
+        "insight": _append_insight_or_correction,
+        "correction": _append_insight_or_correction,
+    }
+    needs_agam = any(proposals.get(kind) for kind in learning_types)
     needs_thisai = bool(proposals.get("thisai_projects") or proposals.get("thisai_goals"))
 
     if needs_agam:
-        agam_text_pre = agam_md.read_text()
-        if "## What I've Learned" not in agam_text_pre:
+        agam_text = agam_md.read_text()
+        if "## What I've Learned" not in agam_text:
             raise ApplyError("AGAM.md missing '## What I've Learned' section")
 
     touched: list[pathlib.Path] = []
-    if needs_thisai:
-        _backup(thisai_md); touched.append(thisai_md)
-    if needs_agam:
-        _backup(agam_md); touched.append(agam_md)
+    for needed, path in ((needs_thisai, thisai_md), (needs_agam, agam_md)):
+        if needed:
+            _backup(path)
+            touched.append(path)
 
     errors = []
     try:
         if needs_thisai:
             text = thisai_md.read_text()
-            for p in proposals.get("thisai_projects", []):
-                try:
-                    before = text
-                    text = _append_thisai_project(text, p["name"], p["note"], today)
-                    if text != before:
-                        applied["projects"] += 1
-                        suvadu_lines.append(f"{today} | THISAI.md | {p['name']} -- {p['note']}")
-                except ApplyError as e:
-                    errors.append(f"thisai_project '{p.get('name')}': {e}")
-            for g in proposals.get("thisai_goals", []):
-                try:
-                    before = text
-                    text = _append_thisai_project(text, g["name"], g["note"], today)
-                    if text != before:
-                        applied["goals"] += 1
-                        suvadu_lines.append(f"{today} | THISAI.md | {g['name']} -- {g['note']}")
-                except ApplyError as e:
-                    errors.append(f"thisai_goal '{g.get('name')}': {e}")
+            for kind in ("project", "goal"):
+                for item in proposals.get(f"thisai_{kind}s", []):
+                    name, note = item["name"], item["note"]
+                    try:
+                        updated = _append_thisai_project(text, name, note, today)
+                    except ApplyError as error:
+                        errors.append(f"thisai_{kind} '{name}': {error}")
+                        continue
+                    if text != updated:
+                        text = updated
+                        applied[f"{kind}s"] += 1
+                        suvadu_lines.append(f"{today} | THISAI.md | {name} -- {note}")
             thisai_md.write_text(text)
 
         for m in proposals.get("memory", []):
@@ -358,39 +303,16 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                 errors.append(f"memory '{m.get('filename')}': {e}")
 
         if needs_agam:
-            text = agam_md.read_text()
-            for l in proposals.get("lesson", []):
-                try:
-                    text = _append_lesson(text, l["body"].rstrip() + _agent_suffix())
-                    applied["lessons"] += 1
-                    suvadu_lines.append(f"{today} | AGAM.md | Added lesson: {l.get('title', '')}{_agent_tag()}")
-                except ApplyError as e:
-                    errors.append(f"lesson '{l.get('title')}': {e}")
-            for ins in proposals.get("insight", []):
-                try:
-                    text = _append_insight_or_correction(text, ins["body"].rstrip() + _agent_suffix())
-                    applied["insights"] += 1
-                    suvadu_lines.append(f"{today} | AGAM.md | Added insight: {ins.get('title', '')}{_agent_tag()}")
-                except ApplyError as e:
-                    errors.append(f"insight '{ins.get('title')}': {e}")
-            for c in proposals.get("correction", []):
-                try:
-                    text = _append_insight_or_correction(text, c["body"].rstrip() + _agent_suffix())
-                    applied["corrections"] += 1
-                    suvadu_lines.append(f"{today} | AGAM.md | Added correction: {c.get('title', '')}{_agent_tag()}")
-                except ApplyError as e:
-                    errors.append(f"correction '{c.get('title')}': {e}")
-            agam_md.write_text(text)
+            for kind, append in learning_types.items():
+                for item in proposals.get(kind, []):
+                    agam_text = append(agam_text, item["body"].rstrip() + _agent_suffix())
+                    applied[f"{kind}s"] += 1
+                    suvadu_lines.append(
+                        f"{today} | AGAM.md | Added {kind}: {item.get('title', '')}{_agent_tag()}"
+                    )
+            agam_md.write_text(agam_text)
 
-            # Mirror lessons/insights/corrections into the shared graph as
-            # entities so the OTHER agent's recall/digest surfaces them. This is
-            # the symbiosis link: an AGAM.md file is agent-local, but a graph
-            # entity is shared. Tagged source-agent; best-effort.
-            #
-            # IMPORTANT: only write when a KG path is EXPLICITLY provided (arg or
-            # AGAM_KG_PATH env). No filesystem default -- a default would make
-            # unit tests that call apply_proposals() without a kg_path silently
-            # write into the real graph.
+            # Mirror only when the caller or worker explicitly supplied a graph.
             _env_kg = os.environ.get("AGAM_KG_PATH")
             lesson_kg = kg_path or (pathlib.Path(_env_kg) if _env_kg else None)
             if lesson_kg is not None and lesson_kg.exists():
@@ -402,10 +324,9 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                 if _conn is not None:
                     # One connection for all three categories instead of three.
                     try:
-                        for key, etype in (("lesson", "lesson"), ("insight", "insight"),
-                                           ("correction", "correction")):
+                        for kind in learning_types:
                             _write_lesson_entities(
-                                lesson_kg, proposals.get(key, []), etype,
+                                lesson_kg, proposals.get(kind, []), kind,
                                 SOURCE_AGENT, today, conn=_conn,
                             )
                         _conn.commit()

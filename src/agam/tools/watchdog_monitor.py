@@ -305,9 +305,7 @@ def cmd_status(interactive: bool = True) -> int:
         ev = e.get("event", "?")
         sid = e.get("session_id", "")
         extra = ""
-        if ev in ("work-log-done", "agam-sync-done"):
-            extra = f" rc={e.get('rc', '?')}"
-        elif ev == "failed":
+        if ev in ("work-log-done", "agam-sync-done", "failed"):
             extra = f" rc={e.get('rc', '?')}"
         elif ev == "partial":
             extra = f" wl={e.get('work_log_ok')} sync={e.get('sync_ok')}"
@@ -422,7 +420,7 @@ def cmd_sync(idx: int, rows: list[dict] | None = None) -> int:
         start_new_session=True,
     )
     if r.returncode == 0:
-        print(f"sync ok. marking session processed.")
+        print("sync ok. marking session processed.")
         _record_processed(entry)
     else:
         print(f"sync rc={r.returncode}. session NOT marked processed (will retry).")
@@ -460,7 +458,6 @@ def _install_stop_handlers() -> None:
 def _sync_all_loop(*, include_done: bool) -> int:
     """The actual drain loop. Called both from foreground and detached child.
     Handles SIGTERM/SIGINT gracefully via _stop_requested flag."""
-    global _stop_requested
     _install_stop_handlers()
 
     rows = _collect_queue_rows()
@@ -574,11 +571,11 @@ def _spawn_detached(include_done: bool) -> int:
         close_fds=True,
     )
     SYNC_ALL_PID.write_text(f"{child.pid}\n")
-    print(f"Detached sync --all running in background.")
+    print("Detached sync --all running in background.")
     print(f"  pid:  {child.pid}")
     print(f"  log:  {SYNC_ALL_LOG}   (tail -f to watch)")
     print(f"  stop: kill {child.pid}   (graceful; waits for current row)")
-    print(f"You can close this terminal. You'll get a macOS notification when done.")
+    print("You can close this terminal. You'll get a macOS notification when done.")
     return 0
 
 

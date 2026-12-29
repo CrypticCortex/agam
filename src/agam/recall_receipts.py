@@ -62,7 +62,7 @@ def record(root, policy, agent, project, session, turn, events):
                        ((scope, session_key, turn_key, event) for event in events))
 
 
-def feedback(root, *, agent, cwd, session_id, event_ids, outcome):
+def feedback(root, *, agent, session_id, event_ids, outcome):
     """An explicit citation or rating applies only to the most recent matching receipt."""
     if outcome not in ("used", "ignored") or not session_id or not event_ids:
         return {"status": "invalid"}
@@ -93,12 +93,12 @@ def feedback(root, *, agent, cwd, session_id, event_ids, outcome):
         return {"status": "recorded" if db.total_changes else "no_receipt"}
 
 
-def record_citations(root, *, agent, cwd, session_id, text):
+def record_citations(root, *, agent, session_id, text):
     if not isinstance(text, str):
         return
     ids = set(_CITATION.findall(text[:65536]))
     if ids:
-        feedback(root, agent=agent, cwd=cwd, session_id=session_id, event_ids=ids, outcome="used")
+        feedback(root, agent=agent, session_id=session_id, event_ids=ids, outcome="used")
 
 
 def metrics(root, *, agent, cwd):

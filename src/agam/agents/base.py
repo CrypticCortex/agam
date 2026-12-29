@@ -15,47 +15,37 @@ from pathlib import Path
 
 
 class AgentTarget(ABC):
-    name: str = "abstract"
+    name: str
+    config_file = "hooks.json"
+    binaries: tuple[str, ...] = ()
 
-    @abstractmethod
+    def hook_config_path(self, home: Path) -> Path:
+        return home / f".{self.name}" / self.config_file
+
+    def _evidence(self, home: Path) -> str | None:
+        directory = self.hook_config_path(home).parent
+        if directory.exists():
+            return f"{directory} exists"
+        for binary in self.binaries or (self.name,):
+            if path := shutil.which(binary):
+                return f"{path} on PATH"
+        return None
+
     def is_present(self, home: Path) -> bool:
-        """True if this agent appears installed for the given home."""
+        return self._evidence(home) is not None
 
-    @abstractmethod
     def detect_evidence(self, home: Path) -> str:
-        """Human-readable reason this agent was detected (for the wizard)."""
+        return self._evidence(home) or "not detected"
 
     @abstractmethod
     def install(self, home: Path) -> None:
-        """Install agam's per-agent wiring into this agent's config tree."""
-
-    @abstractmethod
-    def hook_config_path(self, home: Path) -> Path:
-        """Path to the agent's hook-registration file."""
-
-
-def _on_path(*binaries: str) -> str | None:
-    for b in binaries:
-        found = shutil.which(b)
-        if found:
-            return found
-    return None
+        """Install Agam's wiring into this agent's config tree."""
 
 
 def detect_agents(home: Path) -> list[AgentTarget]:
-    """Return the AgentTargets that appear present on this machine.
-
-    An agent counts as present if its config dir exists OR its CLI is on PATH.
-    Ordered Claude-first (the historical default), then Cursor and Codex.
-    """
-    # Imported here to avoid a circular import at module load.
-    from .claude import ClaudeAgent
-    from .codex import CodexAgent
-    from .cursor import CursorAgent
+    """Suggest installed targets in the same order as the CLI."""
+    from . import TARGETS
 
     home = Path(home)
-    present: list[AgentTarget] = []
-    for agent in (ClaudeAgent(), CursorAgent(), CodexAgent()):
-        if agent.is_present(home):
-            present.append(agent)
-    return present
+    agents = (target() for target in TARGETS.values())
+    return [agent for agent in agents if agent.is_present(home)]

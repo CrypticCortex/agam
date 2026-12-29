@@ -2,20 +2,18 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Runs inside the `coding` devcontainer via docker exec.
+"""Process one session on the host or in the configured container.
 Reads one queue entry (JSON) from stdin. Drives graph-update, work-log (haiku),
 agam-sync (sonnet), apply-proposals, and agam-lint in sequence.
 
 Emits a single JSON row per event to $AGAM_HOME/.watchdog-log.
 
 Environment variables:
-    AGAM_HOME           Sidecar state dir (default: ~/.claude/agam).
+    AGAM_HOME           Sidecar state dir (default: AGAM_DATA_HOME or ~/.agam).
                         Holds .watchdog-log, .processed-sessions.jsonl,
                         .work-log-written.jsonl.
     AGAM_PROMPTS_DIR    Directory holding work-log.txt and agam-sync.txt
                         prompt templates. Default: $AGAM_HOME/prompts.
-                        KEY REFACTOR: prompts live alongside Agam identity
-                        files rather than inside a skills/ tree.
     AGAM_WORK_LOG       Work log markdown file (default: ~/.claude/work-log.md).
     AGAM_HOOKS_DIR      Dir holding graph_update.py sibling hook.
                         Default: directory of this script.
@@ -603,7 +601,7 @@ After completing analysis, write a JSON file to {proposals_path} with this exact
 
 ```json
 {
-  "signals": ["SHIPPED" | "BUILT" | "DECIDED" | ...],
+  "signals": ["BUILT"],
   "thisai_projects": [{"name": "Project Name", "note": "progress note"}],
   "thisai_goals": [{"name": "Goal Name", "note": "progress note"}],
   "memory": [{"filename": "x.md", "type": "user|feedback|project|reference", "description": "hook", "content": "body"}],
@@ -614,47 +612,8 @@ After completing analysis, write a JSON file to {proposals_path} with this exact
 }
 ```
 
-Include only keys with actual content. Omit empty arrays. Write the JSON file and then exit.
-
-The ``obsolete`` key marks entities whose underlying fact is no longer true
-(bug fixed, decision reversed, project removed). High bar: only emit when the
-transcript shows the change explicitly. The graph_recall hook will skip
-obsoleted entities so the model stops reasoning about stale state.
-"""
-
-
-def _codex_work_log_override() -> str:
-    """Instructions that route Codex output through stdout, not tool writes."""
-    return f"""
-
-## Codex structured-output override
-
-This watchdog invocation is read-only and supplies a JSON output schema.
-Do not write OUTPUT_PATH and do not try to edit any file. This override
-supersedes the earlier Step E file-write requirement. Return one JSON object
-with a single `body` field. Its value must be either `SKIP` or the journal body
-text that the watchdog should append mechanically.
-
-For this installation, the work log to read for style is:
-{WORK_LOG_PATH}
-"""
-
-
-def _codex_proposals_override() -> str:
-    """Instructions that route Codex proposals through structured stdout."""
-    return f"""
-
-## Codex structured-output override
-
-This watchdog invocation is read-only and supplies a JSON output schema.
-Do not write any file. Return the proposals as the final JSON object instead
-of the prose `AGAM SYNC PROPOSALS` envelope described above. Include every
-schema key; use an empty array when there is no proposal for that key.
-
-For this installation, use these actual read-only paths instead of any legacy
-`~/.claude/agam` paths mentioned above:
-- identity directory: {AGAM_HOME}
-- work log: {WORK_LOG_PATH}
+Use one of the listed options for each type or severity. Omit empty arrays.
+If there are no proposals, write {}. Only write the requested JSON file.
 """
 
 
@@ -726,11 +685,17 @@ def main() -> int:
         SESSION_SIGNALS="AUTO",
         DATE=today,
         TIME=now,
-        OUTPUT_PATH=str(wlog_out),
+        OUTPUT_PATH="read-only" if is_codex else str(wlog_out),
+        WORK_LOG_PATH=WORK_LOG_PATH,
         SINCE_ISO=since_iso,
     )
     if is_codex:
-        wlog_prompt += _codex_work_log_override()
+        wlog_prompt += "\nDo not write files. Return JSON with the entry or SKIP in the body field."
+    else:
+        wlog_prompt += (
+            "\nAlways write OUTPUT_PATH, exactly once. Write only the entry, or the "
+            "single word SKIP with no punctuation or explanation."
+        )
     work_log_ok = False
     try:
         r = run_claude(
@@ -798,14 +763,18 @@ def main() -> int:
     sync_prompt = fill(
         PROMPTS / "agam-sync.txt",
         JSONL_PATH=sliced_path,
+        AGAM_HOME=AGAM_HOME,
+        WORK_LOG_PATH=WORK_LOG_PATH,
         SESSION_SIGNALS="AUTO",
         CONTEXT_SUMMARY="(watchdog: derive context from transcript)",
     )
     if is_codex:
-        sync_prompt += _codex_proposals_override()
+        sync_prompt += (
+            "\nDo not write files. Return JSON with every schema key. "
+            "Use empty arrays for keys without proposals."
+        )
     else:
-        schema_block = JSON_SCHEMA_HINT.replace("{proposals_path}", str(proposals_path))
-        sync_prompt += schema_block
+        sync_prompt += JSON_SCHEMA_HINT.replace("{proposals_path}", str(proposals_path))
     sync_ok = False
     try:
         r = run_claude(

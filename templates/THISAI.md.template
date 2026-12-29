@@ -1,5 +1,5 @@
 # THISAI -- Direction
-<!-- Thisai (Tamil) means direction, bearing, compass point. This file holds where you are heading right now: active goals, projects in motion, what is stalled, what shipped, what was abandoned. -->
+<!-- Thisai means direction. Use stable goal and project headings so updates can find them. -->
 
 Last updated: YYYY-MM-DD
 
@@ -12,7 +12,7 @@ Last updated: YYYY-MM-DD
 
 
 ## Other Active Projects (no explicit goal)
-<!-- Projects you are working on that do not ladder up to a named goal. One subsection per project. -->
+<!-- Give each independent project its own subsection. Use the name you use in sessions. -->
 
 ### Project Name
 <!-- One paragraph: what it is, why it exists, current state. -->

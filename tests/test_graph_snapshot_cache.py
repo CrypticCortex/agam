@@ -4,19 +4,14 @@ import os
 import pytest
 
 from agam.hooks import graph_recall
-from tests import test_graph_recall as graph_tests
-from tests.test_graph_recall import _select_guidance_store_for_module
-
-
-@pytest.fixture
-def kg_env(tmp_path, monkeypatch):
-    monkeypatch.setattr(graph_tests, "REAL_KG", tmp_path / "synthetic-legacy.db")
-    monkeypatch.setattr(graph_tests, "REAL_AGAM_MD", tmp_path / "synthetic-identity.md")
-    return graph_tests.kg_env.__wrapped__(tmp_path)
+from tests.test_graph_recall import (
+    _select_guidance_store_for_module,
+    scoped_graph_env as scoped_graph_env,
+)
 
 
 def test_verified_snapshot_is_read_once_within_one_invocation(kg_env, monkeypatch):
-    env, _, _, _ = kg_env
+    env, _, _ = kg_env
     _, store = _select_guidance_store_for_module(env, monkeypatch)
     monkeypatch.setattr(graph_recall, "_VERIFIED_BYTES", {})
     read = os.read

@@ -21,18 +21,7 @@ import pytest
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent.parent / "src" / "agam" / "tools"
 MONITOR_TOOL = TOOLS_DIR / "watchdog_monitor.py"
 
-REAL_AGAM_MD = pathlib.Path.home() / ".claude" / "agam" / "AGAM.md"
-REAL_KG = pathlib.Path.home() / ".claude" / "knowledge" / "graph.db"
-REAL_WORK_LOG = pathlib.Path.home() / ".claude" / "work-log.md"
-
-
-def _mtimes():
-    """Snapshot mtimes of real user files that must NOT be touched."""
-    out = {}
-    for p in (REAL_AGAM_MD, REAL_KG, REAL_WORK_LOG):
-        if p.exists():
-            out[p] = p.stat().st_mtime
-    return out
+pytestmark = pytest.mark.usefixtures("guard_claude_files")
 
 
 def _write_fake_docker(bin_dir: pathlib.Path, ps_stdout: str = "", rc: int = 0):
@@ -113,9 +102,7 @@ def test_status_shows_container_and_queue_counts(monitor_env):
     count, and the last-10 watchdog.log lines -- without breaking existing
     sections."""
     env, home, _bin = monitor_env
-    before = _mtimes()
     r = _run(env, "status", cwd=str(home))
-    after = _mtimes()
     assert r.returncode == 0, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     # Existing sections still present
@@ -134,7 +121,6 @@ def test_status_shows_container_and_queue_counts(monitor_env):
     assert "line-3" in r.stdout
     assert "line-2" not in r.stdout  # earliest two must be trimmed
     # Real user files untouched
-    assert before == after, "Real ~/.claude files were modified!"
 
 
 def test_status_container_name_override(monitor_env):
@@ -185,14 +171,11 @@ def test_status_missing_queue_dirs_reports_zero(tmp_path):
         "AGAM_HOME": str(home),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
     }
-    before = _mtimes()
     r = _run(env, "status", cwd=str(home))
-    after = _mtimes()
     assert r.returncode == 0, r.stderr
     assert "queue dir    : 0 files" in r.stdout
     assert "error queue  : 0 files" in r.stdout
     assert "(no log at" in r.stdout
-    assert before == after, "Real ~/.claude files were modified!"
 
 
 def test_queue_subcommand_empty(monitor_env):
@@ -253,7 +236,7 @@ def test_status_does_not_touch_real_agam_dir(monitor_env):
     """Regression: confirm no write under ~/.claude/agam when AGAM_HOME is
     redirected to tmpdir."""
     env, home, _bin = monitor_env
-    real_agam_dir = REAL_AGAM_MD.parent
+    real_agam_dir = pathlib.Path.home() / ".claude" / "agam"
     before = {}
     if real_agam_dir.exists():
         for p in real_agam_dir.rglob("*"):

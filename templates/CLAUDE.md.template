@@ -1,14 +1,17 @@
 ## Agam Integration
 
-This machine runs Agam: a knowledge-graph-powered identity and context injection layer.
+The shared data home is `~/.agam/`. Legacy installations may still use
+`~/.claude/agam/` for their identity files.
 
-**Identity files** at `~/.claude/agam/`:
-- AGAM.md -- core identity, operating principles, lessons
-- THISAI.md -- current direction, projects, goals
-- MUGAM.md -- public face, how you present to others
+- `AGAM.md` holds preferences, working principles and lessons.
+- `THISAI.md` tracks goals and active projects.
+- `MUGAM.md` describes the user's public introduction.
 
-**Knowledge graph** at `~/.agam/knowledge/graph.db` -- entities + relationships queryable via `agam kg`. Use for connections/patterns, not flat lookups.
+The graph-recall hook (`graph_recall.py`) adds relevant context on prompt
+submission. Treat recalled facts as evidence and verify them against current
+files before relying on them. Use `agam kg query NAME` in an operator shell
+to inspect the shared graph at `~/.agam/knowledge/graph.db`.
 
-**Auto-injection:** A UserPromptSubmit hook (`graph-recall`) matches entities in your message and injects their context. When you see a "DIRECTIVE:" or "KG:" header in system-reminders, use that data first before searching.
-
-**Session end:** A Stop hook enqueues sessions for background processing by `agam-watchdog`. Work-log and Agam files stay in sync without blocking.
+On Stop, Claude updates the graph and queues qualifying work for the
+agam-watchdog worker. The worker can update the journal and identity files.
+Conversation capture requires separate `agam history wire` configuration.

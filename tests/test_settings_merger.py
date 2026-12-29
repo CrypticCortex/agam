@@ -125,6 +125,16 @@ def test_dedup_on_nested_inner_command_shape():
     assert len(result["hooks"]["UserPromptSubmit"]) == 1
 
 
+def test_dedup_within_one_group_preserves_first_handler():
+    commands = [{"command": "a", "timeout": 2}, {"command": "a"}, {"command": "b"}]
+    result = merge_hooks({}, {"Stop": [{"hooks": commands}]})
+    assert result["hooks"]["Stop"][0]["hooks"] == [
+        {"command": "a", "type": "command", "timeout": 2},
+        {"command": "b", "type": "command"},
+    ]
+    assert all("type" not in handler for handler in commands)
+
+
 def test_matcher_aware_dedup_different_matcher_is_different_hook():
     # Same command, different matcher -> treat as distinct. Claude Code
     # runs a matcher="Bash" hook only on Bash tools and a matcher="" hook
@@ -370,6 +380,15 @@ def test_merge_hooks_into_settings_preserves_user_hooks(tmp_path: Path):
     assert "~/.claude/hooks/user-custom.py" in stop_cmds
     assert any("graph_update.py" in c for c in stop_cmds)
     assert any("session_close.py" in c for c in stop_cmds)
+
+
+def test_invalid_env_prevents_partial_hook_install(tmp_path: Path):
+    settings = tmp_path / "settings.json"
+    raw = '{"env":"invalid"}'
+    settings.write_text(raw)
+    with pytest.raises(TypeError, match="env"):
+        merge_hooks_into_settings(settings, tmp_path / "hooks", env={"AGAM_HOME": "test"})
+    assert settings.read_text() == raw
 
 
 def test_atomic_write_preserves_original_on_failure(tmp_path: Path):

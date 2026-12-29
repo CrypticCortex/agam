@@ -1,298 +1,89 @@
-"""Tests for the ``agam`` CLI entry point.
-
-Every test monkeypatches away the real installer / bootstrap / subprocess
-work. The CLI's job is argparse wiring, YAML loading, and a confirm prompt;
-none of the heavy lifting below it should ever run in these tests.
-"""
+"""Agam CLI tests with isolated installations and synthetic model responses."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
+import sqlite3
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
-
-# ---------------------------------------------------------------------------
-# Tiny mock result so CLI can read .paths / .backup without crashing
-# ---------------------------------------------------------------------------
+from agam import cli, installer
+from agam.installer import Answers, MultiInstallResult
 
 
-@dataclass
-class _MockPaths:
-    agam: Path = Path("/tmp/agam")
-    hooks: Path = Path("/tmp/hooks")
-    tools: Path = Path("/tmp/tools")
-    knowledge: Path = Path("/tmp/knowledge")
-    launch_agents: Path = Path("/tmp/LaunchAgents")
+def _answers(home, container="none"):
+    return Answers("Alice", "test", str(home), "linux", container, False)
 
 
-@dataclass
-class _MockAnswers:
-    """Minimal stand-in for installer.Answers used by CLI auto-chain logic."""
-    name: str = "Alice"
-    bootstrap_now: bool = False
-    projects_dir: str = "/tmp/projects"
+def _install_legacy(home, container="none"):
+    installer.run_wizard(_answers(home, container), home=home)
 
 
-@dataclass
-class MockResult:
-    success: bool = True
-    paths: _MockPaths = None  # type: ignore[assignment]
-    backup: Path | None = None
-    wrote_plist: bool = False
-    answers: _MockAnswers = None  # type: ignore[assignment]
-
-    def __post_init__(self):
-        if self.paths is None:
-            self.paths = _MockPaths()
-        if self.answers is None:
-            self.answers = _MockAnswers()
+def _install_result(*, bootstrap=False, projects="/tmp/projects"):
+    home = Path("/tmp")
+    answers = Answers("Alice", "test", str(projects), "other", "auto", bootstrap)
+    return MultiInstallResult(home, home / ".agam", answers, ["claude"], "fresh")
 
 
-# ---------------------------------------------------------------------------
-# init
-# ---------------------------------------------------------------------------
-
-
-def test_cli_init_dispatches_to_installer(monkeypatch):
-    from agam import cli
-
-    called: list[dict] = []
-
-    def fake_run_install(answers, **kw):
-        called.append(kw)
-        return MockResult()
-
-    monkeypatch.setattr("agam.installer.run_install", fake_run_install)
-    # Explicit target keeps detection deterministic across machines.
-    rc = cli.main(["init", "--target", "claude"])
-    assert called, "run_install was never invoked"
-    assert called[0]["targets"] == ["claude"]
-    assert rc == 0
-
-
-def test_cli_init_target_cursor(monkeypatch):
-    from agam import cli
-
-    called: list[dict] = []
+@pytest.mark.parametrize("target", ["claude", "cursor", "codex"])
+def test_cli_init_dispatches_to_installer(monkeypatch, target):
+    calls = []
     monkeypatch.setattr(
         "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
+        lambda answers, **kw: calls.append(kw["targets"]) or _install_result(),
     )
-    rc = cli.main(["init", "--target", "cursor"])
-    assert rc == 0
-    assert called[0]["targets"] == ["cursor"]
+    assert cli.main(["init", "--target", target]) == 0
+    assert calls == [[target]]
 
 
-def test_cli_init_target_codex(monkeypatch):
-    from agam import cli
+@pytest.mark.parametrize(
+    "detected, selection",
+    [
+        (["claude", "cursor"], ["cursor"]),
+        (["claude", "cursor"], None),
+        (["claude", "cursor", "codex"], ["claude", "codex"]),
+        (["claude", "cursor", "codex"], []),
+    ],
+)
+def test_cli_init_target_prompt(monkeypatch, tmp_path, detected, selection):
+    import questionary
 
-    called: list[dict] = []
-    monkeypatch.setattr(
-        "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
-    )
-    rc = cli.main(["init", "--target", "codex"])
-    assert rc == 0
-    assert called[0]["targets"] == ["codex"]
-
-
-def test_cli_init_detected_both_prompts_for_explicit_target_choice(monkeypatch, tmp_path):
-    from agam import cli
+    from agam import agents
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    called: list[dict] = []
-    seen_choices: list[str] = []
-
-    class FakeAgent:
-        def __init__(self, name: str):
-            self.name = name
-
-        def detect_evidence(self, home):
-            return f"{self.name} present"
-
-    class FakeChoice:
-        def __init__(self, title, value=None, checked=False):
-            self.title = title
-            self.value = value
-            self.checked = checked
-
-    class FakeQuestion:
-        def __init__(self, choices):
-            seen_choices.extend(c.title for c in choices)
-
-        def ask(self):
-            return ["cursor"]
-
-    fake_questionary = types.SimpleNamespace(
-        Choice=FakeChoice,
-        select=lambda _message, choices: FakeQuestion(choices),
-    )
-
     monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setitem(sys.modules, "questionary", fake_questionary)
     monkeypatch.setattr(
-        "agam.agents.detect_agents",
-        lambda home: [FakeAgent("claude"), FakeAgent("cursor")],
+        agents, "detect_agents", lambda home: [agents.TARGETS[name]() for name in detected]
     )
+    calls = []
+    choices_seen = []
+
+    def prompt(_message, choices):
+        choices_seen.extend(choices)
+        return types.SimpleNamespace(ask=lambda: selection)
+
+    monkeypatch.setattr(questionary, "select" if len(detected) == 2 else "checkbox", prompt)
     monkeypatch.setattr(
         "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
+        lambda answers, **kw: calls.append(kw["targets"]) or _install_result(),
     )
-
-    rc = cli.main(["init"])
-    assert rc == 0
-    assert called[0]["targets"] == ["cursor"]
-    assert seen_choices == [
-        "Claude only",
-        "Cursor only",
-        "Both Claude + Cursor (recommended)",
-    ]
-
-
-def test_cli_init_detected_three_uses_multi_select(monkeypatch, tmp_path):
-    from agam import cli
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    called: list[dict] = []
-    seen_choices: list[tuple[str, bool]] = []
-
-    class FakeAgent:
-        def __init__(self, name: str):
-            self.name = name
-
-        def detect_evidence(self, home):
-            return f"{self.name} present"
-
-    class FakeChoice:
-        def __init__(self, title, value=None, checked=False):
-            self.title = title
-            self.value = value
-            self.checked = checked
-
-    class FakeQuestion:
-        def __init__(self, choices):
-            seen_choices.extend((c.title, c.checked) for c in choices)
-
-        def ask(self):
-            return ["claude", "codex"]
-
-    fake_questionary = types.SimpleNamespace(
-        Choice=FakeChoice,
-        checkbox=lambda _message, choices: FakeQuestion(choices),
-    )
-    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setitem(sys.modules, "questionary", fake_questionary)
-    monkeypatch.setattr(
-        "agam.agents.detect_agents",
-        lambda home: [
-            FakeAgent("claude"),
-            FakeAgent("cursor"),
-            FakeAgent("codex"),
-        ],
-    )
-    monkeypatch.setattr(
-        "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
-    )
-
-    rc = cli.main(["init"])
-    assert rc == 0
-    assert called[0]["targets"] == ["claude", "codex"]
-    assert seen_choices == [
-        ("Claude", True),
-        ("Cursor", True),
-        ("Codex", True),
-    ]
-
-
-def test_cli_init_detected_three_empty_selection_cancels(monkeypatch, tmp_path):
-    from agam import cli
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    called: list[dict] = []
-
-    class FakeAgent:
-        def __init__(self, name):
-            self.name = name
-
-        def detect_evidence(self, home):
-            return "present"
-
-    class FakeChoice:
-        def __init__(self, title, value=None, checked=False):
-            self.title = title
-            self.value = value
-            self.checked = checked
-
-    fake_questionary = types.SimpleNamespace(
-        Choice=FakeChoice,
-        checkbox=lambda *_args, **_kwargs: types.SimpleNamespace(ask=lambda: []),
-    )
-    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setitem(sys.modules, "questionary", fake_questionary)
-    monkeypatch.setattr(
-        "agam.agents.detect_agents",
-        lambda home: [
-            FakeAgent("claude"), FakeAgent("cursor"), FakeAgent("codex")
-        ],
-    )
-    monkeypatch.setattr(
-        "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
-    )
-
-    assert cli.main(["init"]) == 1
-    assert called == []
-
-
-def test_cli_init_cancelled_target_prompt_aborts(monkeypatch, tmp_path):
-    from agam import cli
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    called: list[dict] = []
-
-    class FakeAgent:
-        def __init__(self, name: str):
-            self.name = name
-
-        def detect_evidence(self, home):
-            return f"{self.name} present"
-
-    class FakeChoice:
-        def __init__(self, title, value=None):
-            self.title = title
-            self.value = value
-
-    fake_questionary = types.SimpleNamespace(
-        Choice=FakeChoice,
-        select=lambda *_args, **_kw: types.SimpleNamespace(ask=lambda: None),
-    )
-
-    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setitem(sys.modules, "questionary", fake_questionary)
-    monkeypatch.setattr(
-        "agam.agents.detect_agents",
-        lambda home: [FakeAgent("claude"), FakeAgent("cursor")],
-    )
-    monkeypatch.setattr(
-        "agam.installer.run_install",
-        lambda answers, **kw: called.append(kw) or MockResult(),
-    )
-
-    rc = cli.main(["init"])
-    assert rc == 1
-    assert not called
+    assert cli.main(["init"]) == (0 if selection else 1)
+    assert calls == ([selection] if selection else [])
+    if len(detected) == 2:
+        assert [item.title for item in choices_seen] == [
+            "Claude only", "Cursor only", "Both Claude + Cursor (recommended)"
+        ]
+    else:
+        assert [(item.title, item.checked) for item in choices_seen] == [
+            ("Claude", True), ("Cursor", True), ("Codex", True)
+        ]
 
 
 def test_cli_init_with_answers_yaml(monkeypatch, tmp_path):
-    from agam import cli
-
     answers_path = tmp_path / "a.yaml"
     answers_path.write_text(
         "name: Alice\n"
@@ -308,7 +99,7 @@ def test_cli_init_with_answers_yaml(monkeypatch, tmp_path):
     captured: list = []
     monkeypatch.setattr(
         "agam.installer.run_install",
-        lambda answers, **kw: captured.append((answers, kw)) or MockResult(),
+        lambda answers, **kw: captured.append((answers, kw)) or _install_result(),
     )
 
     rc = cli.main(["init", "--answers", str(answers_path)])
@@ -321,18 +112,14 @@ def test_cli_init_with_answers_yaml(monkeypatch, tmp_path):
 def test_cli_init_chains_bootstrap_when_bootstrap_now_true(monkeypatch, tmp_path):
     """If the wizard captures bootstrap_now=True, init must auto-invoke
     the bootstrap command."""
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    answers = _MockAnswers(name="Alice", bootstrap_now=True, projects_dir=str(tmp_path))
     monkeypatch.setattr(
         "agam.installer.run_install",
-        lambda a, **kw: MockResult(answers=answers),
+        lambda a, **kw: _install_result(bootstrap=True, projects=tmp_path),
     )
 
     bootstrap_calls: list[object] = []
     monkeypatch.setattr("agam.cli._cmd_bootstrap", lambda ns: bootstrap_calls.append(ns) or 0)
-    monkeypatch.setattr("agam.cli._launchctl_bootstrap", lambda paths: None)
 
     rc = cli.main(["init", "--target", "claude"])
     assert rc == 0
@@ -347,18 +134,14 @@ def test_cli_init_does_not_chain_bootstrap_when_bootstrap_now_false(
     monkeypatch, tmp_path
 ):
     """The default (bootstrap_now=False) must NOT trigger bootstrap."""
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    answers = _MockAnswers(name="Alice", bootstrap_now=False)
     monkeypatch.setattr(
         "agam.installer.run_install",
-        lambda a, **kw: MockResult(answers=answers),
+        lambda a, **kw: _install_result(),
     )
 
     bootstrap_calls: list[object] = []
     monkeypatch.setattr("agam.cli._cmd_bootstrap", lambda ns: bootstrap_calls.append(ns) or 0)
-    monkeypatch.setattr("agam.cli._launchctl_bootstrap", lambda paths: None)
 
     rc = cli.main(["init", "--target", "claude"])
     assert rc == 0
@@ -366,8 +149,6 @@ def test_cli_init_does_not_chain_bootstrap_when_bootstrap_now_false(
 
 
 def test_cli_init_returns_1_on_systemexit(monkeypatch):
-    from agam import cli
-
     def raiser(a, **kw):
         raise SystemExit("refusing to overwrite")
 
@@ -384,10 +165,8 @@ def test_cli_init_returns_1_on_systemexit(monkeypatch):
 
 def _patch_bootstrap_preview(monkeypatch, tmp_path, token_count=1000):
     """Patch scan + token count + estimate so cost preview is non-interactive."""
-    from agam.tools import knowledge_graph
-
     fake_files = [tmp_path / "s1.jsonl"]
-    monkeypatch.setattr(knowledge_graph, "DB_PATH", tmp_path / "synthetic-graph.db")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         "agam.bootstrap.scan_transcripts", lambda *a, **kw: fake_files
     )
@@ -398,8 +177,6 @@ def _patch_bootstrap_preview(monkeypatch, tmp_path, token_count=1000):
 
 
 def test_cli_bootstrap_dispatches(monkeypatch, tmp_path):
-    from agam import cli
-
     called: list = []
 
     def fake_run_bootstrap(projects_dir, **kw):
@@ -416,9 +193,30 @@ def test_cli_bootstrap_dispatches(monkeypatch, tmp_path):
     assert Path(projects_dir) == tmp_path
 
 
-def test_cli_bootstrap_all_flag_sets_days_none(monkeypatch, tmp_path):
-    from agam import cli
+def test_bootstrap_uses_shared_graph_and_refreshes_recall(monkeypatch, tmp_path):
+    _patch_bootstrap_preview(monkeypatch, tmp_path)
+    graph = tmp_path / ".agam" / "knowledge" / "graph.db"
+    graph.parent.mkdir(parents=True)
+    with sqlite3.connect(graph) as db:
+        db.executescript((Path(__file__).parents[1] / "knowledge/graph-schema.sql").read_text())
+    result = {
+        "entities": [{"name": "NewTool", "description": "distinctivekeyword"}, {}],
+        "relationships": [{"source": "NewTool", "target": "stub", "relation": "uses"}, {}],
+    }
+    monkeypatch.setattr("agam.bootstrap.run_bootstrap", lambda *a, **kw: result)
+    for _ in range(2):
+        assert cli.main(["bootstrap", "--yes"]) == 0
+    with sqlite3.connect(graph) as db:
+        assert db.execute("SELECT COUNT(*) FROM relationships").fetchone() == (1,)
+        for table in ("entities_fts", "entities_fts_v2"):
+            assert db.execute(
+                f"SELECT name FROM {table} WHERE {table} MATCH 'distinctivekeyword'"
+            ).fetchall() == [("new-tool",)]
+    assert set(graph.with_name("entity-names.txt").read_text().splitlines()) == {"new-tool", "stub"}
+    assert not (tmp_path / ".claude" / "knowledge" / "graph.db").exists()
 
+
+def test_cli_bootstrap_all_flag_sets_days_none(monkeypatch, tmp_path):
     seen_days = []
 
     def fake_scan(projects_dir, days=30):
@@ -441,8 +239,6 @@ def test_cli_bootstrap_all_flag_sets_days_none(monkeypatch, tmp_path):
 
 
 def test_cli_bootstrap_prompts_without_yes(monkeypatch, tmp_path):
-    from agam import cli
-
     inputs = iter(["n"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     _patch_bootstrap_preview(monkeypatch, tmp_path)
@@ -460,8 +256,6 @@ def test_cli_bootstrap_prompts_without_yes(monkeypatch, tmp_path):
 
 
 def test_cli_bootstrap_prompts_with_yes_input(monkeypatch, tmp_path):
-    from agam import cli
-
     inputs = iter(["y"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     _patch_bootstrap_preview(monkeypatch, tmp_path)
@@ -484,8 +278,6 @@ def test_cli_bootstrap_prompts_with_yes_input(monkeypatch, tmp_path):
 
 
 def test_cli_status_no_crash(monkeypatch, tmp_path, capsys):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("agam.bootstrap._discover_container", lambda: None)
 
@@ -499,8 +291,6 @@ def test_cli_status_no_crash(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_status_with_container(monkeypatch, tmp_path, capsys):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         "agam.bootstrap._discover_container", lambda: "claude-code-abc"
@@ -519,24 +309,9 @@ def test_cli_status_with_container(monkeypatch, tmp_path, capsys):
 
 def test_cli_obsolete_sets_status_property(monkeypatch, tmp_path):
     """`agam obsolete <name>` sets status=obsolete and obsoleted-at on the entity."""
-    import sqlite3
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    # Spin up a fresh KG (using the schema from installer).
-    installer.run_install(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        targets=["claude"],
-        home=tmp_path,
-    )
+    installer.run_install(_answers(tmp_path), targets=["claude"], home=tmp_path)
     kg = tmp_path / ".agam" / "knowledge" / "graph.db"
     conn = sqlite3.connect(str(kg))
     conn.execute(
@@ -563,41 +338,16 @@ def test_cli_obsolete_sets_status_property(monkeypatch, tmp_path):
 
 
 def test_cli_obsolete_missing_entity_returns_1(monkeypatch, tmp_path):
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_install(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        targets=["claude"],
-        home=tmp_path,
-    )
+    installer.run_install(_answers(tmp_path), targets=["claude"], home=tmp_path)
     rc = cli.main(["obsolete", "nonexistent-entity"])
     assert rc == 1
 
 
 def test_cli_repair_ok_on_healthy_kg(monkeypatch, tmp_path, capsys):
     """A freshly initialized KG should pass integrity_check + repair clean."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path)
     rc = cli.main(["repair"])
     out = capsys.readouterr().out
     assert rc == 0
@@ -606,20 +356,8 @@ def test_cli_repair_ok_on_healthy_kg(monkeypatch, tmp_path, capsys):
 
 def test_cli_digest_runs_on_fresh_install(monkeypatch, tmp_path, capsys):
     """Digest on a fresh install: 0 new entities is a valid state, exit 0."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path)
     rc = cli.main(["digest", "--since", "7"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -628,20 +366,8 @@ def test_cli_digest_runs_on_fresh_install(monkeypatch, tmp_path, capsys):
 
 def test_cli_uninstall_dry_run_is_default(monkeypatch, tmp_path, capsys):
     """Default `agam uninstall` (no --confirm) must be a dry run."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path)
     rc = cli.main(["uninstall"])
     out = capsys.readouterr().out
     assert rc == 0
@@ -652,20 +378,8 @@ def test_cli_uninstall_dry_run_is_default(monkeypatch, tmp_path, capsys):
 
 def test_cli_uninstall_confirm_moves_data_dirs(monkeypatch, tmp_path, capsys):
     """`agam uninstall --confirm` moves agam/ + knowledge/ to .uninstalled-<ts>/."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path)
     agam_dir = tmp_path / ".claude" / "agam"
     assert agam_dir.exists()
 
@@ -678,8 +392,6 @@ def test_cli_uninstall_confirm_moves_data_dirs(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_uninstall_target_cursor_cleans_cursor_only(monkeypatch, tmp_path):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     cursor = tmp_path / ".cursor"
     (cursor / "hooks").mkdir(parents=True)
@@ -690,6 +402,7 @@ def test_cli_uninstall_target_cursor_cleans_cursor_only(monkeypatch, tmp_path):
     (cursor / "hooks.json").write_text(
         '{"version":1,"hooks":{"stop":['
         '{"command":"/tmp/cursor_stop.py"},'
+        '{"command":"/usr/bin/echo /tmp/cursor_stop.py"},'
         '{"command":"/tmp/keep-me.sh"}'
         ']}}\n'
     )
@@ -703,16 +416,15 @@ def test_cli_uninstall_target_cursor_cleans_cursor_only(monkeypatch, tmp_path):
     assert not (cursor / "hooks" / "cursor_stop.py").exists()
     assert not (cursor / "hooks" / "cursor_session_end.py").exists()
     assert not (cursor / "tools" / "agam").exists()
-    assert "/tmp/cursor_stop.py" not in (cursor / "hooks.json").read_text()
-    assert "/tmp/keep-me.sh" in (cursor / "hooks.json").read_text()
+    assert json.loads((cursor / "hooks.json").read_text())["hooks"]["stop"] == [
+        {"command": "/usr/bin/echo /tmp/cursor_stop.py"},
+        {"command": "/tmp/keep-me.sh"},
+    ]
     assert claude_agam.exists()
     assert (tmp_path / ".agam").exists()
 
 
 def test_cli_uninstall_target_codex_cleans_codex_only(monkeypatch, tmp_path):
-    import json
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     codex = tmp_path / ".codex"
     agam_hooks = codex / "hooks" / "agam"
@@ -755,10 +467,22 @@ def test_cli_uninstall_target_codex_cleans_codex_only(monkeypatch, tmp_path):
     assert shared.exists()
 
 
-def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
-    import json
-    from agam import cli
+def test_uninstall_removes_guard_from_relocated_codex_home(monkeypatch, tmp_path):
+    from agam.agents import CodexAgent
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    relocated = tmp_path / "codex home"
+    relocated.mkdir()
+    (tmp_path / ".codex").symlink_to(relocated, target_is_directory=True)
+    CodexAgent().install(tmp_path)
+    config = relocated / "hooks.json"
+    assert "scope_guard.py" in config.read_text()
+
+    assert cli.main(["uninstall", "--target", "codex", "--confirm"]) == 0
+    assert json.loads(config.read_text())["hooks"] == {}
+
+
+def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     settings = tmp_path / ".claude" / "settings.json"
     settings.parent.mkdir()
@@ -767,12 +491,18 @@ def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
             "AGAM_DATA_HOME": "/tmp/agam",
             "AGAM_KG_PATH": "/tmp/graph.db",
             "AGAM_USER_ENTITY": "User",
+            "AGAM_RECALL_AGENT": "claude",
             "KEEP_ME": "1",
         },
         "hooks": {
             "Stop": [
-                {"hooks": [{"command": "/tmp/graph_recall.py"}]},
-                {"hooks": [{"command": "/tmp/keep.sh"}]},
+                {"matcher": "keep", "hooks": [
+                    {"command": "/tmp/graph_recall.py"},
+                    {"command": "/tmp/keep.sh"},
+                ]},
+                {"command": "/tmp/graph_update.py"},
+                {"command": "echo /tmp/graph_update.py"},
+                {"command": "/tmp/my_graph_recall.py"},
             ],
         },
     }))
@@ -784,13 +514,69 @@ def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
     assert "AGAM_KG_PATH" not in cleaned["env"]
     assert "AGAM_USER_ENTITY" not in cleaned["env"]
     assert cleaned["env"]["KEEP_ME"] == "1"
-    assert "/tmp/keep.sh" in json.dumps(cleaned)
-    assert "graph_recall" not in json.dumps(cleaned)
+    assert "AGAM_RECALL_AGENT" not in cleaned["env"]
+    assert cleaned["hooks"]["Stop"] == [
+        {"matcher": "keep", "hooks": [{"command": "/tmp/keep.sh"}]},
+        {"command": "echo /tmp/graph_update.py"},
+        {"command": "/tmp/my_graph_recall.py"},
+    ]
+
+
+def test_uninstall_removes_interpreter_prefixed_hooks(monkeypatch, tmp_path):
+    """A hook must not outlive its script: python exits 2, which blocks prompts."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hooks = tmp_path / ".claude" / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("graph-recall.py", "graph-update.py", "graph_recall.py"):
+        (hooks / name).write_text("# agam\n")
+    recall = hooks / "graph_recall.py"
+    managed = [
+        f"python3 {hooks / 'graph-recall.py'}",
+        "uv run --script ~/.claude/hooks/graph-update.py",
+        "python3 $HOME/.claude/hooks/graph_recall.py",
+        f"[ -x {recall} ] && python3 {recall}",
+    ]
+    kept = [
+        f"python3 /tmp/audit.py {recall}",
+        f"/usr/bin/echo {recall}",
+        "python3 /tmp/graph_recall.py",
+    ]
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": command}]}
+        for command in managed + kept
+    ]}}))
+
+    assert cli.main(["uninstall", "--target", "claude", "--confirm"]) == 0
+
+    groups = json.loads(settings.read_text())["hooks"]["UserPromptSubmit"]
+    assert [group["hooks"][0]["command"] for group in groups] == kept
+
+
+def test_uninstall_skips_broken_config_of_unselected_agent(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hook = tmp_path / ".claude" / "hooks" / "graph_recall.py"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("# agam\n")
+    shared = tmp_path / ".agam"
+    shared.mkdir()
+    cursor = tmp_path / ".cursor" / "hooks.json"
+    cursor.parent.mkdir()
+    cursor.write_text("// user comment\n{}")
+
+    assert cli.main(["uninstall", "--target", "cursor", "--confirm"]) == 1
+    assert hook.exists()
+    assert cli.main(["uninstall", "--target", "claude", "--confirm"]) == 0
+
+    assert not hook.exists()
+    assert shared.exists(), "Cursor may still use the shared data"
+    assert cursor.read_text() == "// user comment\n{}"
+    assert "cannot inspect" in capsys.readouterr().err
 
 
 def test_cli_uninstall_both_moves_shared_home_and_cleans_both(monkeypatch, tmp_path):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     shared = tmp_path / ".agam"
     shared.mkdir()
@@ -827,8 +613,6 @@ def test_cli_uninstall_both_moves_shared_home_and_cleans_both(monkeypatch, tmp_p
 
 
 def test_cli_uninstall_cancel_does_not_remove_anything(monkeypatch, tmp_path):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     claude_hook = tmp_path / ".claude" / "hooks" / "graph_recall.py"
     claude_hook.parent.mkdir(parents=True)
@@ -858,8 +642,6 @@ def test_cli_uninstall_cancel_does_not_remove_anything(monkeypatch, tmp_path):
 def test_cli_uninstall_shared_home_only_is_not_removed_by_default(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     shared = tmp_path / ".agam"
     shared.mkdir()
@@ -875,8 +657,6 @@ def test_cli_uninstall_shared_home_only_is_not_removed_by_default(
 def test_cli_uninstall_explicit_target_does_not_remove_orphan_shared_home(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     shared = tmp_path / ".agam"
     shared.mkdir()
@@ -890,12 +670,10 @@ def test_cli_uninstall_explicit_target_does_not_remove_orphan_shared_home(
 
 
 def test_cli_uninstall_ignores_non_agam_agent_configs(monkeypatch, tmp_path, capsys):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     claude_settings = tmp_path / ".claude" / "settings.json"
     claude_settings.parent.mkdir()
-    claude_settings.write_text('{"hooks":{"Stop":[{"hooks":[]}]}}\n')
+    claude_settings.write_text('{"hooks":{"Stop":[{"command":"/tmp/my_graph_recall.py"}]}}\n')
     cursor_hooks = tmp_path / ".cursor" / "hooks.json"
     cursor_hooks.parent.mkdir()
     cursor_hooks.write_text(
@@ -912,21 +690,8 @@ def test_cli_uninstall_ignores_non_agam_agent_configs(monkeypatch, tmp_path, cap
 
 def test_cli_upgrade_preserves_identity_and_kg(monkeypatch, tmp_path):
     """`agam upgrade` must not blow away the user's AGAM.md edits or KG data."""
-    import sqlite3
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "none",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path)
 
     # Simulate user edits to identity + KG.
     agam_md = tmp_path / ".claude" / "agam" / "AGAM.md"
@@ -940,8 +705,17 @@ def test_cli_upgrade_preserves_identity_and_kg(monkeypatch, tmp_path):
     conn.commit()
     conn.close()
 
+    private = agam_md.parent / "memory" / "my-notes.md"
+    private.parent.mkdir()
+    private.write_text("keep local notes")
+    before = [file.stat().st_ino for file in (kg, agam_md)]
+    hook = tmp_path / ".claude" / "hooks" / "graph_recall.py"
+    hook.write_text("outdated")
     rc = cli.main(["upgrade"])
     assert rc == 0
+    assert hook.read_text() != "outdated"
+    assert private.read_text() == "keep local notes"
+    assert [file.stat().st_ino for file in (kg, agam_md)] == before
     assert agam_md.read_text() == "MY CUSTOM IDENTITY EDIT\n", (
         "upgrade clobbered the user's AGAM.md edits"
     )
@@ -955,8 +729,6 @@ def test_cli_upgrade_preserves_identity_and_kg(monkeypatch, tmp_path):
 
 def test_cli_doctor_fails_on_fresh_home(monkeypatch, tmp_path, capsys):
     """Empty HOME -> doctor flags every missing thing, returns 1."""
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("agam.bootstrap._discover_container", lambda: None)
 
@@ -978,8 +750,6 @@ def test_cli_doctor_passes_after_init(monkeypatch, tmp_path, capsys):
 
     if platform.system() != "Darwin":
         pytest.skip("doctor's launchd check is mac-specific; skip elsewhere")
-
-    from agam import cli, installer
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("agam.bootstrap._discover_container", lambda: None)
@@ -1038,8 +808,6 @@ def test_cli_doctor_passes_for_codex_only_install(
     monkeypatch, tmp_path, capsys
 ):
     """Codex-only installs are healthy without ~/.claude or the Claude CLI."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("platform.system", lambda: "Linux")
     monkeypatch.setattr(
@@ -1085,8 +853,6 @@ def test_cli_doctor_accepts_codex_from_launchd_absolute_path(
     monkeypatch, tmp_path, capsys
 ):
     """launchd's persisted Codex path is healthy even when shell PATH differs."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("platform.system", lambda: "Linux")
     codex = tmp_path / "vscode-extension" / "bin" / "codex"
@@ -1132,8 +898,6 @@ def test_cli_doctor_accepts_codex_from_launchd_absolute_path(
 
 
 def test_cli_reset_dry_run(monkeypatch, tmp_path, capsys):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     state = tmp_path / ".claude" / ".agam-bootstrap-state.json"
     state.parent.mkdir(parents=True)
@@ -1147,8 +911,6 @@ def test_cli_reset_dry_run(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_reset_with_confirm_removes_state(monkeypatch, tmp_path):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     state = tmp_path / ".claude" / ".agam-bootstrap-state.json"
     state.parent.mkdir(parents=True)
@@ -1163,8 +925,6 @@ def test_cli_reset_with_confirm_removes_state(monkeypatch, tmp_path):
 
 
 def test_cli_reset_preserves_identity_and_kg(monkeypatch, tmp_path):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     agam_dir = tmp_path / ".claude" / "agam"
     agam_dir.mkdir(parents=True)
@@ -1186,15 +946,11 @@ def test_cli_reset_preserves_identity_and_kg(monkeypatch, tmp_path):
 
 
 def test_cli_unknown_command_exits():
-    from agam import cli
-
     with pytest.raises(SystemExit):
         cli.main(["unknown"])
 
 
 def test_cli_no_args_exits():
-    from agam import cli
-
     # No subcommand at all -- argparse should exit nonzero.
     with pytest.raises(SystemExit):
         cli.main([])
@@ -1210,21 +966,8 @@ def test_cli_obsolete_matches_camelcase_input(monkeypatch, tmp_path):
     entity that the normal write path stores. Without input normalization
     the old `LOWER(name) = LOWER(?)` SQL turned "VoiceFNOL" into "voicefnol"
     and missed the actual row -- silent failure for every camelCase input."""
-    import sqlite3
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice",
-            "primary_goal": "test",
-            "projects_dir": str(tmp_path),
-            "platform": "linux",
-            "container_mode": "auto",
-            "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path, container="auto")
     kg = tmp_path / ".claude" / "knowledge" / "graph.db"
     # Mimic the write path: store as kebab-case.
     conn = sqlite3.connect(str(kg))
@@ -1249,18 +992,8 @@ def test_cli_obsolete_matches_camelcase_input(monkeypatch, tmp_path):
 
 def test_cli_obsolete_matches_snake_case_input(monkeypatch, tmp_path):
     """snake_case input must also normalize to kebab-case before lookup."""
-    import sqlite3
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice", "primary_goal": "test",
-            "projects_dir": str(tmp_path), "platform": "linux",
-            "container_mode": "auto", "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path, container="auto")
     kg = tmp_path / ".claude" / "knowledge" / "graph.db"
     conn = sqlite3.connect(str(kg))
     conn.execute(
@@ -1277,28 +1010,21 @@ def test_cli_upgrade_keeps_snapshot_on_failure(monkeypatch, tmp_path, capsys):
     """If upgrade raises mid-way, the snapshot directory MUST survive so the
     user can recover. The original finally-block deleted it unconditionally,
     so users following the printed recovery instructions found nothing."""
-    from agam import cli, installer
-
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice", "primary_goal": "test",
-            "projects_dir": str(tmp_path), "platform": "linux",
-            "container_mode": "auto", "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    _install_legacy(tmp_path, container="auto")
 
     def boom(*args, **kwargs):
         raise RuntimeError("simulated upgrade failure mid-install")
 
-    monkeypatch.setattr("agam.installer.run_wizard", boom)
+    monkeypatch.setattr("agam.agents._copy.copy_tools_tree", boom)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
 
     rc = cli.main(["upgrade"])
     assert rc == 1
     err = capsys.readouterr().err
     # The error message points the user at the snapshot path. Parse it.
     import re
+
     m = re.search(r"snapshot of your data is at (\S+?)\.\s", err)
     assert m, f"expected snapshot path in stderr, got: {err}"
     snapshot_dir = Path(m.group(1))
@@ -1309,21 +1035,28 @@ def test_cli_upgrade_keeps_snapshot_on_failure(monkeypatch, tmp_path, capsys):
     assert (snapshot_dir / "AGAM.md").exists()
 
 
-def test_cli_upgrade_cleans_snapshot_on_success(monkeypatch, tmp_path):
-    """Happy-path upgrade: snapshot is cleaned up so we don't leak tmp dirs."""
-    import re
-    import sys as _sys
-    from agam import cli, installer
+def test_cli_upgrade_snapshot_includes_live_wal(monkeypatch, tmp_path, capsys):
+    from contextlib import closing
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    installer.run_wizard(
-        answers={
-            "name": "Alice", "primary_goal": "test",
-            "projects_dir": str(tmp_path), "platform": "linux",
-            "container_mode": "auto", "bootstrap_now": False,
-        },
-        home=tmp_path,
-    )
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    paths = installer.run_wizard(_install_result().answers, home=tmp_path).paths
+    with closing(sqlite3.connect(paths.knowledge / "graph.db")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE sentinel AS SELECT 'committed' AS note")
+        db.commit()
+        assert cli.main(["upgrade", "--keep-snapshot"]) == 0
+        snapshot, = tmp_path.glob(".agam-upgrade-snap-*")
+        assert str(snapshot) in capsys.readouterr().out
+        with closing(sqlite3.connect(snapshot / "graph.db")) as copy:
+            assert copy.execute("SELECT note FROM sentinel").fetchone() == ("committed",)
+        assert db.execute("SELECT note FROM sentinel").fetchone() == ("committed",)
+
+
+def test_cli_upgrade_cleans_snapshot_on_success(monkeypatch, tmp_path):
+    """Happy-path upgrade: snapshot is cleaned up so we don't leak tmp dirs."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _install_legacy(tmp_path, container="auto")
 
     snapshot_seen: list[Path] = []
     orig_mkdtemp = __import__("tempfile").mkdtemp
@@ -1418,7 +1151,6 @@ def _activate_synthetic_scopes(root: Path) -> tuple[str, ...]:
 def test_cli_knowledge_classify_outputs_only_opaque_aggregates(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
     from agam.knowledge_classifier import ClassificationRunSummary
 
     data_home = tmp_path / ".agam"
@@ -1489,8 +1221,6 @@ def test_cli_knowledge_classify_outputs_only_opaque_aggregates(
 def test_cli_knowledge_classify_rejects_staging_outside_sealed_root(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     monkeypatch.setenv("AGAM_DATA_HOME", str(tmp_path / ".agam"))
     rc = cli.main(
         [
@@ -1517,7 +1247,6 @@ def test_cli_knowledge_classify_rejects_staging_outside_sealed_root(
 def test_cli_knowledge_materialize_passes_required_provenance_without_paths(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
     from agam.knowledge_materializer import MaterializationSummary, StoreSummary
 
     data_home = tmp_path / ".agam"
@@ -1579,7 +1308,6 @@ def test_cli_knowledge_materialize_passes_required_provenance_without_paths(
 def test_cli_wire_codex_safe_is_configured_but_requires_hook_review(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
     from agam.codex_permissions_merger import PermissionProfileStatus
 
     _write_synthetic_scope_policy(tmp_path)
@@ -1617,8 +1345,6 @@ def test_cli_wire_codex_safe_is_configured_but_requires_hook_review(
 def test_cli_wire_codex_then_show_agree_under_custom_data_home(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     home = tmp_path / "home"
     home.mkdir()
     data_root = tmp_path / "data"
@@ -1638,8 +1364,6 @@ def test_cli_wire_codex_then_show_agree_under_custom_data_home(
 def test_cli_wire_codex_refuses_missing_policy(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AGAM_DATA_HOME", str(tmp_path / ".agam"))
     monkeypatch.setattr(
@@ -1658,8 +1382,6 @@ def test_cli_wire_codex_refuses_missing_policy(
 def test_cli_wire_codex_refuses_forbidden_capabilities(
     monkeypatch, tmp_path, capsys, capability
 ):
-    from agam import cli
-
     root = _write_synthetic_scope_policy(tmp_path)
     config = root / "config.json"
     policy = json.loads(config.read_text(encoding="utf-8"))
@@ -1684,8 +1406,6 @@ def test_cli_wire_codex_refuses_forbidden_capabilities(
 def test_cli_wire_show_is_read_only_and_content_free(
     monkeypatch, tmp_path, capsys
 ):
-    from agam import cli
-
     root = _write_synthetic_scope_policy(tmp_path)
     vault_ids = _activate_synthetic_scopes(root)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1715,10 +1435,6 @@ def test_cli_wire_show_is_read_only_and_content_free(
 
 def test_cli_history_is_listed_and_dispatched_to_history_cli(tmp_path, capsys):
     """`agam history` bypasses the main parser and runs agam.history_cli."""
-    import json
-
-    from agam import cli
-
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["--help"])
     assert excinfo.value.code == 0

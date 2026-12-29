@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .agents import TARGETS
 
-SUPPORTED_AGENT_TARGETS = ("claude", "cursor", "codex")
+SUPPORTED_AGENT_TARGETS = tuple(TARGETS)
 
 
 def _home() -> Path:
@@ -15,22 +16,45 @@ def _home() -> Path:
 
 
 def _dedupe_targets(targets: list[str]) -> list[str]:
-    out: list[str] = []
-    for target in targets:
-        if target not in out:
-            out.append(target)
-    return out
+    return list(dict.fromkeys(targets))
 
 
 def _target_hint() -> str:
     return " or ".join(f"--target {name}" for name in SUPPORTED_AGENT_TARGETS)
 
 
+def _choose_targets(names: list[str], *, installing: bool) -> list[str]:
+    """Ask about all detected agents. An empty selection cancels the operation."""
+    import questionary
+
+    prompt = "Install agam for:" if installing else "Uninstall Agam for:"
+    if set(names) == {"claude", "cursor"}:
+        chosen = questionary.select(
+            prompt,
+            choices=[
+                questionary.Choice("Claude only", value=["claude"]),
+                questionary.Choice("Cursor only", value=["cursor"]),
+                questionary.Choice(
+                    "Both Claude + Cursor (recommended)", value=["claude", "cursor"]
+                ),
+            ],
+        ).ask()
+    else:
+        chosen = questionary.checkbox(
+            prompt,
+            choices=[
+                questionary.Choice(name.title(), value=name, checked=installing)
+                for name in names
+            ],
+        ).ask()
+    return _dedupe_targets(chosen or [])
+
+
 def _format_size(n_bytes: int) -> str:
     """Human-readable byte count. KB/MB/GB, one decimal."""
     size = float(n_bytes)
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
             return f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} GB"
@@ -38,34 +62,18 @@ def _format_size(n_bytes: int) -> str:
 
 def _hook_commands(path: Path) -> list[str]:
     """Return flat and nested command handlers from an agent hook config."""
-    import json
+    from .hook_config import commands, read_config
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise TypeError(f"{path} root must be a JSON object")
-    hooks = payload.get("hooks", {})
+    hooks = read_config(path).get("hooks", {})
     if not isinstance(hooks, dict):
         raise TypeError(f"{path} hooks must be a JSON object")
-    commands: list[str] = []
-    for entries in hooks.values():
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            command = entry.get("command")
-            if isinstance(command, str):
-                commands.append(command)
-            inner = entry.get("hooks", [])
-            if not isinstance(inner, list):
-                continue
-            for handler in inner:
-                if not isinstance(handler, dict):
-                    continue
-                command = handler.get("command")
-                if isinstance(command, str):
-                    commands.append(command)
-    return commands
+    return [
+        command
+        for entries in hooks.values()
+        if isinstance(entries, list)
+        for entry in entries
+        for command in commands(entry)
+    ]
 
 
 def _file_mentions_any(path: Path, markers: tuple[str, ...]) -> bool:

@@ -99,7 +99,7 @@ def _cmd_obsolete(args: argparse.Namespace) -> int:
 
     The entity stays in the database (forensic value) but carries
     ``status=obsolete`` + ``obsoleted-at=<iso>`` + optional ``obsolete-reason``.
-    Pass ``--include-obsolete`` to graph_recall (via env) to surface it again.
+    Set ``AGAM_INCLUDE_OBSOLETE=1`` for graph_recall to surface it again.
 
     Idempotent: re-marking the same entity refreshes the timestamp and reason.
     """

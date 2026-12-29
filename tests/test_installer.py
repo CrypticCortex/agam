@@ -106,6 +106,7 @@ def test_installer_writes_hooks(tmp_path):
         "agam_watchdog.sh",
         "agam_watchdog_inner.py",
     ]
+    assert {p.name for p in hooks.iterdir()} == set(expected)
     for name in expected:
         p = hooks / name
         assert p.is_file(), f"missing hook {name}"
@@ -122,6 +123,7 @@ def test_installer_writes_tools(tmp_path):
 
     expected = [
         "knowledge_graph.py",
+        "graph-schema.sql",
         "agam_context.py",
         "agam_lint.py",
         "apply_proposals.py",
@@ -150,7 +152,6 @@ def test_installed_session_close_hook_can_import_pending_queue(tmp_path):
     construction the hook does, against the installed-tree, so any future
     drift between installer destination and hook import path fails here.
     """
-    import importlib
     import subprocess
 
     from agam.installer import run_wizard
