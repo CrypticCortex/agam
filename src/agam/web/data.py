@@ -380,7 +380,7 @@ def _scheduler() -> tuple[bool | None, str]:
 
 
 def _last_run() -> float | None:
-    for line in reversed(_tail(paths.logs_dir() / "watchdog.log", 64 * 1024)):
+    for line in reversed(_tail(paths.data_home() / "logs" / "watchdog.log", 64 * 1024)):
         if match := _LOG_LINE.match(line):
             return _seconds(match[1])
     return None

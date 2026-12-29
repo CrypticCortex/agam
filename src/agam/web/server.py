@@ -28,7 +28,6 @@ HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Resource-Policy": "same-origin",
-    "Cache-Control": "no-store",
 }
 
 
@@ -48,10 +47,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:
         """Requests can hold search text, so they are never logged."""
 
-    def _send(self, status: int, body: bytes, kind: str) -> None:
+    def _send(self, status: int, body: bytes, kind: str, cache: str = "no-store") -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
         for name, value in HEADERS.items():
             self.send_header(name, value)
         self.end_headers()
@@ -78,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
         if path is None:
             self._json(404, {"error": "not_found"})
             return
-        self._send(200, path.read_bytes(), TYPES[path.suffix])
+        cache = "max-age=604800" if path.suffix == ".woff2" else "no-store"
+        self._send(200, path.read_bytes(), TYPES[path.suffix], cache)
 
     do_HEAD = do_GET
 

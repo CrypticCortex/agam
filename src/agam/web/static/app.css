@@ -107,8 +107,8 @@ dd { overflow-wrap: anywhere; }
 .edge { stroke: var(--soft); stroke-opacity: 0.35; vector-effect: non-scaling-stroke; }
 .node { cursor: pointer; }
 .node circle { stroke: var(--raised); stroke-width: 1.5; }
-.node text { fill: var(--ink); font-size: 13px; text-anchor: middle; paint-order: stroke; stroke: var(--raised); stroke-width: 4px; stroke-linejoin: round; visibility: hidden; }
-.node.named text, .node:hover text, .node:focus text, .node.near text { visibility: visible; }
+.node text { fill: var(--ink); text-anchor: middle; paint-order: stroke; stroke: var(--raised); stroke-width: 0.3em; stroke-linejoin: round; visibility: hidden; }
+.node.named text, .node:hover text, .node:focus text { visibility: visible; }
 .node:hover circle, .node:focus circle, .node.chosen circle { stroke: var(--ink); stroke-width: 2.5; }
 .node:focus { outline: none; }
 .picked .node:not(.near, .chosen, :hover, :focus) { opacity: 0.25; }
@@ -131,7 +131,7 @@ tbody th { font-weight: 600; }
 @media (max-width: 760px) {
   .bar, main { padding-left: 16px; padding-right: 16px; }
   .brand { line-height: 42px; }
-  nav { width: 100%; gap: 20px; }
+  nav { width: 100%; gap: 12px; font-size: 15px; }
   nav a { line-height: 44px; }
   main { padding-top: 32px; }
   h1 { font-size: 31px; }
