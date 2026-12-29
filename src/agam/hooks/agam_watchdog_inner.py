@@ -692,7 +692,10 @@ def main() -> int:
     if is_codex:
         wlog_prompt += "\nDo not write files. Return JSON with the entry or SKIP in the body field."
     else:
-        wlog_prompt += "\nWrite only the entry or SKIP to OUTPUT_PATH, exactly once."
+        wlog_prompt += (
+            "\nAlways write OUTPUT_PATH, exactly once. Write only the entry, or the "
+            "single word SKIP with no punctuation or explanation."
+        )
     work_log_ok = False
     try:
         r = run_claude(
