@@ -70,9 +70,16 @@ def get_db(path=None):
     try:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA foreign_keys=ON")
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='entities'").fetchone():
+        exists = "SELECT 1 FROM sqlite_master WHERE name='entities'"
+        if not db.execute(exists).fetchone():
             schema = schema_path().read_text(encoding="utf-8")
-            db.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
+            try:
+                db.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
+            except sqlite3.OperationalError:
+                db.rollback()
+                # Another process may have created the graph after the check.
+                if not db.execute(exists).fetchone():
+                    raise
         return db
     except Exception:
         db.close()
@@ -154,7 +161,9 @@ def refresh_cache(db, path=None):
     """Keep the name cache beside the opened graph unless the hook overrides it."""
     if path is None:
         database = db.execute("PRAGMA database_list").fetchone()[2]
-        path = Path(database).with_name("entity-names.txt")
+        # SQLite resolves symlinks, but recall reads beside the configured path.
+        graph = DB_PATH if os.path.realpath(DB_PATH) == database else Path(database)
+        path = graph.with_name("entity-names.txt")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as cache:
         for (name,) in db.execute("SELECT LOWER(name) FROM entities"):

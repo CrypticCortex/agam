@@ -84,6 +84,37 @@ def test_fresh_graph_and_indexes_follow_entity_lifecycle(tmp_path):
             assert matches(db, table, "otherword") == []
 
 
+def test_name_cache_stays_beside_a_symlinked_graph(kg_db, tmp_path):
+    link = tmp_path / "link" / "graph.db"
+    link.parent.mkdir()
+    link.symlink_to(kg_db)
+
+    result = _run(link, "entity", "beta-two", "tool", "x")
+
+    assert result.returncode == 0, result.stderr
+    assert "beta-two" in (link.parent / "entity-names.txt").read_text()
+
+
+def test_get_db_accepts_a_graph_created_after_its_check(tmp_path, monkeypatch):
+    from agam.tools import knowledge_graph
+
+    graph = tmp_path / "graph.db"
+
+    def create_first():
+        with sqlite3.connect(graph) as other:
+            other.executescript(SCHEMA.read_text())
+        other.close()
+        return SCHEMA
+
+    monkeypatch.setattr(knowledge_graph, "schema_path", create_first)
+    db = knowledge_graph.get_db(graph)
+    try:
+        assert db.execute("SELECT COUNT(*) FROM entities").fetchone() == (0,)
+        assert not db.in_transaction
+    finally:
+        db.close()
+
+
 def test_entity_add_then_query(kg_db):
     r = _run(kg_db, "entity", "voice-fnol-poc", "project", "Voice-driven claim intake")
     assert r.returncode == 0, r.stderr
