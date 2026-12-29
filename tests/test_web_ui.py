@@ -262,3 +262,28 @@ def test_busy_port_stops_with_a_reason(home, monkeypatch, capsys):
     assert server.main() == 1
     assert "cannot use port" in capsys.readouterr().err
     holder.server_close()
+
+
+def test_graph_keeps_the_most_connected_and_the_chosen_memory(home, monkeypatch):
+    with sqlite3.connect(home / ".agam" / "knowledge" / "graph.db") as graph:
+        graph.executemany(
+            "INSERT INTO entities(id,name,type,description,created,updated) VALUES(?,?,'lesson','','x','x')",
+            [(number, f"m{number}") for number in range(3, 7)],
+        )
+        graph.executemany(
+            "INSERT INTO relationships(source_id,target_id,relation,created) VALUES(?,?,?,'x')",
+            [(3, 2, "a"), (2, 3, "b"), (4, 2, "a"), (5, 5, "self")],
+        )
+    graph.close()
+    result = data.graph({})
+    assert result["total"] == 4  # 5 links only to itself and 6 to nothing
+    assert [node["id"] for node in result["nodes"]] == [1, 2, 3, 4]
+    assert result["edges"] == [(1, 2), (2, 3), (2, 4)]
+    monkeypatch.setattr(data, "GRAPH_NODES", 2)
+    assert [node["id"] for node in data.graph({"item": "4"})["nodes"]] == [2, 4]
+
+
+def test_ui_stays_light():
+    files = [path for path in server.STATIC.rglob("*") if path.suffix in server.TYPES]
+    assert sum(path.stat().st_size for path in files) < 100_000
+    assert not any(b"http://" in path.read_bytes().replace(b"http://www.w3.org/", b"") or b"https://" in path.read_bytes() for path in files if path.suffix != ".woff2")

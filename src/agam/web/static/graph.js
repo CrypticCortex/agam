@@ -60,20 +60,24 @@ const drawGraph = (() => {
     return points;
   }
 
-  // Name the most connected memories first, and only where the name fits.
-  function named(nodes, points) {
+  const label = (node) => node.name.length > 28 ? node.name.slice(0, 27) + "\u2026" : node.name;
+
+  // Name memories in order of importance, and only where the name fits.
+  // The chosen memory is always named; faded dots may sit under a name.
+  // `unit` is the size of one screen pixel in the drawing.
+  function named(nodes, points, rank, unit) {
     const boxes = [];
     const names = new Set();
-    for (const index of nodes.map((_, i) => i).sort((a, b) => nodes[b].degree - nodes[a].degree)) {
-      const half = Math.min(28, nodes[index].name.length) * 3.6;
+    for (const index of nodes.map((_, i) => i).sort((a, b) => rank(nodes[b]) - rank(nodes[a]))) {
+      const half = label(nodes[index]).length * 3.4 * unit;
       const { x, y, r } = points[index];
-      const box = [x - half, y + r + 2, x + half, y + r + 20];
+      const box = [x - half, y + r + 2 * unit, x + half, y + r + 17 * unit];
       const hit = boxes.some((other) => box[0] < other[2] && box[2] > other[0] && box[1] < other[3] && box[3] > other[1])
-        || points.some((point, i) => i !== index && point.x + point.r > box[0] && point.x - point.r < box[2] && point.y + point.r > box[1] && point.y - point.r < box[3]);
-      if (hit) continue;
+        || points.some((point, i) => i !== index && (rank(nodes[index]) < 1e6 || rank(nodes[i]) >= 1e6) && point.x + point.r > box[0] && point.x - point.r < box[2] && point.y + point.r > box[1] && point.y - point.r < box[3]);
+      if (hit && rank(nodes[index]) < 2e6) continue;
       boxes.push(box);
       names.add(index);
-      if (names.size === 40) break;
+      if (names.size === 60) break;
     }
     return names;
   }
@@ -87,9 +91,9 @@ const drawGraph = (() => {
       const ys = points.map((point) => point.y);
       const left = Math.min(...xs) - 80, top = Math.min(...ys) - 40;
       const box = [left, top, Math.max(...xs) + 80 - left, Math.max(...ys) + 50 - top];
-      layout = { key, points, box, view: [...box], names: named(nodes, points) };
+      layout = { key, points, box, view: [...box] };
     }
-    const { points, box, view, names } = layout;
+    const { points, box, view } = layout;
     const at = new Map(nodes.map((node, index) => [node.id, index]));
     const amounts = new Map();
     for (const node of nodes) amounts.set(node.type, (amounts.get(node.type) || 0) + 1);
@@ -104,19 +108,33 @@ const drawGraph = (() => {
       const from = points[at.get(a)], to = points[at.get(b)];
       svg.append(s("line", { class: pick && (a === pick.id || b === pick.id) ? "edge near" : "edge", x1: from.x.toFixed(1), y1: from.y.toFixed(1), x2: to.x.toFixed(1), y2: to.y.toFixed(1) }));
     }
-    nodes.forEach((node, index) => {
+    const groups = nodes.map((node, index) => {
       const point = points[index];
-      const state = [node === pick ? "chosen named" : "", near.has(node.id) ? "near" : "", names.has(index) ? "named" : ""].join(" ");
-      const label = node.name.length > 28 ? node.name.slice(0, 27) + "\u2026" : node.name;
+      const state = [node === pick ? "chosen" : "", near.has(node.id) ? "near" : ""].join(" ");
       const group = s("g", { class: `node ${state}`, id: `node-${node.id}`, tabindex: "0", role: "link", "aria-label": `${node.name}, ${node.type}, ${node.degree} connections`, transform: `translate(${point.x.toFixed(1)} ${point.y.toFixed(1)})` },
-        s("circle", { r: point.r.toFixed(1), class: tone(node.type) }), s("text", { y: (point.r + 15).toFixed(1) }, label));
+        s("circle", { r: point.r.toFixed(1), class: tone(node.type) }), s("text", {}, label(node)));
       group.addEventListener("click", () => { if (!moved) open(node.id); });
       group.addEventListener("keydown", (event) => { if (event.key === "Enter") open(node.id); });
       svg.append(group);
+      return group;
     });
 
-    const show = () => svg.setAttribute("viewBox", view.map((value) => value.toFixed(1)).join(" "));
-    const scale = () => { const area = svg.getBoundingClientRect(); return Math.max(view[2] / area.width, view[3] / area.height); };
+    const scale = () => { const area = svg.getBoundingClientRect(); return area.width ? Math.max(view[2] / area.width, view[3] / area.height) : 1; };
+    const rank = (node) => node.degree + (node === pick ? 2e6 : near.has(node.id) ? 1e6 : 0);
+    let lettered = 0;
+    function show() {
+      svg.setAttribute("viewBox", view.map((value) => value.toFixed(1)).join(" "));
+      const unit = scale();
+      if (unit === lettered) return;
+      lettered = unit;
+      // Names keep their screen size, so zooming in makes room for more.
+      svg.style.fontSize = `${13 * unit}px`;
+      const names = named(nodes, points, rank, unit);
+      groups.forEach((group, index) => {
+        group.classList.toggle("named", names.has(index));
+        group.lastChild.setAttribute("y", (points[index].r + 13 * unit).toFixed(1));
+      });
+    }
     function zoom(factor, x = 0.5, y = 0.5) {
       const width = Math.min(box[2] * 1.5, Math.max(120, view[2] * factor));
       const height = view[3] * width / view[2];
@@ -124,7 +142,7 @@ const drawGraph = (() => {
       view[2] = width; view[3] = height;
       show();
     }
-    show();
+    new ResizeObserver(show).observe(svg);
 
     let drag = null;
     let moved = false;
