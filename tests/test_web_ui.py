@@ -70,6 +70,7 @@ def client(home):
         connection.close()
         return reply, body
 
+    request.port = port
     yield request
     running.shutdown()
     running.server_close()
@@ -287,3 +288,31 @@ def test_ui_stays_light():
     files = [path for path in server.STATIC.rglob("*") if path.suffix in server.TYPES]
     assert sum(path.stat().st_size for path in files) < 100_000
     assert not any(b"http://" in path.read_bytes().replace(b"http://www.w3.org/", b"") or b"https://" in path.read_bytes() for path in files if path.suffix != ".woff2")
+
+
+def test_ui_command_signs_the_browser_in(client, monkeypatch, capsys):
+    import webbrowser
+
+    from agam import cli
+
+    port = client.port
+    monkeypatch.setenv("AGAM_UI_PORT", str(port))
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    assert cli.main(["ui"]) == 0
+    address, _, ticket = opened[0].partition("/#ticket=")
+    assert address == f"http://127.0.0.1:{port}"
+    assert ticket not in capsys.readouterr().out
+    reply, body = client("/api/session", key=False, X_Agam_Ticket=ticket)
+    assert reply.status == 200
+    token = json.loads(body)["token"]
+    assert client("/api/home", key=False, Authorization=f"Bearer {token}")[0].status == 200
+
+
+def test_ui_command_reports_a_stopped_service(home, monkeypatch, capsys):
+    from agam import cli
+
+    with server.Server(("127.0.0.1", 0), server.Handler) as unused:
+        monkeypatch.setenv("AGAM_UI_PORT", str(unused.server_address[1]))
+    assert cli.main(["ui"]) == 1
+    assert "nothing answers" in capsys.readouterr().err
