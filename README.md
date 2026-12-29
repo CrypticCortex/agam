@@ -179,6 +179,41 @@ two portable roles retain their meaning. Other stores become restricted custom
 vaults. Setup also detects old layouts. Check `agam vault list` and refresh
 Codex wiring after migration.
 
+## Web UI
+
+`agam init` installs a small web server that starts at login and restarts if it
+stops. It listens on `http://127.0.0.1:24260`, so only your computer can reach it.
+Open it once per browser with:
+
+```bash
+uv run agam ui
+```
+
+That command signs the browser in. After that you can bookmark the address.
+
+- **Home** shows what needs your attention, what Agam learned, and recent work.
+- **Memory** searches the graph and shows where each entry came from.
+- **Graph** draws connected memories. Select one to see its details and neighbours.
+- **Sessions** shows failed and waiting sessions, and the work log.
+- **Vaults** shows which agent can read which vault, and entries that need one.
+- **Health** checks the memory file, background sync and agent wiring.
+
+The UI is view-only. It opens every source read-only and accepts no write requests.
+
+Agents that are denied restricted knowledge must not read it through this port, so
+every data request needs a browser key. The key is in `~/.agam/knowledge/sealed/`,
+which the Codex guard and permission profile deny. The key does not stop a program
+that already has full access to your files.
+
+The service runs a copy of Agam in `~/.agam/ui/lib`. Re-run `./install.sh` after an
+update to refresh it. If another program uses the port, pick a different one and
+keep it set for later `agam ui` and `agam doctor` commands:
+
+```bash
+export AGAM_UI_PORT=24270
+./install.sh
+```
+
 ## Multi-vault TUI
 
 Open `agam tui` and press `?` for the key guide. Overview summarizes activity.
@@ -370,7 +405,7 @@ The checkout, earlier backups, separate history store and continuity hooks remai
 | Area | Commands |
 |---|---|
 | Installation | `agam init`, `agam upgrade`, `agam uninstall` |
-| Operations | `agam status`, `agam doctor`, `agam watchdog`, `agam digest`, `agam tui` |
+| Operations | `agam status`, `agam doctor`, `agam watchdog`, `agam digest`, `agam tui`, `agam ui` |
 | Graph | `agam bootstrap`, `agam reset`, `agam kg`, `agam tag-source`, `agam obsolete`, `agam supersede`, `agam repair` |
 | Scoped knowledge | `agam knowledge`, `agam vault`, `agam wire` |
 | Conversations | `agam history` |

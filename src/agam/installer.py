@@ -495,6 +495,7 @@ class MultiInstallResult:
     migration_status: str
     wrote_plist: bool = False
     wrote_systemd: bool = False
+    wrote_ui: bool = False
 
 
 def run_install(
@@ -581,6 +582,12 @@ def run_install(
             llm_cli_path=path,
         )
 
+    wrote_ui = False
+    if write_plist or systemd_files:
+        from agam.web import service as ui_service
+
+        wrote_ui = ui_service.install(home, resolved.platform) is not None
+
     return MultiInstallResult(
         home=home,
         agam_home=agam_home,
@@ -589,6 +596,7 @@ def run_install(
         migration_status=migration_status,
         wrote_plist=write_plist,
         wrote_systemd=bool(systemd_files),
+        wrote_ui=wrote_ui,
     )
 
 
