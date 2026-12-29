@@ -522,6 +522,60 @@ def test_cli_uninstall_claude_cleans_agam_env_vars(monkeypatch, tmp_path):
     ]
 
 
+def test_uninstall_removes_interpreter_prefixed_hooks(monkeypatch, tmp_path):
+    """A hook must not outlive its script: python exits 2, which blocks prompts."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hooks = tmp_path / ".claude" / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("graph-recall.py", "graph-update.py", "graph_recall.py"):
+        (hooks / name).write_text("# agam\n")
+    recall = hooks / "graph_recall.py"
+    managed = [
+        f"python3 {hooks / 'graph-recall.py'}",
+        "uv run --script ~/.claude/hooks/graph-update.py",
+        "python3 $HOME/.claude/hooks/graph_recall.py",
+        f"[ -x {recall} ] && python3 {recall}",
+    ]
+    kept = [
+        f"python3 /tmp/audit.py {recall}",
+        f"/usr/bin/echo {recall}",
+        "python3 /tmp/graph_recall.py",
+    ]
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": command}]}
+        for command in managed + kept
+    ]}}))
+
+    assert cli.main(["uninstall", "--target", "claude", "--confirm"]) == 0
+
+    groups = json.loads(settings.read_text())["hooks"]["UserPromptSubmit"]
+    assert [group["hooks"][0]["command"] for group in groups] == kept
+
+
+def test_uninstall_skips_broken_config_of_unselected_agent(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hook = tmp_path / ".claude" / "hooks" / "graph_recall.py"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("# agam\n")
+    shared = tmp_path / ".agam"
+    shared.mkdir()
+    cursor = tmp_path / ".cursor" / "hooks.json"
+    cursor.parent.mkdir()
+    cursor.write_text("// user comment\n{}")
+
+    assert cli.main(["uninstall", "--target", "cursor", "--confirm"]) == 1
+    assert hook.exists()
+    assert cli.main(["uninstall", "--target", "claude", "--confirm"]) == 0
+
+    assert not hook.exists()
+    assert shared.exists(), "Cursor may still use the shared data"
+    assert cursor.read_text() == "// user comment\n{}"
+    assert "cannot inspect" in capsys.readouterr().err
+
+
 def test_cli_uninstall_both_moves_shared_home_and_cleans_both(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     shared = tmp_path / ".agam"

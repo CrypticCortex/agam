@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ _LEGACY_CLAUDE = (
     "lesson-activate-post.py",
 )
 _LEGACY_CODEX = ("codex_stop.py", "lesson_activate.py", "lesson_activate_post.py")
+_INTERPRETER = re.compile(r"python[0-9.]*|uv|bash|sh|zsh")
 _ENV_KEYS = {
     "claude": (
         "AGAM_DATA_HOME",
@@ -38,6 +40,18 @@ _ENV_KEYS = {
     ),
     "cursor": ("AGAM_DATA_HOME", "AGAM_KG_PATH", "AGAM_TOOLS_DIR"),
 }
+
+
+def _interpreted_script(tokens: list[str]) -> str | None:
+    """Return the script that a hand-written ``python3 <script>`` hook runs."""
+    if tokens[:2] == ["[", "-x"] and tokens[3:5] == ["]", "&&"]:
+        tokens = tokens[5:]
+    if not tokens or not _INTERPRETER.fullmatch(Path(tokens[0]).name):
+        return None
+    for token in tokens[1:]:
+        if token != "run" and not token.startswith("-"):
+            return os.path.expandvars(os.path.expanduser(token))
+    return None
 
 
 def _clean_config(
@@ -63,7 +77,8 @@ def _clean_config(
         match tokens:
             case [script] | ["[", "-x", script, "]", "&&", *_]:
                 return script in paths if agent == "codex" else Path(script).name in names
-        return False
+        # The script is about to be deleted, so its hook must go too.
+        return _interpreted_script(tokens) in paths
 
     changed = remove_commands(config, managed)
     env = config.get("env")
@@ -133,23 +148,30 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     configured = set()
     installed = []
     owned = {}
+    broken = {}
     for name, config in configs.items():
         try:
             if _clean_config(config, name, scripts[name]):
                 configured.add(name)
         except (OSError, ValueError, TypeError) as error:
-            print(f"[agam uninstall] cannot inspect {config}: {error}", file=sys.stderr)
-            return 1
+            broken[name] = error
         files = [*scripts[name], config.parent / "tools" / "agam"]
         owned[name] = [path for path in files if path.exists()]
         if (
             owned[name]
             or name in configured
+            or name in broken  # Unknown state: keep the shared data.
             or (name == "claude" and any(p.exists() for p in legacy))
         ):
             installed.append(name)
 
     targets = set(_resolve_uninstall_targets(args, installed=installed))
+    for name, error in broken.items():
+        print(
+            f"[agam uninstall] cannot inspect {configs[name]}: {error}", file=sys.stderr
+        )
+    if targets & broken.keys():
+        return 1
     remove_shared = bool(installed) and targets.issuperset(installed)
     data_action = "delete" if args.purge else "move"
     plan: list[tuple[str, Path]] = []
