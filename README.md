@@ -193,7 +193,8 @@ That command signs the browser in. After that you can bookmark the address.
 
 - **Home** shows what needs your attention, what Agam learned, and recent work.
 - **Memory** searches the graph and shows where each entry came from.
-- **Graph** draws connected memories. Select one to see its details and neighbours.
+- **Graph** shows how memories connect. Hover a word to light its neighbours, drag it,
+  or select it for details. **Pause** stops the motion.
 - **Sessions** shows failed and waiting sessions, and the work log.
 - **Vaults** shows which agent can read which vault, and entries that need one.
 - **Health** checks the memory file, background sync and agent wiring.

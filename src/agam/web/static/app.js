@@ -163,18 +163,18 @@ async function graphPage(parameters) {
   const chosen = parameters.get("item");
   const [data, item] = await Promise.all([get("graph", { item: chosen }), chosen ? chosenItem(chosen) : undefined]);
   if (!data.nodes.length) return [h("h1", {}, "Graph"), h("p", { class: "lede" }, "No memories are connected yet. Connections appear as agents learn how things relate.")];
-  const drawing = drawGraph(data, chosen, (id) => go(`/graph?item=${id}`));
-  return [
+  return [h("div", { class: "stage" },
     h("h1", {}, "Graph"),
-    h("p", { class: "lede" }, data.total > data.nodes.length ? `The ${data.nodes.length} most connected of ${data.total.toLocaleString()} connected memories.` : `${count(data.total, "connected memory", "connected memories")}.`),
-    h("div", { class: "graph" }, drawing, item === undefined ? null : detail(item, "/graph")),
-  ];
+    h("p", { class: "lede" }, data.total > data.nodes.length ? `The ${data.nodes.length} most connected of ${data.total.toLocaleString()} connected memories` : count(data.total, "connected memory", "connected memories")),
+    drawGraph(data, chosen, (id) => go(id === null ? "/graph" : `/graph?item=${id}`)),
+    item === undefined ? null : detail(item, "/graph"))];
 }
 
 function detail(item, base = "/memory") {
   if (item === null) return h("article", { class: "detail" }, h("h2", {}, "This memory no longer exists"));
   const facts = [["Type", item.type], ["Learned from", item.agent], ["Added", when(item.created)], ["Changed", when(item.updated)], ...item.properties.map((entry) => [entry.key.replace(/[-_]/g, " "), entry.value])];
   return h("article", { class: "detail", "aria-label": item.name },
+    base === "/graph" ? h("a", { class: "close", href: "/graph" }, "Close") : null,
     h("h2", {}, item.name),
     item.retired ? h("p", { class: "warn" }, "Retired. Agents no longer receive this.") : null,
     item.description ? h("p", { class: "prose" }, item.description) : null,
