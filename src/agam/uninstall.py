@@ -203,7 +203,11 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         from agam import linux_watchdog
 
         remove_systemd = linux_watchdog.installed(home)
+    remove_ui = False
     if remove_shared:
+        from agam.web import service as ui_service
+
+        remove_ui = ui_service.installed(home)
         for data_dir in (home / ".agam", claude / "cursor-agam"):
             if not data_dir.exists():
                 continue
@@ -211,7 +215,7 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     if remove_shared and plist_path.exists():
         plan.append(("delete-plist", plist_path))
 
-    if not plan and not remove_systemd:
+    if not plan and not remove_systemd and not remove_ui:
         print("[agam uninstall] nothing to remove. Agam isn't installed here.")
         return 0
 
@@ -221,6 +225,8 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             print(
                 f"  stop and remove Agam user timer and service: {linux_watchdog.unit_dir(home)}"
             )
+        if remove_ui:
+            print("  stop and remove the Agam web UI service")
         for action, p in plan:
             verb = {
                 "move": "move to .uninstalled-<ts>/",
@@ -243,6 +249,14 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             print(f"[agam uninstall] systemd cleanup failed: {exc}", file=sys.stderr)
             return 1
         print("[agam uninstall] removed Agam user timer and service")
+
+    if remove_ui:
+        try:
+            ui_service.uninstall(home)
+        except OSError as exc:
+            print(f"[agam uninstall] web UI cleanup failed: {exc}", file=sys.stderr)
+            return 1
+        print("[agam uninstall] removed the web UI service")
 
     errors: list[str] = []
     for action, p in plan:

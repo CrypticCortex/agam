@@ -118,6 +118,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
+    if result.wrote_ui:
+        from agam.web import service as ui_service
+
+        try:
+            ui_service.enable(result.home)
+            print(f"[agam init] web UI running at {ui_service.url()}")
+            print("  Open it: uv run agam ui")
+        except OSError as exc:
+            print(
+                f"[agam init] WARNING: could not start the web UI ({exc}).\n"
+                "  Find the cause: uv run agam doctor",
+                file=sys.stderr,
+            )
+
     if result.answers.bootstrap_now:
         print("[agam init] you opted in to bootstrap. Running it now...")
         bootstrap_args = argparse.Namespace(
@@ -716,6 +730,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_reset.set_defaults(func=_cmd_reset)
 
+    # -- ui
+    sub.add_parser("ui", help="Open the local web UI in your browser.").set_defaults(
+        func=_cmd_ui
+    )
+
     # -- tui
     p_tui = sub.add_parser(
         "tui",
@@ -730,6 +749,30 @@ def _cmd_tui(_args: argparse.Namespace) -> int:
     """Launch the interactive Textual dashboard."""
     from agam.tui import main as tui_main
     return tui_main()
+
+
+def _cmd_ui(_args: argparse.Namespace) -> int:
+    """Open the web UI in the browser, already signed in."""
+    import webbrowser
+
+    from agam.web import auth, service
+
+    if not service.responding():
+        print(
+            f"[agam ui] nothing answers at {service.url()}. Run: uv run agam doctor",
+            file=sys.stderr,
+        )
+        return 1
+    key = auth.load_key(create=True)
+    if key is None:
+        print(f"[agam ui] cannot read {auth.key_path()}", file=sys.stderr)
+        return 1
+    # The ticket is a secret for two minutes, so it is never printed.
+    if not webbrowser.open(f"{service.url()}/#ticket={auth.make_ticket(key)}"):
+        print("[agam ui] could not open a browser", file=sys.stderr)
+        return 1
+    print(f"[agam ui] opened {service.url()}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

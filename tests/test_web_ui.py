@@ -1,0 +1,264 @@
+"""The local web UI: access rules, read-only data, and the user service."""
+
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import plistlib
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from agam.web import auth, data, server, service
+
+SCHEMA = Path(__file__).parents[1] / "knowledge" / "graph-schema.sql"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("AGAM_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(data, "_cache", {})
+    monkeypatch.setattr(data, "_scheduler", lambda: (True, ""))
+    root = tmp_path / ".agam"
+    (root / "knowledge").mkdir(parents=True)
+    with sqlite3.connect(root / "knowledge" / "graph.db") as graph:
+        graph.executescript(SCHEMA.read_text())
+        graph.executemany(
+            "INSERT INTO entities(id,name,type,description,created,updated) VALUES(?,?,?,?,?,?)",
+            [
+                (1, "use-wal", "lesson", "Open SQLite in 100% WAL mode", "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+                (2, "agam", "project", "<script>alert(1)</script>", "1767225600", "1767225600"),
+            ],
+        )
+        graph.execute(
+            "INSERT INTO relationships(source_id,target_id,relation,created) VALUES(1,2,'learned_in','x')"
+        )
+        graph.executemany(
+            "INSERT INTO properties(entity_id,key,value,updated) VALUES(1,?,?,'x')",
+            [("source-agent", "codex"), ("status", "obsolete"), ("severity", "high")],
+        )
+    graph.close()
+    return tmp_path
+
+
+@pytest.fixture
+def client(home):
+    running = server.Server(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=running.serve_forever, args=(0.02,), daemon=True).start()
+    port = running.server_address[1]
+
+    def request(path, *, method="GET", key=True, **headers):
+        if key:
+            token = auth.session_token(auth.load_key(create=True))
+            headers.setdefault("Authorization", f"Bearer {token}")
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.putrequest(method, path, skip_host=True)
+        connection.putheader("Host", headers.pop("Host", f"127.0.0.1:{port}"))
+        for name, value in headers.items():
+            connection.putheader(name.replace("_", "-"), value)
+        connection.endheaders()
+        reply = connection.getresponse()
+        body = reply.read()
+        connection.close()
+        return reply, body
+
+    yield request
+    running.shutdown()
+    running.server_close()
+
+
+@pytest.mark.parametrize("name", sorted(data.READERS))
+def test_every_reader_needs_the_browser_key(client, name):
+    auth.load_key(create=True)
+    reply, body = client(f"/api/{name}", key=False)
+    assert reply.status == 401
+    assert json.loads(body) == {"error": "locked"}
+
+
+def test_missing_key_file_locks_the_ui(client):
+    reply, _ = client("/api/home", key=False, Authorization="Bearer ")
+    assert reply.status == 401
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:24260", ""])
+def test_rebound_host_is_rejected(client, host):
+    assert client("/", Host=host)[0].status == 403
+    assert client("/api/home", Host=host)[0].status == 403
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+def test_server_has_no_write_methods(client, method):
+    assert client("/api/home", method=method)[0].status == 501
+
+
+def test_pages_forbid_inline_script_and_cross_origin_reads(client):
+    reply, body = client("/memory", key=False)
+    assert reply.status == 200 and b"/static/app.js" in body
+    policy = reply.getheader("Content-Security-Policy")
+    assert "script-src 'self'" in policy and "unsafe" not in policy
+    assert reply.getheader("Access-Control-Allow-Origin") is None
+
+
+@pytest.mark.parametrize("path", ["/static/../auth.py", "/static/%2e%2e/auth.py", "/static//etc/passwd"])
+def test_static_files_cannot_escape_their_folder(client, path):
+    assert client(path)[0].status == 404
+
+
+def test_ticket_is_short_lived_and_signed(client):
+    key = auth.load_key(create=True)
+    ticket = auth.make_ticket(key)
+    reply, body = client("/api/session", key=False, X_Agam_Ticket=ticket)
+    assert reply.status == 200
+    assert auth.check_token(key, json.loads(body)["token"])
+    old = auth.make_ticket(key, time.time() - auth.TICKET_SECONDS - 5)
+    for bad in (old, ticket[:-1] + "x", "", "\u00b2.x".encode().decode("latin-1")):
+        assert client("/api/session", key=False, X_Agam_Ticket=bad)[0].status == 401
+
+
+def test_key_is_private_and_inside_the_guarded_folder(home):
+    auth.load_key(create=True)
+    path = auth.key_path()
+    assert path.parent == home / ".agam" / "knowledge" / "sealed"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_codex_guard_denies_the_key(home):
+    from agam.hooks import scope_guard
+
+    environment = {"AGAM_DATA_HOME": str(home / ".agam")}
+    scopes = home / ".agam" / "knowledge" / "scopes"
+    scopes.mkdir()
+    (scopes / "registry.json").write_text(
+        json.dumps({"schema_version": 1, "vaults": [], "agents": {"codex": []}})
+    )
+    decision = scope_guard.evaluate_hook(
+        {"tool_name": "Bash", "tool_input": {"command": f"cat {auth.key_path()}"}, "cwd": str(home)},
+        restricted_roots=scope_guard._configured_roots(environment),
+        home=home,
+    )
+    assert decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_memory_search_treats_wildcards_as_text(home):
+    assert [item["name"] for item in data.memory({"q": "100%"})["items"]] == ["use-wal"]
+    assert data.memory({"q": "_____"})["total"] == 0
+    assert data.memory({"type": "project"})["total"] == 1
+
+
+def test_memory_item_shows_source_state_and_links(home):
+    item = data.memory_item({"id": "1"})
+    assert item["agent"] == "Codex" and item["retired"]
+    assert item["properties"] == [{"key": "severity", "value": "high"}]
+    assert item["links"] == [
+        {"relation": "learned_in", "outgoing": True, "id": 2, "name": "agam", "type": "project"}
+    ]
+    assert data.memory_item({"id": "2"})["updated"] == 1767225600
+    assert data.memory_item({"id": "9"}) is None
+    assert data.memory_item({"id": "1 OR 1=1"}) is None
+
+
+def test_reading_never_changes_the_graph(home):
+    graph = home / ".agam" / "knowledge" / "graph.db"
+    before = graph.read_bytes()
+    for reader in data.READERS.values():
+        reader({"id": "1"})
+    assert graph.read_bytes() == before
+
+
+def test_missing_graph_is_reported_and_not_created(client, home):
+    graph = home / ".agam" / "knowledge" / "graph.db"
+    graph.unlink()
+    reply, body = client("/api/memory")
+    assert reply.status == 503 and json.loads(body) == {"error": "graph_missing"}
+    assert client("/api/home")[0].status == 200
+    assert not graph.exists()
+
+
+def test_sessions_read_queue_failures_and_both_log_headers(home):
+    root = home / ".agam"
+    for folder, name in (("queue", "a"), ("queue-errors", "b")):
+        (root / folder).mkdir()
+        (root / folder / f"{name}.json").write_text(
+            json.dumps({"session_id": name, "agent": "claude", "cwd": "/x/shop", "ts": 1767225600})
+        )
+    (root / "queue" / "broken.json").write_text("{")
+    (root / "work-log.md").write_text(
+        "# Work Log\n\n---\n\n## 2026-01-02 | shop | 09:10\n\nFirst.\n\n### 11:20 | shop (continued)\n\nSecond.\n"
+    )
+    result = data.sessions({})
+    assert result["failed"][0]["agent"] == "Claude Code"
+    assert {item["id"] for item in result["waiting"]} == {"a", "broken"}
+    assert [(e["day"], e["time"], e["text"]) for e in result["log"]] == [
+        ("2026-01-02", "11:20", "Second."),
+        ("2026-01-02", "09:10", "First."),
+    ]
+
+
+def test_vault_access_matches_the_registry(home):
+    from agam.vault_registry import initialize_registry
+
+    scopes = home / ".agam" / "knowledge" / "scopes"
+    scopes.mkdir()
+    initialize_registry(scopes / "registry.json", guidance_name="Craft", solutions_name="Fixes")
+    result = data.vaults({})
+    assert [vault["name"] for vault in result["vaults"]] == ["Craft", "Fixes"]
+    assert not result["published"]
+    assert result["vaults"][0]["readable"] == [False, False, False]
+
+
+def test_launchd_job_runs_without_the_checkout(home):
+    path = service.install(home, "mac")
+    job = plistlib.loads(path.read_bytes())
+    assert job["Label"] == service.LABEL and job["RunAtLoad"] and job["KeepAlive"]
+    library = Path(job["EnvironmentVariables"]["PYTHONPATH"])
+    assert library.is_relative_to(home / ".agam")
+    # -S hides site-packages: the service must need only the standard library.
+    probe = subprocess.run(
+        [sys.executable, "-S", "-c", "import agam.web.server, agam.vaults, agam.review_queue, agam.linux_watchdog; print(agam.__file__)"],
+        env={"PYTHONPATH": str(library)}, cwd=home, capture_output=True, text=True, timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip().startswith(str(home))
+    assert service.install(home, "mac") == path  # safe to repeat
+
+
+def test_systemd_unit_quotes_paths(home):
+    path = service.install(home / "a b%c", "linux")
+    text = path.read_text()
+    assert f'"HOME={home}/a b%%c"' in text
+    assert "WantedBy=default.target" in text
+
+
+def test_unmanaged_unit_is_not_replaced(home):
+    path = service.unit_path(home)
+    path.parent.mkdir(parents=True)
+    path.write_text("[Service]\n")
+    with pytest.raises(OSError):
+        service.install(home, "linux")
+    assert path.read_text() == "[Service]\n"
+
+
+def test_staged_home_never_controls_real_services(home, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("touched the host"))
+    service.install(home, "mac")
+    service.install(home, "linux")
+    with pytest.raises(OSError, match="staged home"):
+        service.enable(home)
+    service.uninstall(home)
+    assert not service.installed(home)
+
+
+def test_busy_port_stops_with_a_reason(home, monkeypatch, capsys):
+    holder = server.Server(("127.0.0.1", 0), server.Handler)
+    monkeypatch.setenv("AGAM_UI_PORT", str(holder.server_address[1]))
+    assert server.main() == 1
+    assert "cannot use port" in capsys.readouterr().err
+    holder.server_close()

@@ -370,6 +370,23 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         if healthy is False:
             fails += 1
 
+    from agam.web import service as ui_service
+
+    if ui_service.installed(home):
+        answers = ui_service.responding()
+        if not answers and not ui_service.is_login_home(home):
+            answers = None  # init never starts services for a staged home
+        _check(
+            "web UI", answers, detail=ui_service.url(),
+            fix=(
+                "uv run agam init; if it still fails, another program may use port "
+                f"{ui_service.port()} (macOS log: ~/.agam/logs/ui.stderr.log, "
+                f"Linux log: journalctl --user -u {ui_service.UNIT})"
+            ),
+        )
+        if answers is False:
+            fails += 1
+
     print("")
     if fails:
         print(f"{fails} check(s) failed. Address the fix lines above.")
