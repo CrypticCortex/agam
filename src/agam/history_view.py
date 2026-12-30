@@ -6,9 +6,10 @@ import re
 from contextlib import contextmanager, closing
 
 if __package__:
-    from . import conversations as store
+    from . import conversations as store, work_memory
 else:
     import conversations as store
+    import work_memory
 
 
 @contextmanager
@@ -35,6 +36,7 @@ class HistoryView:
         self.indexed = bool(db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_notes'"
         ).fetchone())
+        self.complete = int(store._meta(db, "index_version")) >= work_memory.INDEX_VERSION
 
     def cited_sources(self, event_ids):
         """Map citation IDs to the reader's actual sources, without reading bodies."""
@@ -45,7 +47,14 @@ class HistoryView:
         rows = self.db.execute(f"SELECT event_id,source_id FROM events WHERE event_id IN ({marks})", ids)
         return {event: source for event, source in rows if source in self.sources}
 
-    def search(self, *, query="", limit=12, project="", exclude_session="", event_id="", work="", kind=""):
+    def search(self, *, query="", limit=12, project="", exclude_session="", event_id="", work="", kind="",
+               after=0, line="", observed=False):
+        """Return matching current events.
+
+        `after` keeps later events only, `line` keeps notes holding that optional line,
+        and `observed` lists observed failures, which every other search leaves out.
+        A `limit` of None returns all matches.
+        """
         if project and project not in self.sources:
             return []
         if (work or kind) and not self.indexed:
@@ -57,14 +66,27 @@ class HistoryView:
             "e.text <> ?",
         ]
         params = [*sources, store.WITHDRAWN]
-        select = "e.*"
+        select, chosen = "e.*", []
         tables = "events e"
+        order = "e.seq DESC"
+        if not event_id:
+            where.append(f"e.turn_id {'' if observed else 'NOT '}GLOB '{work_memory.OBSERVED}*'")
         if self.indexed:
             select += ",n.kind,n.work,n.previous"
             if work or kind:
                 tables = "work_notes n JOIN events e ON n.seq=e.seq AND n.source_id=e.source_id"
                 where.append("n.current=1")
-                if work:
+                if work and self.complete:
+                    # Direct predecessors only, so a cycle of aliases cannot loop.
+                    alias = """FROM work_aliases a JOIN work_notes c ON c.seq=a.seq AND c.current=1
+                               JOIN events ae ON ae.seq=a.seq
+                               WHERE a.source_id=n.source_id AND a.work=n.work AND a.successor=?"""
+                    select += f",CASE WHEN n.work<>? THEN (SELECT ae.event_id {alias}) END AS via_alias"
+                    chosen = [work.casefold()] * 2
+                    where.append(f"(n.work=? OR EXISTS(SELECT 1 {alias}))")
+                    params.extend(chosen)
+                    order = "via_alias IS NOT NULL,e.seq DESC"
+                elif work:
                     where.append("n.work=?")
                     params.append(work.casefold())
                 if kind:
@@ -73,28 +95,37 @@ class HistoryView:
             else:
                 tables += " LEFT JOIN work_notes n ON n.seq=e.seq"
                 where.append("(n.seq IS NULL OR n.current=1)")
+                if self.complete and not event_id:
+                    where.append(f"(n.seq IS NOT NULL OR NOT {work_memory.COPIED.format(seq='e.seq')})")
         if event_id:
             where.append("e.event_id=?")
             params.append(event_id)
+        if after:
+            where.append("e.seq>?")
+            params.append(after)
+        if line:
+            where.append("instr(e.text,?)>0")
+            params.append(f"\n{line}: ")
         if exclude_session:
             where.append("NOT(e.source_agent=? AND e.session_id=?)")
             params.extend((self.agent, exclude_session))
         tokens = [] if event_id else re.findall(r"\w+", str(query))[:16]
-        order = "e.seq DESC"
         if tokens:
             tables += " JOIN events_fts ON e.seq=events_fts.rowid"
             where.append("events_fts MATCH ?")
             params.append(" OR ".join('"' + token + '"' for token in tokens))
             order = "bm25(events_fts),e.seq DESC"
         sql = f"SELECT {select} FROM {tables} WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
-        params.append(max(1, min(int(limit), 50)))
+        params.append(-1 if limit is None else max(1, min(int(limit), 50)))
         result = []
-        for row in self.db.execute(sql, params):
+        for row in self.db.execute(sql, [*chosen, *params]):
             record = dict(row)
             if self.indexed:
                 previous = record.pop("previous")
                 if previous:
                     record["supersedes"] = previous
+                if not record.get("via_alias"):
+                    record.pop("via_alias", None)
                 if not record["kind"]:
                     del record["kind"], record["work"]
             result.append(record)

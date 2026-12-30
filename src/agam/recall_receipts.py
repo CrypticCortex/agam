@@ -62,6 +62,22 @@ def record(root, policy, agent, project, session, turn, events):
                        ((scope, session_key, turn_key, event) for event in events))
 
 
+def first_shown(root, policy, agent, project, session, events, *, limit):
+    """Record advice once per session, and return the events that this call is the first to show."""
+    scope = _scope(policy, agent, project)
+    if not scope or not events:
+        return []
+    # A list never has the digest of a client's turn string.
+    session_key, turn_key, shown = store._digest(session), store._digest(["advice"]), []
+    with closing(_open(root, agent)) as db, db:
+        for event in events:
+            if len(shown) < limit and db.execute(
+                    "INSERT OR IGNORE INTO receipts(scope, session, turn, event) VALUES(?,?,?,?)",
+                    (scope, session_key, turn_key, event)).rowcount:
+                shown.append(event)
+    return shown
+
+
 def feedback(root, *, agent, session_id, event_ids, outcome):
     """An explicit citation or rating applies only to the most recent matching receipt."""
     if outcome not in ("used", "ignored") or not session_id or not event_ids:
@@ -105,7 +121,7 @@ def metrics(root, *, agent, cwd):
     policy = store.load_policy(root)
     if not policy or agent not in policy["agents"]:
         return {"status": "denied"}
-    project, _ = _project(policy, agent, cwd, "")
+    project, _ = _project(policy, agent, store.canonical_cwd(root, policy, cwd), "")
     scope = _scope(policy, agent, project)
     if not scope:
         return {"status": "denied"}

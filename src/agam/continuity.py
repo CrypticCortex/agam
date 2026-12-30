@@ -8,10 +8,11 @@ import re
 import sqlite3
 
 try:
-    from . import conversations, history_view
+    from . import conversations, history_view, work_memory
 except ImportError:
     import conversations
     import history_view
+    import work_memory
 
 
 _HEADER = (
@@ -45,6 +46,26 @@ def _project(policy, agent, cwd, prompt):
     return None, tied if all(name in names for name in tied) else []
 
 
+def _named_entity_failures(view, prompt, options):
+    """Failure notes whose Entity line names something in the prompt, newest first."""
+    found = []
+    for note in view.search(kind="failure", line="Entity", limit=None, **options) if prompt else []:
+        parsed = work_memory.parse(note["text"], explicit=work_memory.explicit_note(note))
+        entity = parsed[2].get("Entity") if parsed else None
+        if entity and re.search(r"(?<![\w-])" + re.escape(entity) + r"(?![\w-])", prompt, re.IGNORECASE):
+            found.append(note)
+    return found[:2]
+
+
+def _possible_answers(view, handoffs, options):
+    """Later events that may answer the newest handoff's open question. Nothing here closes it."""
+    parsed = work_memory.parse(handoffs[0]["text"]) if handoffs else None
+    question = parsed[2]["Open"] if parsed else "none"
+    if question.casefold() == "none" or not re.search(r"\w", question):
+        return []
+    return view.search(query=question, after=handoffs[0]["seq"], limit=3, **{**options, "work": ""})
+
+
 def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=8192, work="", turn_id=""):
     policy = conversations.load_policy(root)
     if not isinstance(agent, str) or agent not in conversations.AGENTS or policy is None:
@@ -58,7 +79,7 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
         return ""
     if budget < len(_HEADER.encode("utf-8")) + 256:
         return ""
-    project, candidates = _project(policy, agent, str(cwd), str(prompt))
+    project, candidates = _project(policy, agent, conversations.canonical_cwd(root, policy, str(cwd)), str(prompt))
     if project is None and not candidates:
         return ""
     if project is None:
@@ -71,10 +92,13 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
             relevant = view.search(query=prompt, limit=8, **options) if prompt else []
             handoffs = view.search(kind="handoff", limit=2, **options)
             failures = view.search(kind="failure", query=prompt, limit=2, **options) if prompt or work else []
+            failures = [*_named_entity_failures(view, str(prompt), options), *failures]
+            answers = _possible_answers(view, handoffs, options) if work else []
     except (OSError, TypeError, ValueError, sqlite3.Error):
         return ""
     # Preserve recent corrections, even when old notes have stronger keyword scores.
-    records = [*recent[:2], *handoffs, *failures, *relevant, *recent[2:]]
+    records = [*recent[:2], *handoffs, *failures, *relevant, *recent[2:], *answers]
+    answer_ids = {record["event_id"] for record in answers}
     packet, seen, included = _HEADER, set(), []
     remaining = budget - len(packet.encode())
     for record in records:
@@ -84,6 +108,10 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
         evidence = {key: record[key] for key in ("event_id", "source_id", "source_agent", "session_id", "turn_id", "recorded_at", "role", "supersedes", "text")}
         if record.get("kind"):
             evidence.update(kind=record["kind"], work=record["work"])
+        if record.get("via_alias"):
+            evidence["via_alias"] = record["via_alias"]
+        if record["event_id"] in answer_ids:
+            evidence["possible_answer_to"] = handoffs[0]["event_id"]
         line = json.dumps(evidence, ensure_ascii=False) + "\n"
         if len(line.encode()) > remaining:
             evidence.pop("text")

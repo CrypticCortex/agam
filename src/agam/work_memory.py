@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 
@@ -11,7 +12,21 @@ _FIELDS = {
     "handoff": ("State", "Next", "Open"),
     "decision": ("Decision",),
     "failure": ("Tried", "Failed because"),
+    "alias": ("Continues as",),
+    "alias-removed": ("No longer continues as",),
 }
+# Lines a note may add after its required ones, in this order.
+_OPTIONAL = {"failure": ("Command", "Entity")}
+_ALIASES = ("alias", "alias-removed")
+
+WITHDRAWN = "[Agam session withdrawn]"
+OBSERVED = "observed:"
+_RESERVED = ("note:", OBSERVED)
+# The exact IDs next_turn() makes. Evidence from before the prefix was reserved may hold others.
+_NOTE_TURN = re.compile(r"note:(?:initial|[0-9a-f]{64})\Z")
+
+# Views built by an older version lack rows in the tables below; only a rebuild adds them.
+INDEX_VERSION = 2
 
 # Only the authorized view needs this index. Never duplicate message bodies.
 SCHEMA = """
@@ -23,7 +38,34 @@ CREATE TABLE IF NOT EXISTS work_notes (
 CREATE UNIQUE INDEX IF NOT EXISTS current_slot ON work_notes(source_id,slot) WHERE current=1;
 CREATE INDEX IF NOT EXISTS current_work ON work_notes(source_id,work,seq DESC) WHERE current=1;
 CREATE INDEX IF NOT EXISTS recent_notes ON work_notes(source_id,kind,seq DESC) WHERE current=1;
+CREATE TABLE IF NOT EXISTS work_aliases (
+ seq INTEGER PRIMARY KEY REFERENCES events(seq),
+ source_id TEXT NOT NULL, work TEXT NOT NULL, successor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS alias_successor ON work_aliases(source_id,successor);
+CREATE TABLE IF NOT EXISTS session_runs (
+ seq INTEGER PRIMARY KEY REFERENCES events(seq),
+ source_id TEXT NOT NULL, agent TEXT NOT NULL, session_id TEXT NOT NULL,
+ position INTEGER NOT NULL, prompts INTEGER NOT NULL, second_prompt INTEGER NOT NULL, hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_position ON session_runs(source_id,agent,session_id,position);
+CREATE INDEX IF NOT EXISTS run_hash ON session_runs(source_id,agent,hash);
 """
+
+# True for event {seq} when an earlier session holds the same run up to it, and the two
+# sessions share at least two user turns. One shared opening prompt is not a fork.
+COPIED = """EXISTS (SELECT 1 FROM session_runs r
+ JOIN session_runs o ON o.source_id=r.source_id AND o.agent=r.agent AND o.hash=r.hash
+  AND o.session_id<>r.session_id AND o.seq<r.seq
+ JOIN session_runs r2 ON r2.source_id=r.source_id AND r2.agent=r.agent AND r2.session_id=r.session_id AND r2.second_prompt=1
+ JOIN session_runs o2 ON o2.source_id=o.source_id AND o2.agent=o.agent AND o2.session_id=o.session_id
+  AND o2.second_prompt=1 AND o2.hash=r2.hash
+ WHERE r.seq={seq})"""
+
+
+def reserved_turn(turn_id):
+    """Only Agam's own writers may use these turn IDs; a client that sends one is spoofing a note."""
+    return turn_id.startswith(_RESERVED)
 
 
 def format_note(kind, work, values):
@@ -31,48 +73,132 @@ def format_note(kind, work, values):
     if not WORK.fullmatch(work) or kind not in _FIELDS:
         raise ValueError("invalid_work_item")
     lines = [f"Work item: {work}"]
-    for field in _FIELDS[kind]:
-        value = values.get(field) or ("none" if field == "Open" else "")
+    for field in (*_FIELDS[kind], *_OPTIONAL.get(kind, ())):
+        value = values.get(field)
+        if value is None and field in _OPTIONAL.get(kind, ()):
+            continue
+        value = value or ("none" if field == "Open" else "")
         if not value.strip() or len(value.encode()) > 1024 or len(value.splitlines(keepends=True)) != 1:
             raise ValueError("invalid_note_field")
         if any(ord(c) < 32 for c in value):
+            raise ValueError("invalid_note_field")
+        if kind in _ALIASES and (not WORK.fullmatch(value) or value.casefold() == work.casefold()):
             raise ValueError("invalid_note_field")
         lines.append(f"{field}: {value.strip()}")
     return "\n".join(lines)
 
 
-def _parse(text):
-    if len(text) > 4096 or not text.startswith("Work item: "):
+def parse(text, *, explicit=False):
+    """Return (work, kind, fields) for an exact note.
+
+    Aliases and optional lines count only in an explicit `agam history` note, never in
+    an assistant message that happens to have the same shape.
+    """
+    if len(text) > 8192 or not text.startswith("Work item: "):
         return None
     lines = text.strip().splitlines()
     work = lines[0][len("Work item: "):].strip().casefold()
     if not WORK.fullmatch(work):
         return None
-    for kind, fields in _FIELDS.items():
-        if len(lines) != len(fields) + 1:
+    for kind, required in _FIELDS.items():
+        if kind in _ALIASES and not explicit:
             continue
-        values = []
-        for label, line in zip(fields, lines[1:]):
+        values, rest = {}, lines[1:]
+        for label in (*required, *(_OPTIONAL.get(kind, ()) if explicit else ())):
             prefix = label + ": "
-            if not line.startswith(prefix) or not line[len(prefix):].strip():
+            if rest and rest[0].startswith(prefix) and rest[0][len(prefix):].strip():
+                values[label] = rest.pop(0)[len(prefix):].strip()
+            elif label in required:
                 break
-            values.append(line[len(prefix):].strip())
         else:
-            subject = values[0].casefold() if kind == "failure" else ""
-            slot = hashlib.sha256(f"{kind}\0{work}\0{subject}".encode()).hexdigest()
-            return work, kind, slot
+            if not rest and (kind not in _ALIASES or WORK.fullmatch(values[required[0]])):
+                return work, kind, values
     return None
 
 
-def index_event(db, row):
-    """Close the old slot in the same transaction as publishing the new event."""
+def explicit_note(row):
+    return bool(_NOTE_TURN.match(row["turn_id"]))
+
+
+def _slot(work, kind, values):
+    if kind in _ALIASES:
+        # Both kinds share the slot, so a removal closes the alias and the reverse.
+        kind, subject = "alias", next(iter(values.values())).casefold()
+    else:
+        subject = values["Tried"].casefold() if kind == "failure" else ""
+    return hashlib.sha256(f"{kind}\0{work}\0{subject}".encode()).hexdigest()
+
+
+def _extend_run(db, row):
+    """Add one message to its session's running hash; a revision keeps its place and rehashes what follows."""
+    if reserved_turn(row["turn_id"]):
+        return  # A transcript copy never holds notes or observed failures.
+    session = (row["source_id"], row["source_agent"], row["session_id"])
+    where = "source_id=? AND agent=? AND session_id=?"
+    if row["supersedes"]:
+        old = db.execute("SELECT r.seq,r.position FROM session_runs r JOIN events e ON e.seq=r.seq WHERE e.event_id=?",
+                         (row["supersedes"],)).fetchone()
+        if not old:
+            return
+        db.execute("DELETE FROM session_runs WHERE seq=?", (old[0],))
+        if row["text"] == WITHDRAWN:
+            return
+        position = old[1]
+    else:
+        position = db.execute(f"SELECT COALESCE(MAX(position),0)+1 FROM session_runs WHERE {where}", session).fetchone()[0]
+    db.execute("INSERT INTO session_runs VALUES(?,?,?,?,?,0,0,'')", (row["seq"], *session, position))
+    before = db.execute(f"SELECT hash,prompts FROM session_runs WHERE {where} AND position<? ORDER BY position DESC LIMIT 1",
+                        (*session, position)).fetchone()
+    digest, prompts = before if before else ("", 0)
+    tail = db.execute(f"""SELECT seq,role,text FROM session_runs JOIN events USING(seq,source_id,session_id)
+                          WHERE {where} AND position>=? ORDER BY position""", (*session, position)).fetchall()
+    for seq, role, text in tail:
+        prompts += role == "user"
+        digest = hashlib.sha256(json.dumps([digest, role, text]).encode()).hexdigest()
+        db.execute("UPDATE session_runs SET hash=?,prompts=?,second_prompt=? WHERE seq=?",
+                   (digest, prompts, int(role == "user" and prompts == 2), seq))
+
+
+def _release_copied_notes(db, row):
+    """The second shared prompt proves a fork: undo the slots its earlier copied messages took."""
+    copies = db.execute(
+        """SELECT n.seq,n.slot,n.previous FROM work_notes n JOIN session_runs r ON r.seq=n.seq
+           WHERE r.source_id=? AND r.agent=? AND r.session_id=? AND r.seq<>? AND n.current=1
+           ORDER BY n.seq DESC""",
+        (row["source_id"], row["source_agent"], row["session_id"], row["seq"])).fetchall()
+    for seq, slot, previous in copies:
+        if not db.execute("SELECT " + COPIED.format(seq="?"), (seq,)).fetchone()[0]:
+            continue
+        db.execute("UPDATE work_notes SET current=0 WHERE seq=?", (seq,))
+        # Reopen the note it replaced, unless that note was revised or withdrawn since.
+        db.execute(
+            """UPDATE work_notes SET current=1 WHERE source_id=? AND slot=? AND seq=(
+               SELECT e.seq FROM events e WHERE e.event_id=? AND NOT EXISTS(
+                SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq))""",
+            (row["source_id"], slot, previous))
+
+
+def index_event(db, row, *, complete=True):
+    """Close the old slot in the same transaction as publishing the new event.
+
+    `complete` is false for a view from an older index version, which gets no new features.
+    """
     if row["supersedes"]:
         db.execute("UPDATE work_notes SET current=0 WHERE seq=(SELECT seq FROM events WHERE event_id=?)",
                    (row["supersedes"],))
-    parsed = _parse(row["text"]) if row["role"] == "assistant" else None
+    if complete:
+        _extend_run(db, row)
+        if db.execute("SELECT " + COPIED.format(seq="?"), (row["seq"],)).fetchone()[0]:
+            if db.execute("SELECT second_prompt FROM session_runs WHERE seq=?", (row["seq"],)).fetchone()[0]:
+                _release_copied_notes(db, row)
+            return  # A copied summary must not replace a newer one.
+    parsed = parse(row["text"], explicit=explicit_note(row)) if row["role"] == "assistant" else None
     if not parsed:
         return
-    work, kind, slot = parsed
+    work, kind, values = parsed
+    if kind in _ALIASES and not complete:
+        return
+    slot = _slot(work, kind, values)
     source = row["source_id"]
     prior = db.execute(
         """SELECT n.seq, e.event_id FROM work_notes n JOIN events e ON e.seq=n.seq
@@ -84,6 +210,9 @@ def index_event(db, row):
         "INSERT INTO work_notes(seq,source_id,work,kind,slot,current,previous) VALUES(?,?,?,?,?,1,?)",
         (row["seq"], source, work, kind, slot, prior[1] if prior else row["supersedes"]),
     )
+    if kind == "alias":
+        db.execute("INSERT INTO work_aliases(seq,source_id,work,successor) VALUES(?,?,?,?)",
+                   (row["seq"], source, work, values["Continues as"].casefold()))
 
 
 def next_turn(db, source, agent, session, redacted):
