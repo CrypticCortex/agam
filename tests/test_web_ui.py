@@ -212,7 +212,8 @@ def test_vault_access_matches_the_registry(home):
     result = data.vaults({})
     assert [vault["name"] for vault in result["vaults"]] == ["Craft", "Fixes"]
     assert not result["published"]
-    assert result["vaults"][0]["readable"] == [False, False, False]
+    assert result["vaults"][0]["readable"] is False
+    assert result["vaults"][0]["entities"] is None
 
 
 def test_launchd_job_runs_without_the_checkout(home):
@@ -297,16 +298,29 @@ def test_ui_command_signs_the_browser_in(client, monkeypatch, capsys):
 
     port = client.port
     monkeypatch.setenv("AGAM_UI_PORT", str(port))
-    opened = []
-    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    monkeypatch.setenv("AGAM_DATA_HOME", "/elsewhere")  # the service ignores this
+    seen = {}
+
+    def browser(address):
+        page = Path(address.removeprefix("file://"))
+        seen.update(page=page, mode=page.stat().st_mode & 0o777)
+        target = page.read_text().split('replace("')[1].split('"')[0]
+        seen["address"], _, ticket = target.partition("/#ticket=")
+        seen["ticket"] = ticket
+        seen["reply"] = client("/api/session", key=False, X_Agam_Ticket=ticket)
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", browser)
     assert cli.main(["ui"]) == 0
-    address, _, ticket = opened[0].partition("/#ticket=")
-    assert address == f"http://127.0.0.1:{port}"
-    assert ticket not in capsys.readouterr().out
-    reply, body = client("/api/session", key=False, X_Agam_Ticket=ticket)
+    assert seen["address"] == f"http://127.0.0.1:{port}"
+    assert seen["mode"] == 0o600 and not seen["page"].exists()
+    assert seen["ticket"] not in capsys.readouterr().out
+    reply, body = seen["reply"]
     assert reply.status == 200
     token = json.loads(body)["token"]
-    assert client("/api/home", key=False, Authorization=f"Bearer {token}")[0].status == 200
+    assert client("/api/health", key=False, Authorization=f"Bearer {token}")[0].status == 200
+    # A copied ticket is useless once the browser has used it.
+    assert client("/api/session", key=False, X_Agam_Ticket=seen["ticket"])[0].status == 401
 
 
 def test_ui_command_reports_a_stopped_service(home, monkeypatch, capsys):
@@ -316,3 +330,82 @@ def test_ui_command_reports_a_stopped_service(home, monkeypatch, capsys):
         monkeypatch.setenv("AGAM_UI_PORT", str(unused.server_address[1]))
     assert cli.main(["ui"]) == 1
     assert "nothing answers" in capsys.readouterr().err
+
+
+def test_last_sync_ignores_runs_without_an_agent(home):
+    logs = home / ".agam" / "logs"
+    logs.mkdir()
+    log = logs / "watchdog.log"
+    log.write_text(
+        "[2026-01-01T00:00:00Z] drain-done ok=1 err=0 retry=0\n"
+        "[2026-01-01T00:05:00Z] no-invoker queue-depth=5\n"
+    )
+    assert data.health({})["sync"] == {
+        "running": True, "fix": "", "last_run": 1767225600, "blocked": True,
+    }
+    with log.open("a") as stream:
+        stream.write("[2026-01-01T00:10:00Z] queue-empty invoker=host\n")
+    assert data.health({})["sync"]["blocked"] is False
+
+
+def test_agent_is_connected_only_when_every_hook_is_registered(home):
+    from agam.agents.claude import ClaudeAgent
+
+    ClaudeAgent().install(home)
+    state = lambda: {a["name"]: a["connected"] for a in data.health({})["agents"]}  # noqa: E731
+    assert state() == {"Claude Code": True, "Cursor": False, "Codex": False}
+    settings = home / ".claude" / "settings.json"
+    content = json.loads(settings.read_text())
+    del content["hooks"]["Stop"]
+    settings.write_text(json.dumps(content))
+    assert state()["Claude Code"] is False
+
+
+def test_damaged_graph_still_leaves_home_and_health_readable(client, home):
+    graph = home / ".agam" / "knowledge" / "graph.db"
+    raw = bytearray(graph.read_bytes())
+    raw[4096:] = b"\xff" * (len(raw) - 4096)
+    graph.write_bytes(raw)
+    for name in ("home", "health"):
+        assert client(f"/api/{name}")[0].status == 200
+    assert data.health({})["memory"]["state"] == "graph_unreadable"
+    reply, body = client("/api/memory")
+    assert reply.status == 503 and json.loads(body) == {"error": "graph_unreadable"}
+
+
+def test_memory_list_can_keep_its_expanded_length(home, monkeypatch):
+    monkeypatch.setattr(data, "PAGE_SIZE", 1)
+    assert len(data.memory({})["items"]) == 1
+    assert len(data.memory({"limit": "2"})["items"]) == 2
+
+
+def test_reviews_are_found_without_a_pointer(home, monkeypatch):
+    from agam.review_queue import ReviewQueue
+
+    scopes = home / ".agam" / "knowledge" / "scopes"
+    scopes.mkdir()
+    assert data._read_reviews() == []
+    (scopes / "active.json").write_text("{}")
+    called = []
+    monkeypatch.setattr(ReviewQueue, "discover", classmethod(lambda cls, root: called.append(root) or (_ for _ in ()).throw(OSError())))
+    with pytest.raises(data.Unavailable):
+        data._read_reviews()
+    assert called
+
+
+def test_service_ignores_python_files_in_the_home_folder(home):
+    command = plistlib.loads(service.install(home, "mac").read_bytes())
+    (home / "queue.py").write_text("raise SystemExit('shadowed')")
+    monkey = [*command["ProgramArguments"][:-2], "-c", "import queue; print(queue.__file__)"]
+    result = subprocess.run(monkey, cwd=home, env=command["EnvironmentVariables"], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and str(home) not in result.stdout
+
+
+def test_ui_failure_does_not_stop_the_install(home, monkeypatch, capsys):
+    from agam import installer
+
+    monkeypatch.setattr(service, "install", lambda *_: (_ for _ in ()).throw(OSError("no space")))
+    answers = {"name": "a", "primary-goal": "b", "projects-dir": "c", "platform": "mac", "container-mode": "none", "bootstrap-now": False}
+    result = installer.run_install(answers, targets=["claude"], home=home, write_plist=True)
+    assert result.wrote_plist and not result.wrote_ui
+    assert "web UI not installed (no space)" in capsys.readouterr().err

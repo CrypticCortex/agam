@@ -167,7 +167,8 @@ const drawGraph = (() => {
       scene.clock += seconds;
       if (scene.clock > scene.next) {
         const starts = scene.nodes.filter((node) => node.word && node.links.length);
-        send(pick || starts[Math.floor(Math.random() * starts.length)], pick ? 2 : 0);
+        const start = pick || starts[Math.floor(Math.random() * starts.length)];
+        if (start) send(start, pick ? 2 : 0);
         scene.next = scene.clock + 0.7 + Math.random() * 0.8;
       }
       const arrived = [];

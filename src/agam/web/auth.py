@@ -21,7 +21,8 @@ TICKET_SECONDS = 120
 
 
 def key_path() -> Path:
-    return paths.sealed_knowledge_dir() / "ui.key"
+    # The service always serves ~/.agam, whatever AGAM_DATA_HOME says in a shell.
+    return paths._home() / ".agam" / "knowledge" / "sealed" / "ui.key"
 
 
 def load_key(*, create: bool = False) -> bytes | None:

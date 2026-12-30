@@ -586,7 +586,11 @@ def run_install(
     if write_plist or systemd_files:
         from agam.web import service as ui_service
 
-        wrote_ui = ui_service.install(home, resolved.platform) is not None
+        try:
+            wrote_ui = ui_service.install(home, resolved.platform) is not None
+        except (OSError, ValueError) as exc:
+            # The UI is optional: the hooks and the watchdog must still start.
+            print(f"[agam init] WARNING: web UI not installed ({exc})", file=sys.stderr)
 
     return MultiInstallResult(
         home=home,
