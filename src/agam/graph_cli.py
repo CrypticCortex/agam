@@ -49,10 +49,10 @@ def withdraw_session(agent: str, session_id: str) -> dict:
 
     from .tools.graph_sources import withdraw
 
-    kg = _kg_path()
-    if not kg.exists():
-        return {"status": "missing", "closed": []}
     try:
+        kg = _kg_path()
+        if not kg.exists():
+            return {"status": "missing", "closed": []}
         return withdraw(kg, agent, session_id)
     except (OSError, sqlite3.Error) as error:
         return {"status": "failed", "closed": [], "reason": str(error)}
