@@ -314,3 +314,34 @@ def test_successor_handoff_closes_the_predecessor_question(history, capsys, term
     assert any("via_alias" in r for r in packet(history)[1])
     handoff(history, capsys, "")
     assert answers(packet(history)[1]) == []
+
+
+def test_prompt_that_names_an_item_gets_its_notes_and_answers(history, capsys, terminal):
+    old = decide(history, capsys, "PR-41", "keep the old parser")["event_id"]
+    asked = handoff(history, capsys, "which launch date?", work="PR-42")["event_id"]
+    joined = alias(history, capsys, "PR-41", "PR-42")["event_id"]
+    capture(history, turn_id="t2", text="The launch date is Friday.")
+    for number in range(8):
+        capture(history, turn_id=f"later-{number}", text=f"Unrelated chatter {number}.")
+
+    _, records = packet(history, work="", prompt="Please continue pr-42.")
+
+    found = {record["event_id"]: record for record in records}
+    assert answers(records) == [("The launch date is Friday.", asked)]
+    assert found[old]["via_alias"] == joined
+    _, records = packet(history, work="", prompt="Please continue PR-421.")
+    assert not {old, asked} & {record["event_id"] for record in records if record.get("via_alias")}
+    assert answers(records) == []
+
+
+def test_ordinary_word_does_not_select_a_work_item(history, capsys):
+    handoff(history, capsys, "which launch date?", work="ship")
+    capture(history, turn_id="t2", text="The launch date is Friday.")
+    assert answers(packet(history, work="", prompt="ship it")[1]) == []
+
+
+def test_named_item_of_an_unreadable_source_stays_hidden(history):
+    from agam import history_view, conversations as store
+    policy = store.load_policy(history[0])
+    with history_view.reader(history[0], "codex", policy) as view:
+        assert view.named_work("PR-42", project="private") == ""

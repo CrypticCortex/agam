@@ -47,6 +47,24 @@ class HistoryView:
         rows = self.db.execute(f"SELECT event_id,source_id FROM events WHERE event_id IN ({marks})", ids)
         return {event: source for event, source in rows if source in self.sources}
 
+    def named_work(self, text, *, project):
+        """The first known work item that ``text`` names, or an empty string.
+
+        A key made only of letters is skipped, because it can be an ordinary word.
+        """
+        if not self.indexed or project not in self.sources:
+            return ""
+        keys = [key.rstrip("._-").casefold() for key in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]*", str(text)[:65536])]
+        keys = [key for key in dict.fromkeys(keys) if work_memory.WORK.fullmatch(key) and not key.isalpha()][:100]
+        marks = ",".join("?" for _ in keys)
+        known = {row[0] for row in self.db.execute(
+            f"SELECT work FROM work_notes WHERE source_id=? AND current=1 AND work IN ({marks})", (project, *keys))}
+        if self.complete:
+            known.update(row[0] for row in self.db.execute(
+                f"SELECT a.successor FROM work_aliases a JOIN work_notes n ON n.seq=a.seq AND n.current=1 "
+                f"WHERE a.source_id=? AND a.successor IN ({marks})", (project, *keys)))
+        return next((key for key in keys if key in known), "")
+
     def search(self, *, query="", limit=12, project="", exclude_session="", event_id="", work="", kind="",
                after=0, line="", observed=False):
         """Return matching current events.

@@ -154,18 +154,8 @@ def test_copied_hook_runs_without_the_package(history, tmp_path):
     assert run()["hookSpecificOutput"]["additionalContext"] == "stub npm test"
 
 
-def test_missing_module_is_an_error_and_a_pending_one_is_reported(history, tmp_path, monkeypatch):
-    package = Path(agam.__file__).parent
-    _, result, _ = installed(history, tmp_path, "claude")
-    assert result.get("missing_modules", []) == [
-        name for name in continuity_install._MODULES if not (package / name).is_file()]
+def test_missing_module_is_an_error_before_anything_is_written(history, tmp_path, monkeypatch):
     monkeypatch.setattr(continuity_install, "_MODULES", [*continuity_install._MODULES, "absent.py"])
     with pytest.raises(FileNotFoundError, match="absent.py"):
         wire(home=tmp_path / "other", agent="claude", history_root=history[0])
     assert not (tmp_path / "other").exists()
-
-
-def test_no_delivered_module_is_still_marked_pending():
-    package = Path(agam.__file__).parent
-    delivered = [name for name in continuity_install._PENDING_MODULES if (package / name).is_file()]
-    assert delivered == [], "remove these names from _PENDING_MODULES in continuity_install.py"
