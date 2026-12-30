@@ -242,8 +242,9 @@ def test_installed_hooks_share_traces_across_agents(history, tmp_path):
         wire(home=home, agent=agent, history_root=root)
     claude_cfg = json.loads((home / ".claude" / "settings.json").read_text())
     codex_cfg = json.loads((home / ".codex" / "hooks.json").read_text())
-    [claude_block] = claude_cfg["hooks"]["PreToolUse"]
-    [codex_block] = codex_cfg["hooks"]["PreToolUse"]
+    [claude_block, claude_bash] = claude_cfg["hooks"]["PreToolUse"]
+    [codex_block, codex_bash] = codex_cfg["hooks"]["PreToolUse"]
+    assert claude_bash["matcher"] == codex_bash["matcher"] == "Bash"
     assert claude_block["matcher"] == "Edit|Write|MultiEdit|NotebookEdit"
     assert codex_block["matcher"] == "apply_patch"
     assert (home / ".codex" / "hooks" / "agam-continuity" / "activity.py").exists()

@@ -4,26 +4,38 @@
 Claude and Codex edit events also feed live activity traces: PreToolUse gives an
 overlap note, PostToolUse records the edit. Their start/prompt events receive
 other sessions' recent edits (see activity.py).
+
+Before a shell command, a matching note about a failed approach is shown. Claude's
+failed commands are recorded as observations (see failures.py).
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
 
 try:
-    from agam import activity, conversations, recall_receipts
+    from agam import activity, conversations, recall_receipts, repo_identity
     from agam.continuity import context_for
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import activity
     import conversations
     import recall_receipts
+    import repo_identity
     from continuity import context_for
+
+try:
+    # From the same place as conversations. `agam history wire` reports it when it is missing.
+    failures = importlib.import_module(conversations.__name__.replace("conversations", "failures"))
+except ImportError:
+    failures = None
 
 
 _EVENTS = {
@@ -38,6 +50,8 @@ _EVENTS = {
 _ACTIVITY_AGENTS = ("claude", "codex")
 # A Write or patch payload holds the whole new file (and PostToolUse adds the tool response).
 _MAX_EDIT_PAYLOAD_BYTES = 64 * 1024 * 1024
+# Tool payloads carry file content or a whole script, so only they may exceed the conversation limit.
+_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 
 
 def _edit(payload, *, event, agent, root, session, cwd):
@@ -60,6 +74,38 @@ def _edit(payload, *, event, agent, root, session, cwd):
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}} if note else {}
+
+
+def _command(payload):
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    return command if payload.get("tool_name") == "Bash" and isinstance(command, str) else ""
+
+
+def _advice(payload, *, agent, root, session, cwd):
+    """A note about a failed approach that starts like this command. Never blocks it."""
+    command = _command(payload)
+    if not command or failures is None:
+        return {}
+    try:
+        note = failures.advice(root, agent=agent, session_id=session, cwd=cwd, command=command)
+    except Exception:  # Advice is optional, so no fault in it may reach the command.
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}} if note else {}
+
+
+def _observe(payload, *, agent, root, session, turn, cwd):
+    """Record a command that ran and failed. An interrupt, or an error with no exit code, is not one."""
+    command, error = _command(payload), payload.get("error")
+    exit_line = re.match(r"Exit code \d+(?=\s|$)", error) if isinstance(error, str) else None
+    if command and exit_line and not payload.get("is_interrupt") and failures is not None:
+        try:
+            # Only the exit code: the rest is command output, which is not part of the observation.
+            failures.observe(root, agent=agent, session_id=session, turn_id=turn, cwd=cwd,
+                             command=command, error=exit_line[0])
+        except Exception:
+            pass
+    return {}
 
 
 def _live(root, *, agent, session, cwd, prompt, fresh):
@@ -86,7 +132,8 @@ def handle(payload, *, agent, root):
     start, prompt_event, response_event, turn_key, session_key = _EVENTS[agent]
     event = payload.get("hook_event_name")
     edit = event in ("PreToolUse", "PostToolUse") and agent in _ACTIVITY_AGENTS
-    if event not in (start, prompt_event, response_event) and not edit:
+    failed = event == "PostToolUseFailure" and agent == "claude"
+    if event not in (start, prompt_event, response_event) and not edit and not failed:
         return {}
     policy = conversations.load_policy(root)
     if policy is None:
@@ -97,6 +144,13 @@ def handle(payload, *, agent, root):
     if agent == "cursor" and not cwd:
         roots = payload.get("workspace_roots", [])
         cwd = roots[0] if isinstance(roots, list) and len(roots) == 1 else ""
+    # Conversation history follows the repository. Activity keeps the real directory: the same
+    # relative path in two checkouts is a different file.
+    place = repo_identity.canonical_cwd(root, policy, cwd)
+    if failed:
+        return _observe(payload, agent=agent, root=root, session=session, turn=payload.get(turn_key, ""), cwd=place)
+    if event == "PreToolUse" and payload.get("tool_name") == "Bash":
+        return _advice(payload, agent=agent, root=root, session=session, cwd=place)
     if edit:
         return _edit(payload, event=event, agent=agent, root=root, session=session, cwd=cwd)
     output = {}
@@ -107,19 +161,19 @@ def handle(payload, *, agent, root):
             output["systemMessage"] = "Agam capture incomplete: stable_turn_id_missing. Retain the source transcript for recovery."
         else:
             result = conversations.capture(root, agent=agent, session_id=session, turn_id=turn,
-                                           role="user" if event == prompt_event else "assistant", text=body, cwd=cwd)
+                                           role="user" if event == prompt_event else "assistant", text=body, cwd=place)
             if event == response_event and result["status"] == "ready":
                 try:
                     recall_receipts.record_citations(root, agent=agent, session_id=session, text=body)
                 except (OSError, TypeError, ValueError, sqlite3.Error):
                     pass
-            if result["status"] not in ("ready", "disabled") and not (result["status"] == "denied" and _outside_every_source(policy, cwd)):
+            if result["status"] not in ("ready", "disabled") and not (result["status"] == "denied" and _outside_every_source(policy, place)):
                 output["systemMessage"] = "Agam capture state: " + result["status"] + "; " + result.get("reason", "publication_pending")
     if event in (start, prompt_event):
         # Cursor drops beforeSubmitPrompt context, so never count it as injected.
         receipt = "start" if event == start else payload.get(turn_key, "")
         packet = "" if agent == "cursor" and event == prompt_event else context_for(
-            root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""),
+            root, agent=agent, session_id=session, cwd=place, prompt=payload.get("prompt", ""),
             limit_bytes=6144, turn_id=receipt,
         )
         live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""), fresh=event == start)
@@ -146,9 +200,8 @@ def main():
         if len(raw) > _MAX_EDIT_PAYLOAD_BYTES:
             raise ValueError("payload_too_large")
         payload = json.loads(raw)
-        # Edit payloads carry file content, so only they may exceed the conversation limit.
-        edit = isinstance(payload, dict) and payload.get("hook_event_name") in ("PreToolUse", "PostToolUse")
-        if not edit and len(raw) > conversations.MAX_TEXT_BYTES + 65536:
+        tool = isinstance(payload, dict) and payload.get("hook_event_name") in _TOOL_EVENTS
+        if not tool and len(raw) > conversations.MAX_TEXT_BYTES + 65536:
             raise ValueError("payload_too_large")
         result = handle(payload, agent=arguments.agent, root=arguments.history_root)
     except (OSError, ValueError, TypeError, sqlite3.Error):
