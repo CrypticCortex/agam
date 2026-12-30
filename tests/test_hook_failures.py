@@ -159,3 +159,35 @@ def test_missing_module_is_an_error_before_anything_is_written(history, tmp_path
     with pytest.raises(FileNotFoundError, match="absent.py"):
         wire(home=tmp_path / "other", agent="claude", history_root=history[0])
     assert not (tmp_path / "other").exists()
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_installed_hooks_with_the_real_failures_module(history, tmp_path, capsys, agent):
+    """The copied hooks, from a linked worktree: a failure is only observed, a note gives advice once."""
+    from .test_work_memory import command as history_command
+    root, project, _ = history
+    repository(project)
+    linked = tmp_path / "linked"
+    git(project, "worktree", "add", "-q", str(linked))
+    _, _, hooks = installed(history, tmp_path, agent)
+
+    def run(event, session, **fields):
+        [group] = [group for group in hooks[event] if group["matcher"] == "Bash"]
+        words = shlex.split(group["hooks"][0]["command"])
+        payload = dict(hook_event_name=event, session_id=session, prompt_id="p", turn_id="p", cwd=str(linked),
+                       tool_name="Bash", tool_input={"command": "npm test --token hunter2hunter2"}, **fields)
+        done = subprocess.run([words[0], "-B", "-S", *words[1:]], input=json.dumps(payload), text=True, capture_output=True, check=True)
+        assert done.stderr == ""
+        return json.loads(done.stdout)
+
+    if agent == "claude":
+        for code in ("1", "2", "2"):  # One turn, two different failures and a repeat.
+            assert run("PostToolUseFailure", "one", error=f"Exit code {code}\nOUTPUT BODY") == {}
+        texts = [item["text"] for item in conversations.search(root, agent="codex", observed=True)]
+        assert sorted(text.splitlines()[-1] for text in texts) == ["Exit code: 1", "Exit code: 2"]
+        assert "npm test" in texts[0] and "hunter2" not in str(texts) and "OUTPUT BODY" not in str(texts)
+    assert run("PreToolUse", "two") == {}
+    history_command(history, capsys, "failure", "npm test", "--reason", "port is shared", "--work", "ci", "--command", "npm test")
+    output = run("PreToolUse", "two")["hookSpecificOutput"]
+    assert set(output) == {"hookEventName", "additionalContext"} and "port is shared" in output["additionalContext"]
+    assert run("PreToolUse", "two") == {}
