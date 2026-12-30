@@ -90,14 +90,17 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
         with history_view.reader(root, agent, policy) as view:
             recent = view.search(limit=6, **options)
             relevant = view.search(query=prompt, limit=8, **options) if prompt else []
-            handoffs = view.search(kind="handoff", limit=2, **options)
+            # A prompt that names a known item gets that item's notes without a command.
+            named = work or view.named_work(prompt, project=project)
+            handoffs = view.search(kind="handoff", limit=2, **{**options, "work": named})
+            item_notes = view.search(limit=4, **{**options, "work": named}) if named and not work else []
             failures = view.search(kind="failure", query=prompt, limit=2, **options) if prompt or work else []
             failures = [*_named_entity_failures(view, str(prompt), options), *failures]
-            answers = _possible_answers(view, handoffs, options) if work else []
+            answers = _possible_answers(view, handoffs, options) if named else []
     except (OSError, TypeError, ValueError, sqlite3.Error):
         return ""
     # Preserve recent corrections, even when old notes have stronger keyword scores.
-    records = [*recent[:2], *handoffs, *failures, *relevant, *recent[2:], *answers]
+    records = [*recent[:2], *handoffs, *item_notes, *failures, *relevant, *recent[2:], *answers]
     answer_ids = {record["event_id"] for record in answers}
     packet, seen, included = _HEADER, set(), []
     remaining = budget - len(packet.encode())

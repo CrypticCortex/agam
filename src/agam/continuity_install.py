@@ -20,9 +20,6 @@ _MARKER = "agam-continuity/conversation_capture.py"
 # Every module the copied hook imports; the hooks run from one folder.
 _MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "cursor_activity.py", "work_memory.py", "history_view.py",
             "recall_receipts.py", "failures.py"]
-# Modules another build lane still has to deliver. A test fails once one exists, so that the
-# name is removed here and a missing file becomes an error again.
-_PENDING_MODULES = {"failures.py"}
 
 
 def _atomic_update(path, data):
@@ -99,7 +96,7 @@ def wire(*, home, agent, history_root):
     package = Path(__file__).parent
     # copy_files skips a file that is not there, so check first.
     missing = [name for name in _MODULES if not (package / name).is_file()]
-    if set(missing) - _PENDING_MODULES:
+    if missing:
         raise FileNotFoundError("continuity_module_missing: " + ", ".join(missing))
     folder = Path(home) / ("." + agent)
     configuration = folder / ("settings.json" if agent == "claude" else "hooks.json")
@@ -139,6 +136,4 @@ def wire(*, home, agent, history_root):
     result = {"agent": agent, "configured": True, "restart_required": True,
             "policy": policy["agents"][agent]["profile"], "backup": str(backup) if backup else None,
             "permissions_changed": False}
-    if missing:
-        result["missing_modules"] = missing
     return result
