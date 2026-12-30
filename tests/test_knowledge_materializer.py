@@ -706,3 +706,30 @@ def test_output_root_with_symlinked_parent_is_rejected(tmp_path):
         _publish(source, staging, alias_parent / "scopes", classified, version="v-escape")
 
     assert error.value.code == "invalid_output_root"
+
+
+def test_session_evidence_stays_out_of_published_stores(tmp_path, monkeypatch):
+    from agam.tools import graph_sources
+
+    seed = _seed_source
+
+    def seed_with_evidence(path):
+        seed(path)
+        with sqlite3.connect(path) as db:
+            for entity_id in (1, 2, 8, 10):
+                graph_sources.record_source(db, entity_id, ("claude", "secret-session"), existed=False)
+        graph_sources.claim_markdown(path, ("claude", "secret-session"), [("AGAM.md", "t")])
+        assert graph_sources.withdraw(path, "claude", "secret-session")["closed"]
+
+    monkeypatch.setitem(globals(), "_seed_source", seed_with_evidence)
+    source, _, scopes_root, _, _ = _materialize(tmp_path)
+    assert b"secret-session" in source.read_bytes()
+    stores = list(scopes_root.rglob("graph.db"))
+    assert len(stores) == 3
+    for store in stores:
+        assert b"secret-session" not in store.read_bytes()
+        with sqlite3.connect(store) as db:
+            assert not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name IN "
+                "('fact_sources','withdrawn_sessions','markdown_sources')").fetchone()
+            assert db.execute("SELECT 1 FROM properties WHERE value='obsolete'").fetchone()
