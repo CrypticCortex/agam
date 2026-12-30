@@ -340,8 +340,9 @@ def test_ordinary_word_does_not_select_a_work_item(history, capsys):
     assert answers(packet(history, work="", prompt="ship it")[1]) == []
 
 
-def test_named_item_of_an_unreadable_source_stays_hidden(history):
-    from agam import history_view, conversations as store
-    policy = store.load_policy(history[0])
-    with history_view.reader(history[0], "codex", policy) as view:
+def test_named_item_of_an_unreadable_source_stays_hidden(history, capsys):
+    from agam import conversations as store, history_view
+    handoff(history, capsys, "", work="PR-42")
+    with history_view.reader(history[0], "codex", store.load_policy(history[0])) as view:
+        assert view.named_work("PR-42", project="agam") == "pr-42"
         assert view.named_work("PR-42", project="private") == ""
