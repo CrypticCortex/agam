@@ -30,9 +30,8 @@ agam history context --agent codex --root ~/.agam-history --session review-2 --w
 
 ## Remaining gaps
 
-The [roadmap](../../tasks.md#next-work) tracks user-confirmed aliases,
-fork deduplication and evidence links from distilled graph facts. A shared
-work key helps only once the agent knows which key to ask for.
+[Aliases, fork deduplication and named work items](../memory-coordination.md#work-items)
+now cover the three details above. A person still has to state each alias once.
 
 The reporting tool still owns tracker and chat queries and the user's two
 output styles. Agam supplies the permitted evidence for those reports.
