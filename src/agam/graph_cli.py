@@ -33,6 +33,7 @@ def _operator_allowed() -> bool:
 _REPORT_USAGE = """\
 Evidence and reports:
     kg retract --agent <a> --session <id>         Withdraw a session and close facts only it supports
+    kg receipts                                   Count recalled entities and those replies named
 """
 
 
@@ -79,6 +80,25 @@ def _cmd_retract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_receipts(_args: argparse.Namespace) -> int:
+    from .tools import graph_receipts
+
+    agents, entities = graph_receipts.counts(_kg_path().with_name(graph_receipts.FILENAME))
+    print(f"{'agent':<8} {'sessions':>8} {'shown':>6}  used")
+    for agent in ("claude", "codex", "cursor"):
+        if agent == "cursor":
+            # Cursor reads a rendered rule file, not the recall hook.
+            sessions = shown = "-"
+        else:
+            sessions, shown, used = agents.get(agent, (0, 0, 0))
+        print(f"{agent:<8} {sessions:>8} {shown:>6}  {used if agent == 'claude' else 'not measured'}")
+    if entities:
+        print("Most shown (used counts Claude only):")
+        for name, (shown, used) in list(entities.items())[:10]:
+            print(f"  {name}: shown {shown}, used {used}")
+    return 0
+
+
 def _report_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agam kg")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -86,6 +106,8 @@ def _report_parser() -> argparse.ArgumentParser:
     retract.add_argument("--agent", required=True, choices=("claude", "codex", "cursor"))
     retract.add_argument("--session", required=True)
     retract.set_defaults(run=_cmd_retract)
+    receipts = commands.add_parser("receipts", help="Count recalled entities.")
+    receipts.set_defaults(run=_cmd_receipts)
     return parser
 
 
@@ -99,7 +121,7 @@ def graph_command(args: list[str]) -> int:
         from .tools.knowledge_graph import __doc__ as usage
         print(usage + _REPORT_USAGE)
         return 0
-    if args[0] in ("retract",):
+    if args[0] in ("retract", "receipts"):
         try:
             options = _report_parser().parse_args(args)
         except SystemExit as stop:

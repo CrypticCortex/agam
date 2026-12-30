@@ -40,10 +40,12 @@ _tools = Path(__file__).resolve().parent.parent / "tools"
 if (_tools / "agam" / "knowledge_graph.py").is_file():
     _tools = _tools / "agam"
 if __package__:
+    from ..tools import graph_receipts
     from ..tools.graph_sources import is_withdrawn, known_source
     from ..tools.knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 else:
     sys.path.insert(0, str(_tools))
+    import graph_receipts
     from graph_sources import is_withdrawn, known_source
     from knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 
@@ -184,6 +186,17 @@ def main():
 
     # Record the source agent for provenance stamping on entities.
     agent = data.get("agent") or os.environ.get("AGAM_SOURCE_AGENT", "unknown")
+
+    # Claude's Stop payload carries the reply; the watchdog's entry does not. Every
+    # turn can use a recalled entity, so do this before the once-per-session exit.
+    reply = data.get("last_assistant_message")
+    if isinstance(reply, str) and isinstance(session_id, str):
+        try:
+            graph_receipts.mark_used(
+                DB_PATH.with_name(graph_receipts.FILENAME), "claude", session_id, reply
+            )
+        except Exception:
+            pass
 
     # Dedup: only run once per session. Sanitize session_id first so a hostile
     # or malformed id (slashes, ..) can't escape the temp dir.
