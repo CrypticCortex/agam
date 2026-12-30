@@ -170,18 +170,15 @@ def _release_copied_notes(db, row):
         if not db.execute("SELECT " + COPIED.format(seq="?"), (seq,)).fetchone()[0]:
             continue
         db.execute("UPDATE work_notes SET current=0 WHERE seq=?", (seq,))
-        # Reopen the note it replaced, unless that note was revised or withdrawn since.
-        db.execute(
-            """UPDATE work_notes SET current=1 WHERE source_id=? AND slot=? AND seq=(
-               SELECT e.seq FROM events e WHERE e.event_id=? AND NOT EXISTS(
-                SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq))""",
-            (row["source_id"], slot, previous))
+        # Reopen the note it replaced. Readers still leave it out if it was revised or withdrawn since.
+        db.execute("UPDATE work_notes SET current=1 WHERE source_id=? AND slot=? AND seq=(SELECT seq FROM events WHERE event_id=?)",
+                   (row["source_id"], slot, previous))
 
 
 def index_event(db, row, *, complete=True):
     """Close the old slot in the same transaction as publishing the new event.
 
-    `complete` is false for a view from an older index version, which gets no new features.
+    `complete` is false for a view from an older index version: its runs would lack earlier messages.
     """
     if row["supersedes"]:
         db.execute("UPDATE work_notes SET current=0 WHERE seq=(SELECT seq FROM events WHERE event_id=?)",
@@ -196,8 +193,6 @@ def index_event(db, row, *, complete=True):
     if not parsed:
         return
     work, kind, values = parsed
-    if kind in _ALIASES and not complete:
-        return
     slot = _slot(work, kind, values)
     source = row["source_id"]
     prior = db.execute(

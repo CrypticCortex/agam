@@ -150,8 +150,10 @@ def test_prompt_naming_the_entity_brings_an_old_note(history, capsys):
         packet = context_for(history[0], agent="codex", session_id="r", cwd=str(history[1]), prompt=prompt)
         return [json.loads(line)["event_id"] for line in packet.splitlines()[1:]]
 
-    assert event in ask("restart the buildagent, restart")
-    assert event not in ask("restart the buildagents, restart")
+    # Text search reads only the first words of a prompt; the entity can come later.
+    words = "restart " * 20
+    assert event in ask(words + "the buildagent")
+    assert event not in ask(words + "the buildagents")
 
 
 def test_observed_failure_is_listed_but_never_recalled_or_advised(history, capsys):
