@@ -248,6 +248,14 @@ def test_missing_graph_is_reported(kg, capsys):
     assert not kg.exists()
 
 
+def test_an_unreadable_graph_directory_is_a_failure_not_missing(kg, monkeypatch):
+    def denied(*_, **__):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(pathlib.Path, "exists", denied)
+    assert graph_cli.withdraw_session("claude", "s1")["status"] == "failed"
+
+
 def test_scoped_recall_cannot_retract(kg, monkeypatch):
     monkeypatch.setenv("AGAM_RECALL_AGENT", "codex")
     assert cli.main(["kg", "retract", "--agent", "claude", "--session", "s1"]) == 1
