@@ -25,6 +25,7 @@ import datetime
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -593,6 +594,25 @@ def _append_work_log(body_path: pathlib.Path, project: str, today: str, now: str
     return True
 
 
+def _claim_markdown(agent: str, sid: str, entries: list) -> bool:
+    """Record Markdown titles for this session. False when it was withdrawn.
+
+    Raises sqlite3.Error when the graph cannot answer, so the caller can retry.
+    """
+    kg = os.environ.get("AGAM_KG_PATH")
+    if not kg or not os.path.exists(kg):
+        return True
+    sys.path.insert(0, str(TOOLS))
+    try:
+        from graph_sources import claim_markdown, known_source
+    except ImportError:
+        return True  # Tools from before withdrawal existed.
+    finally:
+        sys.path.remove(str(TOOLS))
+    source = known_source(agent, sid)
+    return source is None or claim_markdown(kg, source, entries) is not None
+
+
 JSON_SCHEMA_HINT = """
 
 ## Output format
@@ -663,6 +683,16 @@ def main() -> int:
         log(sid, "graph-only-done", graph_update_ok=graph_update_ok)
         return 0 if graph_update_ok else 1
 
+    # A withdrawn session's transcript may still be queued. Stop before the
+    # models read it. The writes below check again, because this can take minutes.
+    try:
+        if not _claim_markdown(agent, sid, []):
+            log(sid, "source-withdrawn")
+            return 0
+    except sqlite3.Error as error:
+        log(sid, "withdrawal-check-failed", error=str(error))
+        return 1
+
     today = time.strftime("%Y-%m-%d")
     now = time.strftime("%H:%M")
 
@@ -718,6 +748,12 @@ def main() -> int:
             work_log_details["structured_output_ok"] = codex_output_ok
         log(sid, "work-log-done", **work_log_details)
         if has_body and r.returncode == 0 and codex_output_ok:
+            skipped = wlog_out.read_text().strip().upper() in ("", "SKIP")
+            if not skipped and not _claim_markdown(
+                agent, sid, [(WORK_LOG_PATH.name, f"{today} {now} | {project}")]
+            ):
+                log(sid, "source-withdrawn")
+                return 0
             appended = _append_work_log(wlog_out, project, today, now, sid, mode=cutoff_mode)
             if appended:
                 _record_work_log_written(sid, transcript)
@@ -731,6 +767,8 @@ def main() -> int:
             log(sid, "work-log-invalid-output")
     except subprocess.TimeoutExpired:
         log(sid, "work-log-timeout")
+    except sqlite3.Error as error:
+        log(sid, "withdrawal-check-failed", error=str(error))
     finally:
         wlog_out.unlink(missing_ok=True)
 
@@ -823,7 +861,7 @@ def main() -> int:
             r = subprocess.run(
                 [str(applier), str(proposals_path)],
                 timeout=30, capture_output=True, text=True,
-                env=dict(os.environ, AGAM_SOURCE_AGENT=agent),
+                env=dict(os.environ, AGAM_SOURCE_AGENT=agent, AGAM_SOURCE_SESSION=sid),
             )
             apply_ok = r.returncode == 0
             proposals_applied = apply_ok

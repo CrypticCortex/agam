@@ -51,8 +51,9 @@ def copy_tools_tree(dst_dir: Path) -> None:
     from ..tools.knowledge_graph import schema_path
 
     tools = [
-        "agam_context.py", "agam_lint.py", "apply_proposals.py", "knowledge_graph.py",
-        "pending_queue.py", "session_patterns.py", "watchdog_monitor.py",
+        "agam_context.py", "agam_lint.py", "apply_proposals.py", "graph_receipts.py",
+        "graph_sources.py", "knowledge_graph.py", "pending_queue.py", "session_patterns.py",
+        "watchdog_monitor.py",
     ]
     copy_files(tools, TOOLS, dst_dir, executable=True)
     schema = schema_path()
