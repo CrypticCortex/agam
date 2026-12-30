@@ -47,6 +47,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .graph_sources import merge_sources, record_source, record_untracked
+else:
+    # `python -I` does not add this script's directory to the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from graph_sources import merge_sources, record_source, record_untracked
+
 DB_PATH = Path(
     os.environ.get("AGAM_KG_PATH", os.path.expanduser("~/.claude/knowledge/graph.db"))
 )
@@ -97,8 +104,10 @@ def _search_indexes(db):
             yield table
 
 
-def observe_entity(db, name, kind, description, timestamp):
+def observe_entity(db, name, kind, description, timestamp, *, source=None):
     """Record a hook observation without changing an existing entity's type.
+
+    ``source`` is the (agent, session) that states the fact, None when unidentified.
 
     Reserve the writer before reading the old terms needed by external-content
     FTS5 tables. The caller commits the complete session or proposal batch.
@@ -112,6 +121,7 @@ def observe_entity(db, name, kind, description, timestamp):
         entity_id, name, kind, previous = old
         if description is None or description == previous:
             db.execute("UPDATE entities SET updated=? WHERE id=?", (timestamp, entity_id))
+            record_source(db, entity_id, source, existed=True)
             return entity_id
         db.execute(
             "UPDATE entities SET description=?,updated=? WHERE id=?",
@@ -141,6 +151,7 @@ def observe_entity(db, name, kind, description, timestamp):
             if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
                 raise
             db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+    record_source(db, entity_id, source, existed=bool(old))
     return entity_id
 
 
@@ -528,6 +539,7 @@ def merge_cmd(source, target):
     db.execute("UPDATE OR IGNORE relationships SET target_id=? WHERE target_id=?", (tgt_id, src_id))
     # move properties
     db.execute("UPDATE OR IGNORE properties SET entity_id=? WHERE entity_id=?", (tgt_id, src_id))
+    merge_sources(db, src_id, tgt_id)
     # delete source
     db.execute("DELETE FROM entities WHERE id=?", (src_id,))
     sync_fts(db)
@@ -628,6 +640,9 @@ def write_graph(path, entities, edges, properties=(), *, create_endpoints=False)
                    ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value, updated=excluded.updated""",
                 ((p["key"], p["value"], stamp, normalize_name(p["entity"])) for p in properties),
             ).rowcount
+            # A manual entry or an import has no session. It must outlive the
+            # withdrawal of any session that states the same fact.
+            record_untracked(db, (normalize_name(e["name"]) for e in entities))
             changed = bool(entities or (create_endpoints and edges))
             if changed:
                 # All new entities (including concept stubs) get increasing IDs.

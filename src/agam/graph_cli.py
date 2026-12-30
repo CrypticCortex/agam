@@ -30,6 +30,65 @@ def _operator_allowed() -> bool:
     return True
 
 
+_REPORT_USAGE = """\
+Evidence and reports:
+    kg retract --agent <a> --session <id>         Withdraw a session and close facts only it supports
+"""
+
+
+def withdraw_session(agent: str, session_id: str) -> dict:
+    """Withdraw one session from the graph. Safe to repeat; never raises for graph faults.
+
+    ``status`` is ``withdrawn``, ``missing`` (no graph, so nothing was recorded),
+    ``invalid`` (the IDs name no single session) or ``failed``. ``closed`` lists
+    the entities this call closed.
+    """
+    import sqlite3
+
+    from .tools.graph_sources import withdraw
+
+    kg = _kg_path()
+    if not kg.exists():
+        return {"status": "missing", "closed": []}
+    try:
+        return withdraw(kg, agent, session_id)
+    except (OSError, sqlite3.Error) as error:
+        return {"status": "failed", "closed": [], "reason": str(error)}
+
+
+def _cmd_retract(args: argparse.Namespace) -> int:
+    result = withdraw_session(args.agent, args.session)
+    if result["status"] != "withdrawn":
+        reason = {
+            "missing": f"no KG at {_kg_path()}.",
+            "invalid": "that session ID does not identify one session.",
+        }.get(result["status"], result.get("reason", ""))
+        print(f"[agam kg retract] {reason}", file=sys.stderr)
+        return 1
+    print(f"[agam kg retract] {args.agent} session {args.session} is withdrawn.")
+    print(f"Closed {len(result['closed'])} fact(s) that no other source supports; "
+          f"kept {result['kept']} that another source supports.")
+    for name in result["closed"]:
+        print(f"  x {name}")
+    if result["markdown"]:
+        print("These Markdown entries came from this session. They were not changed:")
+        for entry in result["markdown"]:
+            print(f"  {entry['file']}: {entry['title']}")
+        print("SUVADU.md may also keep an audit line for each.")
+    print("Published Codex stores keep these facts until you publish them again.")
+    return 0
+
+
+def _report_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agam kg")
+    commands = parser.add_subparsers(dest="command", required=True)
+    retract = commands.add_parser("retract", help="Withdraw a session from the graph.")
+    retract.add_argument("--agent", required=True, choices=("claude", "codex", "cursor"))
+    retract.add_argument("--session", required=True)
+    retract.set_defaults(run=_cmd_retract)
+    return parser
+
+
 def graph_command(args: list[str]) -> int:
     """Run the installed standalone graph tool with the operator's selected DB."""
     import subprocess
@@ -38,8 +97,14 @@ def graph_command(args: list[str]) -> int:
         return 1
     if not args or args[0] in ("-h", "--help"):
         from .tools.knowledge_graph import __doc__ as usage
-        print(usage)
+        print(usage + _REPORT_USAGE)
         return 0
+    if args[0] in ("retract",):
+        try:
+            options = _report_parser().parse_args(args)
+        except SystemExit as stop:
+            return int(stop.code or 0)
+        return options.run(options)
     return subprocess.run(
         [sys.executable, "-I", str(Path(__file__).with_name("tools") / "knowledge_graph.py"), *args],
         env={**os.environ, "AGAM_KG_PATH": str(_kg_path())},

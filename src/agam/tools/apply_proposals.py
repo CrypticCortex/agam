@@ -11,14 +11,17 @@ import sys
 import os
 import pathlib
 import re
+import sqlite3
 import tempfile
 from datetime import date
 
 if __package__:
+    from .graph_sources import claim_markdown, is_withdrawn, known_source, release_markdown
     from .knowledge_graph import normalize_name, observe_entity
 else:
     # Standalone scripts are installed together in the agent's tools directory.
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from graph_sources import claim_markdown, is_withdrawn, known_source, release_markdown
     from knowledge_graph import normalize_name, observe_entity
 
 
@@ -30,6 +33,8 @@ AGAM_HOME = pathlib.Path(
 # Stamped onto lesson/insight/correction bodies + the SUVADU audit trail so a
 # shared brain records provenance.
 SOURCE_AGENT = os.environ.get("AGAM_SOURCE_AGENT", "unknown")
+# The session, so that withdrawing it can find what these proposals wrote.
+SOURCE_SESSION = os.environ.get("AGAM_SOURCE_SESSION", "")
 
 
 def _agent_suffix() -> str:
@@ -156,19 +161,21 @@ def _append_suvadu(suvadu_path: pathlib.Path, lines: list[str]) -> None:
             f.write(line.rstrip() + "\n")
 
 
-def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "") -> bool:
+def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "", *, conn=None) -> bool:
     """Mark a KG entity ``status=obsolete`` if it exists.
 
     Returns True when the entity was found + updated, False otherwise.
     Idempotent; safe to call multiple times on the same entity.
+    Reuses a supplied transaction.
     """
-    if not kg_path.exists():
-        return False
-    import sqlite3
     from datetime import datetime, timezone
 
+    own_conn = conn is None
+    if own_conn:
+        if not kg_path.exists():
+            return False
+        conn = sqlite3.connect(str(kg_path), timeout=5)
     normalized = normalize_name(name)
-    conn = sqlite3.connect(str(kg_path), timeout=5)
     try:
         row = conn.execute(
             "SELECT id FROM entities WHERE name = ? LIMIT 1",
@@ -192,10 +199,12 @@ def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "") -> bool:
                 "value=excluded.value, updated=excluded.updated",
                 (eid, key, value, ts),
             )
-        conn.commit()
+        if own_conn:
+            conn.commit()
         return True
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
 
 
 def _normalize_name(name: str) -> str:
@@ -204,11 +213,10 @@ def _normalize_name(name: str) -> str:
 
 
 def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
-                           agent: str, today: str, *, conn=None) -> int:
+                           agent: str, today: str, *, conn=None, source=None) -> int:
     """Upsert attributed lessons and refresh their search indexes; reuse a supplied transaction."""
     if not items:
         return 0
-    import sqlite3
     own_conn = conn is None
     if own_conn:
         if not kg_path.exists():
@@ -229,7 +237,7 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                 continue
             severity = (item.get("severity") or "medium").strip()
             try:
-                eid = observe_entity(conn, name, etype, body[:500], today)
+                eid = observe_entity(conn, name, etype, body[:500], today, source=source)
                 for k, v in (("source-agent", agent), ("severity", severity)):
                     if v and v != "unknown":
                         conn.execute(
@@ -246,6 +254,28 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
         if own_conn:
             conn.close()
     return n
+
+
+def _markdown_entry(kind: str, item: dict) -> tuple[str, str]:
+    """Name one Markdown change as (file, title) for `agam kg retract`."""
+    if kind == "memory":
+        return f"memory/{item.get('filename')}", str(item.get("description") or item.get("filename"))
+    if kind.startswith("thisai_"):
+        return "THISAI.md", str(item.get("name"))
+    return "AGAM.md", str(item.get("title") or item.get("body") or "")[:200]
+
+
+def _open_graph(path: pathlib.Path):
+    """Start the batch's transaction, or None when the graph is unusable."""
+    conn = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=10)
+        conn.execute("BEGIN IMMEDIATE")
+        return conn
+    except sqlite3.Error:
+        if conn is not None:
+            conn.close()
+        return None
 
 
 def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathlib.Path,
@@ -270,14 +300,50 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
         if "## What I've Learned" not in agam_text:
             raise ApplyError("AGAM.md missing '## What I've Learned' section")
 
-    touched: list[pathlib.Path] = []
-    for needed, path in ((needs_thisai, thisai_md), (needs_agam, agam_md)):
-        if needed:
-            _backup(path)
-            touched.append(path)
+    env_kg = os.environ.get("AGAM_KG_PATH")
+    # Mirror lessons only when the caller or worker explicitly supplied a graph.
+    # Obsoletion and the withdrawal check also use the default location. Never
+    # derive it from agam_md: that can land on a test fixture's parent directory.
+    lesson_kg = kg_path or (pathlib.Path(env_kg) if env_kg else None)
+    graph = lesson_kg or pathlib.Path(os.path.expanduser("~/.agam/knowledge/graph.db"))
+    obsoletes = proposals.get("obsolete", [])
+    if not isinstance(obsoletes, list):
+        obsoletes = []
+    source = known_source(SOURCE_AGENT, SOURCE_SESSION)
+    claimed: list[tuple[str, str]] = []
+    written: set[tuple[str, str]] = set()
+    conn = None
+    if graph.exists():
+        if source:
+            entries = [
+                _markdown_entry(kind, item)
+                for kind in ("thisai_projects", "thisai_goals", "memory", *learning_types)
+                for item in proposals.get(kind, [])
+            ]
+            try:
+                claimed = claim_markdown(graph, source, entries)
+            except sqlite3.Error as error:
+                # Nothing is written yet, so the watchdog can retry the batch.
+                raise ApplyError(f"cannot check whether the session was withdrawn: {error}") from error
+            if claimed is None:
+                return {**applied, "refused": "source-withdrawn"}
+        if source or obsoletes or (needs_agam and lesson_kg):
+            conn = _open_graph(graph)
+        # Holding the write lock from here keeps a withdrawal out until commit.
+        if source and conn is None:
+            raise ApplyError("cannot check whether the session was withdrawn: graph is unavailable")
+        if is_withdrawn(conn, source):
+            conn.close()
+            return {**applied, "refused": "source-withdrawn"}
 
+    touched: list[pathlib.Path] = []
     errors = []
     try:
+        for needed, path in ((needs_thisai, thisai_md), (needs_agam, agam_md)):
+            if needed:
+                _backup(path)
+                touched.append(path)
+
         if needs_thisai:
             text = thisai_md.read_text()
             for kind in ("project", "goal"):
@@ -291,6 +357,7 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                     if text != updated:
                         text = updated
                         applied[f"{kind}s"] += 1
+                        written.add(_markdown_entry(f"thisai_{kind}s", item))
                         suvadu_lines.append(f"{today} | THISAI.md | {name} -- {note}")
             thisai_md.write_text(text)
 
@@ -298,6 +365,7 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
             try:
                 _write_memory_file(memory_dir, m["filename"], m["type"], m.get("description", ""), m["content"])
                 applied["memory"] += 1
+                written.add(_markdown_entry("memory", m))
                 suvadu_lines.append(f"{today} | memory/{m['filename']} | {m.get('description', '')}")
             except (ApplyError, OSError, KeyError) as e:
                 errors.append(f"memory '{m.get('filename')}': {e}")
@@ -307,52 +375,22 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                 for item in proposals.get(kind, []):
                     agam_text = append(agam_text, item["body"].rstrip() + _agent_suffix())
                     applied[f"{kind}s"] += 1
+                    written.add(_markdown_entry(kind, item))
                     suvadu_lines.append(
                         f"{today} | AGAM.md | Added {kind}: {item.get('title', '')}{_agent_tag()}"
                     )
             agam_md.write_text(agam_text)
 
-            # Mirror only when the caller or worker explicitly supplied a graph.
-            _env_kg = os.environ.get("AGAM_KG_PATH")
-            lesson_kg = kg_path or (pathlib.Path(_env_kg) if _env_kg else None)
-            if lesson_kg is not None and lesson_kg.exists():
-                import sqlite3
-                try:
-                    _conn = sqlite3.connect(str(lesson_kg), timeout=10)
-                except sqlite3.Error:
-                    _conn = None
-                if _conn is not None:
-                    # One connection for all three categories instead of three.
-                    try:
-                        for kind in learning_types:
-                            _write_lesson_entities(
-                                lesson_kg, proposals.get(kind, []), kind,
-                                SOURCE_AGENT, today, conn=_conn,
-                            )
-                        _conn.commit()
-                    finally:
-                        _conn.close()
-
-        # Obsoletion proposals operate on the KG, not on markdown files. The
-        # ``obsolete`` proposal list is a flat list of ``{"name": ..., "reason": ...}``
-        # dicts. Each entry that matches an existing entity gets ``status=obsolete``
-        # written as a property. Missing entities are silently skipped.
-        #
-        # Resolving the KG path: caller can pass it explicitly. Otherwise we use
-        # AGAM_KG_PATH env (the canonical override) or the default $HOME location.
-        # No filesystem-relative derivation (e.g. agam_md.parent.parent) because
-        # that can accidentally land on a test fixture's parent dir and corrupt
-        # unrelated tempdirs.
-        obsoletes = proposals.get("obsolete", []) if isinstance(proposals.get("obsolete", []), list) else []
-        if obsoletes:
-            target_kg = kg_path
-            if target_kg is None:
-                target_kg = pathlib.Path(
-                    os.environ.get(
-                        "AGAM_KG_PATH",
-                        os.path.expanduser("~/.agam/knowledge/graph.db"),
+            if lesson_kg is not None and conn is not None:
+                for kind in learning_types:
+                    _write_lesson_entities(
+                        graph, proposals.get(kind, []), kind,
+                        SOURCE_AGENT, today, conn=conn, source=source,
                     )
-                )
+
+        # Each ``{"name": ..., "reason": ...}`` entry that matches an existing
+        # entity gets ``status=obsolete``. Missing entities are silently skipped.
+        if obsoletes:
             for ob in obsoletes:
                 if not isinstance(ob, dict):
                     continue
@@ -361,7 +399,7 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                     continue
                 reason = ob.get("reason", "")
                 try:
-                    if _apply_obsolete(target_kg, name, reason):
+                    if _apply_obsolete(graph, name, reason, conn=conn):
                         applied["obsoleted"] += 1
                         suvadu_lines.append(
                             f"{today} | KG | Obsoleted entity: {name}"
@@ -371,10 +409,17 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
                     errors.append(f"obsolete '{name}': {e}")
 
         _append_suvadu(suvadu_md, suvadu_lines)
+        if conn is not None:
+            if claimed:
+                release_markdown(conn, source, set(claimed) - written)
+            conn.commit()
     except Exception:
         for t in touched:
             _restore(t)
         raise
+    finally:
+        if conn is not None:
+            conn.close()
 
     if errors:
         applied["errors"] = errors

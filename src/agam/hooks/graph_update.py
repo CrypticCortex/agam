@@ -40,9 +40,11 @@ _tools = Path(__file__).resolve().parent.parent / "tools"
 if (_tools / "agam" / "knowledge_graph.py").is_file():
     _tools = _tools / "agam"
 if __package__:
+    from ..tools.graph_sources import is_withdrawn, known_source
     from ..tools.knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 else:
     sys.path.insert(0, str(_tools))
+    from graph_sources import is_withdrawn, known_source
     from knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 
 DB_PATH = Path(
@@ -204,6 +206,9 @@ def main():
         if not transcripts:
             sys.exit(0)
         target = transcripts[-1]
+        # The newest transcript may belong to another session. Claude names each
+        # file after its session, so credit the one that was actually read.
+        session_id = Path(target).stem
 
     # Read transcript (only last 50KB to stay fast)
     with open(target, errors="replace") as f:
@@ -218,10 +223,23 @@ def main():
     if user_turns < 3:
         sys.exit(0)
 
+    # Claude's Stop payload names no agent. The installer sets AGAM_RECALL_AGENT
+    # in Claude's own settings, so it identifies the client there.
+    source_agent = agent
+    if agent == "unknown" and os.environ.get("AGAM_RECALL_AGENT") == "claude":
+        source_agent = "claude"
+    source = known_source(source_agent, session_id)
+
     db = get_db()
     try:
+        # One transaction covers the check and the facts, so a withdrawal cannot
+        # land between them.
+        db.execute("BEGIN IMMEDIATE")
+        if is_withdrawn(db, source):
+            sys.exit(0)
+
         def observe(name, kind, description=None):
-            entity_id = observe_entity(db, normalize_name(name), kind, description, now())
+            entity_id = observe_entity(db, normalize_name(name), kind, description, now(), source=source)
             if agent and agent != "unknown":
                 set_prop(db, entity_id, "source-agent", agent)
             return entity_id
