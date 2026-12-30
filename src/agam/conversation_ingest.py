@@ -9,7 +9,7 @@ import sqlite3
 import stat
 from pathlib import Path
 
-from . import conversations as store
+from . import conversations as store, work_memory
 
 
 MAX_IMPORT_BYTES = 32 * 1024 * 1024
@@ -93,7 +93,7 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
     policy = store.load_policy(root)
     if not isinstance(agent, str) or agent not in store.AGENTS or policy is None or not policy["agents"].get(agent, {}).get("capture"):
         return {"status": "disabled", "imported": 0}
-    source = store._source(policy, agent, cwd)
+    source = store._source(policy, agent, store.canonical_cwd(root, policy, cwd))
     if source is None:
         return {"status": "denied", "imported": 0}
     try:
@@ -160,9 +160,14 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
             if message:
                 native = message.pop("native")
                 role = message["role"]
+                if work_memory.reserved_turn(str(message["turn_id"])):
+                    status = "incomplete"
+                    break
                 if not native:
                     existing = connection.execute(
                         "SELECT e.turn_id,e.text FROM events e WHERE e.source_id=? AND e.source_agent=? AND e.session_id=? AND e.role=? "
+                        # Notes and observed failures are not transcript messages, so they take no place in the count.
+                        "AND e.turn_id NOT GLOB 'note:*' AND e.turn_id NOT GLOB 'observed:*' "
                         "AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq) ORDER BY e.seq LIMIT 1 OFFSET ?",
                         (source, agent, session_id, role, counts[role]),
                     ).fetchone()

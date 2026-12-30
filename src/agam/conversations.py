@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ if __package__:
 else:
     import work_memory
 
-WITHDRAWN = "[Agam session withdrawn]"
+WITHDRAWN = work_memory.WITHDRAWN
 AGENTS = frozenset({"claude", "codex", "cursor"})
 MAX_TEXT_BYTES = 1024 * 1024
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -126,6 +127,21 @@ def load_policy(root):
         return policy
     except (OSError, ValueError, TypeError, UnicodeError):
         return None
+
+
+def canonical_cwd(root, policy, cwd):
+    """A linked checkout's path under its source root, when the identity module is installed."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return cwd
+    try:
+        if __package__:
+            from . import repo_identity
+        else:
+            import repo_identity
+        resolve = repo_identity.canonical_cwd
+    except (ImportError, AttributeError):
+        return cwd
+    return resolve(root, policy, cwd)
 
 
 def _source(policy, agent, cwd):
@@ -427,7 +443,7 @@ def _record(connection, *, source, agent, session_id, turn_id, role, text, withd
     return cursor.lastrowid, event_id
 
 
-def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False):
+def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, observed=False):
     policy = load_policy(root)
     if not isinstance(agent, str) or agent not in AGENTS or policy is None or policy["agents"].get(agent, {}).get("capture") is not True:
         return {"status": "disabled"}
@@ -436,7 +452,9 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False):
         return {"status": "invalid"}
     if len(session_id) > 512 or len(turn_id) > 512 or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         return {"status": "invalid", "reason": "event_too_large"}
-    source = _source(policy, agent, cwd)
+    if work_memory.reserved_turn(turn_id) and not observed:
+        return {"status": "invalid", "reason": "reserved_turn_id"}
+    source = _source(policy, agent, canonical_cwd(root, policy, cwd))
     if source is None:
         return {"status": "denied", "reason": "source_not_authorized"}
     connection = _connect(_path(root, "private", "evidence.sqlite", create=True), write=True)
@@ -465,6 +483,63 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False):
     return result
 
 
+def _identity(path):
+    try:
+        info = path.stat()
+        return info.st_dev, info.st_ino
+    except FileNotFoundError:
+        return None
+
+
+def _locked_view(root, name):
+    """Open an authorized view with its write lock held; a rebuild may replace the file while this waits."""
+    path = _path(root, "authorized", name, "history.sqlite", create=True)
+    while True:
+        before, view = _identity(path), None
+        try:
+            view = _connect(path, write=True, indexed=True)
+            view.execute("BEGIN IMMEDIATE")
+            if before and _identity(path) == before:
+                return view
+        except sqlite3.Error:
+            # SQLite refuses to write a file that was replaced; any other fault is real.
+            if before is None or _identity(path) == before:
+                if view:
+                    view.close()
+                raise
+        if view:
+            view.close()
+
+
+def _publish(root, evidence, view, policy, name):
+    """Copy new authorized events into a view inside its open transaction, and commit."""
+    digest = _digest(policy)
+    previous_digest = _meta(view, "policy", "")
+    if previous_digest and previous_digest != digest:
+        raise ValueError("continuity_policy_changed")
+    if not previous_digest:
+        _set_meta(view, "index_version", work_memory.INDEX_VERSION)
+    complete = int(_meta(view, "index_version")) >= work_memory.INDEX_VERSION
+    cursor = int(_meta(view, "published_through"))
+    through = evidence.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+    rows = evidence.execute(f"SELECT {_COLUMNS} FROM events WHERE seq>? AND seq<=? ORDER BY seq", (cursor, through))
+    for row in rows:
+        if row["source_id"] in policy["profiles"][name]["sources"]:
+            inserted = view.execute(
+                f"INSERT OR IGNORE INTO events({_COLUMNS}) VALUES({','.join('?' for _ in range(11))})",
+                tuple(row),
+            )
+            if inserted.rowcount:
+                work_memory.index_event(view, row, complete=complete)
+    if load_policy(root) != policy:
+        raise ValueError("continuity_policy_changed")
+    _set_meta(view, "policy", digest)
+    _set_meta(view, "profile", name)
+    _set_meta(view, "published_through", through)
+    view.commit()
+    return through
+
+
 def publish_pending(root):
     policy = load_policy(root)
     if policy is None:
@@ -474,41 +549,82 @@ def publish_pending(root):
         return {}
     evidence = _connect(private_path)
     progress = {}
-    digest = _digest(policy)
     try:
-        through = evidence.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
-        for name, profile in policy["profiles"].items():
-            destination = _connect(_path(root, "authorized", name, "history.sqlite", create=True), write=True, indexed=True)
+        for name in policy["profiles"]:
+            view = _locked_view(root, name)
             try:
-                destination.execute("BEGIN IMMEDIATE")
-                previous_digest = _meta(destination, "policy", "")
-                if previous_digest and previous_digest != digest:
-                    raise ValueError("continuity_policy_changed")
-                cursor = int(_meta(destination, "published_through"))
-                rows = evidence.execute(f"SELECT {_COLUMNS} FROM events WHERE seq>? AND seq<=? ORDER BY seq", (cursor, through))
-                for row in rows:
-                    if row["source_id"] in profile["sources"]:
-                        inserted = destination.execute(
-                            f"INSERT OR IGNORE INTO events({_COLUMNS}) VALUES({','.join('?' for _ in range(11))})",
-                            tuple(row),
-                        )
-                        if inserted.rowcount:
-                            work_memory.index_event(destination, row)
-                if _digest(load_policy(root)) != digest:
-                    raise ValueError("continuity_policy_changed")
-                _set_meta(destination, "policy", digest)
-                _set_meta(destination, "profile", name)
-                _set_meta(destination, "published_through", through)
-                destination.commit()
-                progress[name] = through
+                progress[name] = _publish(root, evidence, view, policy, name)
             finally:
-                destination.close()
+                view.close()
     finally:
         evidence.close()
     return progress
 
 
-def search(root, *, agent, query="", limit=12, project="", exclude_session="", event_id="", work=""):
+def _discard(path):
+    for name in (path, path.with_name(path.name + "-journal")):
+        name.unlink(missing_ok=True)
+
+
+def rebuild_views(root):
+    """Recreate every authorized view from private evidence; each old view stays until its replacement is complete."""
+    policy = load_policy(root)
+    if policy is None:
+        return {}
+    private_path = _path(root, "private", "evidence.sqlite")
+    if not private_path.exists():
+        return {}
+    evidence = _connect(private_path)
+    progress = {}
+    try:
+        with open(_path(root, "authorized", "rebuild.lock", create=True), "w") as lock:
+            # One rebuild at a time, so a leftover temporary file always belongs to a dead one.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in policy["profiles"]:
+                target = _path(root, "authorized", name, "history.sqlite", create=True)
+                temporary = _path(root, "authorized", name, "history.sqlite.rebuild")
+                _discard(temporary)
+                try:
+                    fresh = _connect(temporary, write=True, indexed=True)
+                    try:
+                        fresh.execute("BEGIN IMMEDIATE")
+                        _publish(root, evidence, fresh, policy, name)
+                        # Hold the old view's lock only to add what arrived meanwhile and to swap.
+                        old = _locked_view(root, name)
+                        try:
+                            fresh.execute("BEGIN IMMEDIATE")
+                            progress[name] = _publish(root, evidence, fresh, policy, name)
+                            fresh.close()
+                            os.replace(temporary, target)
+                        finally:
+                            old.close()
+                    finally:
+                        fresh.close()
+                finally:
+                    _discard(temporary)
+    finally:
+        evidence.close()
+    return progress
+
+
+def rebuild_needed(root):
+    """True when a published view has another policy or an older index; publication alone cannot fix either."""
+    policy = load_policy(root)
+    for name in policy["profiles"] if policy else ():
+        path = _path(root, "authorized", name, "history.sqlite")
+        if not path.exists():
+            continue
+        view = _connect(path)
+        try:
+            published = _meta(view, "policy", "")
+            if published and (published != _digest(policy) or int(_meta(view, "index_version")) < work_memory.INDEX_VERSION):
+                return True
+        finally:
+            view.close()
+    return False
+
+
+def search(root, *, agent, query="", limit=12, project="", exclude_session="", event_id="", work="", observed=False):
     if __package__:
         from .history_view import reader
     else:
@@ -517,7 +633,7 @@ def search(root, *, agent, query="", limit=12, project="", exclude_session="", e
     try:
         with reader(root, agent, load_policy(root)) as view:
             return view.search(query=query, limit=limit, project=project, exclude_session=exclude_session,
-                               event_id=event_id, work=work)
+                               event_id=event_id, work=work, observed=observed)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return []
 
@@ -531,7 +647,7 @@ def retract(root, *, agent, cwd, session_id):
     policy = load_policy(root)
     if not policy or not policy["agents"].get(agent, {}).get("capture") or not session_id:
         return {"status": "denied"}
-    source = _source(policy, agent, cwd)
+    source = _source(policy, agent, canonical_cwd(root, policy, cwd))
     if source is None:
         return {"status": "denied"}
     path = _path(root, "private", "evidence.sqlite")
@@ -560,5 +676,10 @@ def retract(root, *, agent, cwd, session_id):
         db.commit()
     finally:
         db.close()
-    publish_pending(root)
-    return {"status": "retracted", "events": count}
+    result = {"status": "retracted", "events": count}
+    try:
+        publish_pending(root)
+    except (OSError, ValueError, sqlite3.Error):
+        # The withdrawal is committed; the caller must still withdraw the graph facts.
+        result["reason"] = "publication_pending"
+    return result
