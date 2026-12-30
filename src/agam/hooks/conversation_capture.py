@@ -3,7 +3,8 @@
 
 Claude and Codex edit events also feed live activity traces: PreToolUse gives an
 overlap note, PostToolUse records the edit. Their start/prompt events receive
-other sessions' recent edits (see activity.py).
+other sessions' recent edits (see activity.py). Cursor's afterFileEdit records too,
+and its other events refresh a rule file instead (see cursor_activity.py).
 
 Before a shell command, a matching note about a failed approach is shown. Claude's
 failed commands are recorded as observations (see failures.py).
@@ -21,12 +22,13 @@ import sys
 from pathlib import Path
 
 try:
-    from agam import activity, conversations, recall_receipts, repo_identity
+    from agam import activity, conversations, cursor_activity, recall_receipts, repo_identity
     from agam.continuity import context_for
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import activity
     import conversations
+    import cursor_activity
     import recall_receipts
     import repo_identity
     from continuity import context_for
@@ -45,17 +47,18 @@ _EVENTS = {
 }
 
 
-# Agents whose edit events record activity traces and whose start/prompt events read them.
-# Cursor is absent: its hook injection is unreliable (see cursor_stop.py).
+# Agents whose tool events record activity traces and whose start/prompt events read them.
+# Cursor is absent: its hook injection is unreliable (see cursor_stop.py), so it has its own
+# edit event and reads the traces from a rule file.
 _ACTIVITY_AGENTS = ("claude", "codex")
 # A Write or patch payload holds the whole new file (and PostToolUse adds the tool response).
 _MAX_EDIT_PAYLOAD_BYTES = 64 * 1024 * 1024
 # Tool payloads carry file content or a whole script, so only they may exceed the conversation limit.
-_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure", "afterFileEdit")
 
 
 def _edit(payload, *, event, agent, root, session, cwd):
-    """PreToolUse: advisory overlap note. PostToolUse: record the trace.
+    """PreToolUse: advisory overlap note. PostToolUse or afterFileEdit: record the trace.
 
     Recording waits for PostToolUse, so an edit that a permission prompt or
     another hook stops is never announced. Nothing here blocks an edit.
@@ -63,7 +66,7 @@ def _edit(payload, *, event, agent, root, session, cwd):
     paths = activity.edited_paths(agent, payload)
     if not paths:
         return {}
-    if event == "PostToolUse":
+    if event in ("PostToolUse", "afterFileEdit"):
         try:
             activity.record_edits(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
         except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -131,10 +134,13 @@ def handle(payload, *, agent, root):
         return {}
     start, prompt_event, response_event, turn_key, session_key = _EVENTS[agent]
     event = payload.get("hook_event_name")
-    edit = event in ("PreToolUse", "PostToolUse") and agent in _ACTIVITY_AGENTS
+    edit = event == "afterFileEdit" if agent == "cursor" else event in ("PreToolUse", "PostToolUse")
     failed = event == "PostToolUseFailure" and agent == "claude"
     if event not in (start, prompt_event, response_event) and not edit and not failed:
         return {}
+    if agent == "cursor" and not edit:
+        # Before the policy check: a policy that no longer loads must also remove the rule.
+        cursor_activity.refresh(root, session_id=payload.get(session_key), workspaces=payload.get("workspace_roots"))
     policy = conversations.load_policy(root)
     if policy is None:
         return {}

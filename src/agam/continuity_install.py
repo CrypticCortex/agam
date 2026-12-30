@@ -18,7 +18,7 @@ from .hook_config import remove_commands
 
 _MARKER = "agam-continuity/conversation_capture.py"
 # Every module the copied hook imports; the hooks run from one folder.
-_MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "work_memory.py", "history_view.py",
+_MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "cursor_activity.py", "work_memory.py", "history_view.py",
             "recall_receipts.py", "failures.py"]
 # Modules another build lane still has to deliver. A test fails once one exists, so that the
 # name is removed here and a missing file becomes an error again.
@@ -111,7 +111,7 @@ def wire(*, home, agent, history_root):
     command = shlex.join([sys.executable, "-I", str(script), "--agent", agent, "--history-root", str(Path(os.path.abspath(history_root)))])
     if agent == "cursor":
         from .cursor_hooks_merger import merge_hooks
-        entries = {event: [{"command": command, "timeout": 10}] for event in ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse")}
+        entries = {event: [{"command": command, "timeout": 10}] for event in ("sessionStart", "beforeSubmitPrompt", "afterAgentResponse", "afterFileEdit")}
     else:
         if agent == "claude":
             from .settings_merger import merge_hooks
