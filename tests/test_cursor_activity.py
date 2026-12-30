@@ -176,14 +176,15 @@ def test_symlinked_rule_path_is_never_followed(history, repo, tmp_path, part):
     outside = tmp_path / "outside"
     (outside / "rules").mkdir(parents=True)
     target = outside / "victim.mdc"
-    target.write_text("keep")
+    # It even looks like our own file.
+    target.write_text(cursor_activity._MARK)
     link = repo / part
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target if part == RULE else outside)
     before = sorted(outside.rglob("*"))
     claude_edit(root, repo, "a.py")
     cursor(root, "sessionStart", repo)
-    assert link.is_symlink() and sorted(outside.rglob("*")) == before and target.read_text() == "keep"
+    assert link.is_symlink() and sorted(outside.rglob("*")) == before and target.read_text() == cursor_activity._MARK
 
 
 def test_file_of_someone_else_is_neither_replaced_nor_removed(history, repo):
@@ -210,6 +211,15 @@ def test_rule_that_git_would_not_ignore_is_not_written(history, repo, name, line
     assert not ignored(repo)
 
 
+def test_later_reinclude_in_exclude_stops_the_rule(history, repo):
+    root = history[0]
+    with (repo / ".git" / "info" / "exclude").open("a") as handle:
+        handle.write("/" + RULE + "\n!*.mdc\n")
+    claude_edit(root, repo, "a.py")
+    cursor(root, "sessionStart", repo)
+    assert not (repo / RULE).exists() and not ignored(repo)
+
+
 def test_unrelated_reincludes_do_not_stop_the_rule(history, repo):
     root = history[0]
     (repo / ".gitignore").write_text(".cursor/*\n!.cursor/rules/\n!docs/*\n!.cursor/rules/agam.mdc\n")
@@ -222,7 +232,8 @@ def test_unrelated_reincludes_do_not_stop_the_rule(history, repo):
 def test_tracked_rule_is_not_written(history, repo, version):
     root = history[0]
     git(repo, "update-index", "--index-version", version)
-    for name in ("agam.mdc", "agam-activity.mdc"):
+    # In version 4 the first name hides most of the second one.
+    for name in ("agam-activity.md", "agam-activity.mdc"):
         (repo / RULE).parent.mkdir(parents=True, exist_ok=True)
         (repo / ".cursor/rules" / name).write_text("x")
     git(repo, "add", "-f", ".cursor")
