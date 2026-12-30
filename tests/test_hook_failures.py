@@ -107,6 +107,8 @@ def test_linked_worktree_shares_history_with_its_main_checkout(history, calls, t
         for event in ("PreToolUse", "PostToolUse"):
             assert shell((root, linked), agent, event, tool_name="Edit",
                          tool_input={"file_path": str(linked / "src" / "app.py")}) == {}
+        patch = {"command": "*** Begin Patch\n*** Update File: src/app.py\n*** End Patch\n"}
+        assert shell((root, linked), "codex", "PostToolUse", tool_name="apply_patch", tool_input=patch) == {}
         assert not (root / "authorized" / "shared" / "activity.sqlite").exists()
 
 

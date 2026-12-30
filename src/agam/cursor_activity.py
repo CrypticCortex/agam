@@ -107,12 +107,13 @@ def _reincludes(lines, relative):
 
 
 def _tracked(git_dir, relative):
+    """Whether Git tracks the file, so that no ignore rule applies. An index that cannot tell counts as yes."""
     try:
         index = repo_identity.read_file(git_dir / "index", _MAX_INDEX_BYTES)
     except FileNotFoundError:
         return False
     # Version 4 stores only the part of a path that differs from the previous one.
-    return (b"activity.mdc\0" if index[4:8] == b"\0\0\0\4" else os.fsencode(relative) + b"\0") in index
+    return index[4:8] not in (b"\0\0\0\2", b"\0\0\0\3") or os.fsencode(relative) + b"\0" in index
 
 
 def _git_ignores(workspace):

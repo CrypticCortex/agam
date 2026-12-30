@@ -93,7 +93,7 @@ def test_claim_on_the_repository_itself_is_unchanged(history, worktree, tmp_path
 def test_symlinked_or_oversized_git_files_are_refused(history, worktree, tmp_path, name):
     entry = history[1] / ".git" / "worktrees" / "linked" / name
     original = entry.read_text()
-    entry.write_text(original + " " * 10000)
+    entry.write_text(original.rstrip("\n") + " " * 10000)
     assert resolve(history, worktree) == str(worktree)
     moved = tmp_path / "moved"
     moved.write_text(original)
@@ -120,6 +120,18 @@ def test_worktree_maps_into_the_nested_source_that_owns_the_path(history, nested
     assert conversations._source(policy, "claude", mapped) == "private"
     # codex may not write the nested source, so the broader one must not stand in.
     assert conversations._source(policy, "codex", mapped) is None
+
+
+def test_nested_source_named_through_a_symlink_still_owns_its_path(history, nested, tmp_path):
+    root, config = history[0], history[2]
+    repository(nested)
+    (tmp_path / "alias").symlink_to(nested / "private")
+    config["sources"]["private"]["root"] = str(tmp_path / "alias")
+    (root / "config.json").write_text(json.dumps(config))
+    linked = tmp_path / "linked"
+    git(nested, "worktree", "add", "-q", str(linked))
+    (linked / "private").mkdir()
+    assert resolve(history, linked / "private") == str(tmp_path / "alias")
 
 
 def test_clone_needs_its_remote_listed(history, clone):
