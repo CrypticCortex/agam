@@ -374,8 +374,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
     if ui_service.installed(home):
         answers = ui_service.responding()
-        if not answers and not ui_service.is_login_home(home):
-            answers = None  # init never starts services for a staged home
+        if not answers and not ui_service.can_run(home):
+            answers = None  # init could not start a service here
         _check(
             "web UI", answers, detail=ui_service.url(),
             fix=(

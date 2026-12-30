@@ -70,6 +70,7 @@ function headline(data) {
   const needs = [];
   if (memory.state !== "ok") needs.push([memory.state === "graph_missing" ? "Agam has no memory file yet" : "Agam cannot read its memory file", "/health"]);
   if (sync.running === false) needs.push(["Background sync is not running", "/health"]);
+  if (sync.blocked) needs.push(["Background sync cannot find an agent command", "/health"]);
   if (!agents.some((agent) => agent.connected)) needs.push(["No agent is connected", "/health"]);
   if (data.failed) needs.push([`${count(data.failed, "session")} could not be saved`, "/sessions"]);
   if (data.reviews) needs.push([`${count(data.reviews, "memory", "memories")} ${data.reviews === 1 ? "needs" : "need"} a vault`, "/vaults"]);
@@ -106,6 +107,9 @@ function day(text) {
   return h("time", { datetime: text }, date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }));
 }
 
+// Opening a memory must not fold a list that "Show more" made longer.
+let loaded = { key: "", count: 0 };
+
 const chosenItem = (id) => get("memory/item", { id }).catch((error) => {
   if (error.message === "not_found") return null;
   throw error;
@@ -114,8 +118,9 @@ const chosenItem = (id) => get("memory/item", { id }).catch((error) => {
 async function memoryPage(parameters, number) {
   const filters = { q: parameters.get("q") || "", type: parameters.get("type") || "" };
   const chosen = parameters.get("item");
+  const key = JSON.stringify(filters);
   const [data, item] = await Promise.all([
-    get("memory", filters),
+    get("memory", { ...filters, limit: loaded.key === key ? loaded.count : "" }),
     chosen ? chosenItem(chosen) : undefined,
   ]);
   const link = (id) => "/memory?" + new URLSearchParams(Object.entries({ ...filters, item: id }).filter(([, value]) => value));
@@ -140,6 +145,7 @@ async function memoryPage(parameters, number) {
     try {
       const next = await get("memory", { ...filters, offset: list.children.length });
       list.append(...next.items.map(result));
+      loaded = { key, count: list.children.length };
       more.hidden = !next.items.length || list.children.length >= next.total;
     } catch (error) {
       if (number === visit) main.replaceChildren(...problem(error.message));
@@ -209,17 +215,17 @@ async function sessionsPage() {
 async function vaultsPage() {
   const data = await get("vaults");
   if (!data.vaults.length) {
-    return [h("h1", {}, "Vaults"), h("p", { class: "lede" }, "Vaults control which agents can read which memories. You have none yet."), command('uv run agam vault setup --guidance-name "How I Build" --solutions-name "Things That Worked"')];
+    return [h("h1", {}, "Vaults"), h("p", { class: "lede" }, "Vaults limit which memories Codex can read. You have none yet."), command('uv run agam vault setup --guidance-name "How I Build" --solutions-name "Things That Worked"')];
   }
   return [
     h("h1", {}, "Vaults"),
-    data.published ? null : h("p", { class: "lede" }, "No vault is published yet, so agents cannot read any of them."),
+    h("p", { class: "lede" }, data.published ? "Vaults limit what Codex can read. Claude Code and Cursor read all of memory." : "No vault is published yet, so Codex cannot read any memory. Claude Code and Cursor read all of it."),
     h("section", { class: "scroll" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Vault"), h("th", { scope: "col", class: "number" }, "Memories"), data.agents.map((agent) => h("th", { scope: "col" }, agent)))),
+      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Vault"), h("th", { scope: "col", class: "number" }, "Memories"), h("th", { scope: "col" }, "Codex"))),
       h("tbody", {}, data.vaults.map((vault) => h("tr", {},
         h("th", { scope: "row" }, vault.name, vault.archived ? h("span", { class: "soft" }, " (archived)") : null),
         h("td", { class: "number" }, vault.entities === null ? "" : vault.entities.toLocaleString()),
-        vault.readable.map((readable) => h("td", { class: readable ? null : "soft" }, readable ? "Can read" : "No access"))))))),
+        h("td", { class: vault.readable ? null : "soft" }, vault.readable ? "Can read" : "No access")))))),
     data.reviews_readable ? null : section("Reviews", h("p", { class: "bad" }, "Agam cannot read the review file. Run this to find the cause:"), command("uv run agam doctor")),
     data.reviews.length ? section(`${count(data.reviews.length, "memory", "memories")} ${data.reviews.length === 1 ? "needs" : "need"} a vault`,
       h("p", { class: "soft" }, "Choose a vault for each one in the terminal, under Reviews:"), command("uv run agam tui"), h("br"),
@@ -229,13 +235,13 @@ async function vaultsPage() {
 
 async function healthPage() {
   const { memory, sync, agents } = await get("health");
-  const good = memory.state === "ok" && sync.running !== false && agents.some((agent) => agent.connected);
+  const good = memory.state === "ok" && sync.running !== false && !sync.blocked && agents.some((agent) => agent.connected);
   const check = (name, state, tone, extra) => [line(h("h3", {}, name), h("span", { class: tone }, state)), extra];
   return [
     h("h1", {}, good ? "Agam is working" : "Agam needs a fix"),
     section("Memory", rows([check("File", memory.state === "ok" ? count(memory.count, "memory", "memories") : memory.state === "graph_missing" ? "Missing" : "Cannot be read", memory.state === "ok" ? null : "bad",
       [h("code", { class: "soft" }, memory.path), memory.state === "ok" ? null : command(memory.state === "graph_missing" ? "uv run agam init" : "uv run agam doctor")]),
-      check("Background sync", sync.running === null ? "Unknown" : sync.running ? "Running" : "Not running", sync.running === false ? "bad" : null, sync.running === false && sync.fix ? command(sync.fix) : null),
+      check("Background sync", sync.blocked ? "Cannot find an agent command" : sync.running === null ? "Unknown" : sync.running ? "Running" : "Not running", sync.blocked || sync.running === false ? "bad" : null, sync.running === false && sync.fix ? command(sync.fix) : sync.blocked ? command("uv run agam doctor") : null),
       check("Last sync", when(sync.last_run) || "Never")])),
     section("Agents", rows(agents.map((agent) => check(agent.name, agent.connected ? "Connected" : "Not connected", null, agent.connected ? null : command(agent.fix))))),
   ];
@@ -279,6 +285,8 @@ async function render({ keep = false, refresh = false } = {}) {
   if (!target) return;
   if (typed) target.value = typed.value;
   target.focus({ preventScroll: true });
+  // Text typed while the results loaded still needs its own search.
+  if (typed && typed.value.trim() !== (new URLSearchParams(location.search).get("q") || "")) target.dispatchEvent(new Event("input"));
   if (typed) target.setSelectionRange(typed.selectionStart ?? typed.value.length, typed.selectionEnd ?? typed.value.length);
 }
 
@@ -301,7 +309,7 @@ document.addEventListener("click", (event) => {
 addEventListener("popstate", () => render());
 
 // Memory and Graph keep their place while you read; the status pages stay current.
-const refresh = () => { if (!document.hidden && !["/memory", "/graph"].includes(location.pathname) && !main.contains(document.activeElement)) render({ refresh: true }); };
+const refresh = () => { if (!document.hidden && !["/memory", "/graph"].includes(location.pathname) && (document.activeElement === main || !main.contains(document.activeElement))) render({ refresh: true }); };
 setInterval(refresh, 30000);
 document.addEventListener("visibilitychange", refresh);
 

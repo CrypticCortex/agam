@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from agam import linux_watchdog
 
@@ -99,7 +99,9 @@ def install(home: Path, platform: str) -> Path | None:
         linux_watchdog._check_destination(unit_path(home))
     library = _copy_package(home)
     # The base interpreter outlives the virtual environment that runs init.
-    command = [getattr(sys, "_base_executable", None) or sys.executable, "-m", "agam.web"]
+    command = [getattr(sys, "_base_executable", None) or sys.executable]
+    # -P: a user's ~/queue.py must not replace a standard module.
+    command += ["-P", "-m", "agam.web"]
     environment = _environment(home, library)
     if platform == "linux":
         path = unit_path(home)
@@ -178,6 +180,28 @@ def responding() -> bool:
         with build_opener(ProxyHandler({})).open(url() + "/api/ping", timeout=2) as reply:
             return json.load(reply) == {"app": "agam"}
     except (OSError, URLError, ValueError):
+        return False
+
+
+def can_run(home: Path) -> bool:
+    """False where init could not start a service, such as in most containers."""
+    if not is_login_home(home):
+        return False
+    if sys.platform != "linux":
+        return True
+    try:
+        linux_watchdog._require("show", "--property=Version")
+    except OSError:
+        return False
+    return True
+
+
+def ticket_used(ticket: str) -> bool:
+    request = Request(url() + "/api/session/used", headers={"X-Agam-Ticket": ticket})
+    try:
+        with build_opener(ProxyHandler({})).open(request, timeout=2) as reply:
+            return json.load(reply) == {"used": True}
+    except (OSError, ValueError):
         return False
 
 

@@ -16,11 +16,13 @@ import threading
 import time
 
 from agam import paths
-from agam.cli_common import SUPPORTED_AGENT_TARGETS, _file_mentions_any, _home
+from agam.cli_common import _home, _hook_commands
 
 PAGE_SIZE = 100
 NAMES = {"claude": "Claude Code", "cursor": "Cursor", "codex": "Codex"}
-_LOG_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\] (\S+)")
+_RUN = re.compile(
+    r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\] (queue-empty|drain-done|no-invoker)\b"
+)
 # The first entry of a day shares the day's header line; later ones use "###".
 _DAY = re.compile(r"^## (\d{4}-\d\d-\d\d)(?: \| (.+) \| (\d\d:\d\d)\S*)?\s*$")
 _ENTRY = re.compile(r"^### (\d\d:\d\d)\S* \| (.+?)\s*$")
@@ -115,6 +117,7 @@ def memory(params: dict[str, str]) -> dict[str, object]:
         where.append("e.type=?")
         values.append(params["type"])
     offset = int(params["offset"]) if params.get("offset", "").isdecimal() else 0
+    limit = int(params["limit"]) if params.get("limit", "").isdecimal() else 0
     condition = " AND ".join(where)
     with closing(_graph()) as graph:
         total = graph.execute(
@@ -123,7 +126,7 @@ def memory(params: dict[str, str]) -> dict[str, object]:
         rows = graph.execute(
             f"SELECT {_COLUMNS} FROM entities e WHERE {condition} "
             "ORDER BY e.updated DESC, e.id DESC LIMIT ? OFFSET ?",
-            [*values, PAGE_SIZE, min(offset, 10**9)],
+            [*values, max(PAGE_SIZE, min(limit, 2000)), min(offset, 10**9)],
         ).fetchall()
         types = graph.execute(
             "SELECT type, COUNT(*) FROM entities GROUP BY type ORDER BY 2 DESC, 1"
@@ -261,7 +264,9 @@ def sessions(_params: dict[str, str]) -> dict[str, object]:
 def _read_reviews() -> list[dict[str, object]]:
     from agam.review_queue import ReviewQueue, ReviewQueueError
 
-    if not (paths.sealed_knowledge_dir() / "review-active.json").exists():
+    pointer = paths.sealed_knowledge_dir() / "review-active.json"
+    # Without a pointer, discover() finds the run through the active manifest.
+    if not pointer.exists() and not (paths.scopes_dir() / "active.json").exists():
         return []
     try:
         # discover() checks the run's hashes; the query itself is read-only.
@@ -302,7 +307,6 @@ def vaults(_params: dict[str, str]) -> dict[str, object]:
     root = paths.scopes_dir()
     reviews = _reviews()
     result: dict[str, object] = {
-        "agents": [NAMES[agent] for agent in SUPPORTED_AGENT_TARGETS],
         "vaults": [],
         "published": False,
         "reviews": reviews or [],
@@ -312,26 +316,20 @@ def vaults(_params: dict[str, str]) -> dict[str, object]:
         return result
     try:
         registry = load_registry(root / "registry.json")
-    except RegistryError:
+        # Only Codex recall is limited by vaults; the others read the whole graph.
+        summaries = VaultCatalog(root, agent="codex").summaries()
+    except (RegistryError, VaultAccessError):
         raise Unavailable("registry_unreadable") from None
-    counts: dict[str, int] = {}
-    readable: dict[str, set[str]] = {}
-    for agent in SUPPORTED_AGENT_TARGETS:
-        try:
-            summaries = VaultCatalog(root, agent=agent).summaries()
-        except VaultAccessError:
-            continue
-        readable[agent] = {item.scope for item in summaries if item.readable}
-        # The catalog reports version "-" until a manifest is active.
-        if any(item.version != "-" for item in summaries):
-            counts = {item.scope: item.entities for item in summaries}
-    result["published"] = bool(counts)
+    # The catalog reports version "-" until a manifest is active.
+    result["published"] = any(item.version != "-" for item in summaries)
+    counts = {item.scope: item.entities for item in summaries}
+    readable = {item.scope for item in summaries if item.readable}
     result["vaults"] = [
         {
             "name": vault.name,
-            "entities": counts.get(vault.id),
+            "entities": counts.get(vault.id) if result["published"] else None,
             "archived": not vault.active,
-            "readable": [vault.id in readable.get(a, ()) for a in SUPPORTED_AGENT_TARGETS],
+            "readable": vault.id in readable,
         }
         for vault in registry.vaults
     ]
@@ -343,17 +341,27 @@ def vaults(_params: dict[str, str]) -> dict[str, object]:
 def _wiring(home: Path) -> dict[str, bool]:
     specs = {
         "claude": (home / ".claude/settings.json", home / ".claude/hooks",
-                   ("graph_recall.py", "session_close.py")),
+                   ("graph_recall.py", "graph_update.py", "session_close.py")),
         "cursor": (home / ".cursor/hooks.json", home / ".cursor/hooks",
                    ("cursor_stop.py", "cursor_session_end.py")),
         "codex": (home / ".codex/hooks.json", home / ".codex/hooks/agam",
                   ("graph_recall.py", "scope_guard.py")),
     }
-    return {
-        agent: all((hooks / name).exists() for name in names)
-        and _file_mentions_any(config, tuple(str(hooks / name) for name in names))
-        for agent, (config, hooks, names) in specs.items()
-    }
+    return {agent: _registered(*spec) for agent, spec in specs.items()}
+
+
+def _registered(config: Path, hooks: Path, names: tuple[str, ...]) -> bool:
+    """Apply the same rule as `agam doctor`: every hook exists and is registered."""
+    if not config.exists():
+        return False
+    try:
+        commands = _hook_commands(config)
+    except (OSError, TypeError, ValueError, AttributeError):
+        return False
+    return all(
+        (hooks / name).exists() and any(str(hooks / name) in command for command in commands)
+        for name in names
+    )
 
 
 def _scheduler() -> tuple[bool | None, str]:
@@ -379,25 +387,34 @@ def _scheduler() -> tuple[bool | None, str]:
     return result.returncode == 0, fix
 
 
-def _last_run() -> float | None:
-    for line in reversed(_tail(paths.data_home() / "logs" / "watchdog.log", 64 * 1024)):
-        if match := _LOG_LINE.match(line):
-            return _seconds(match[1])
-    return None
+def _last_run() -> tuple[float | None, bool]:
+    """Return the last completed run, and whether newer runs found no agent CLI."""
+    blocked = False
+    for line in reversed(_tail(paths.data_home() / "logs" / "watchdog.log")):
+        if not (match := _RUN.match(line)):
+            continue
+        if match[2] != "no-invoker":
+            return _seconds(match[1]), blocked
+        blocked = True
+    return None, blocked
 
 
 def health(_params: dict[str, str]) -> dict[str, object]:
     running, fix = _cached("scheduler", 20, _scheduler)
     wiring = _wiring(_home())
+    count = None
     try:
         with closing(_graph()) as graph:
             count = graph.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
         memory_state = "ok"
     except Unavailable as exc:
-        count, memory_state = None, str(exc)
+        memory_state = str(exc)
+    except sqlite3.Error:
+        memory_state = "graph_unreadable"
+    last_run, blocked = _last_run()
     return {
         "memory": {"state": memory_state, "count": count, "path": str(paths.kg_path())},
-        "sync": {"running": running, "fix": fix, "last_run": _last_run()},
+        "sync": {"running": running, "fix": fix, "last_run": last_run, "blocked": blocked},
         "agents": [
             {
                 "name": NAMES[agent],
@@ -414,7 +431,12 @@ def health(_params: dict[str, str]) -> dict[str, object]:
 def home(_params: dict[str, str]) -> dict[str, object]:
     state = health({})
     reviews = _reviews()
-    recent = memory({})["items"][:8] if state["memory"]["state"] == "ok" else []
+    recent: list = []
+    if state["memory"]["state"] == "ok":
+        try:
+            recent = memory({})["items"][:8]
+        except sqlite3.Error:
+            state["memory"].update(state="graph_unreadable", count=None)
     return {
         "health": state,
         "failed": len(_queued("queue-errors")),

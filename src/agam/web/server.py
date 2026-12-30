@@ -5,7 +5,9 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import sys
+import threading
 from urllib.parse import parse_qs, urlsplit
 
 from agam.web import auth, data, service
@@ -90,10 +92,14 @@ class Handler(BaseHTTPRequestHandler):
         key = auth.load_key()
         if name == "session":
             ticket = self.headers.get("X-Agam-Ticket", "")
-            if key and auth.check_ticket(key, ticket):
+            if key and auth.check_ticket(key, ticket) and self.server.redeem(ticket):
                 self._json(200, {"token": auth.session_token(key)})
             else:
                 self._json(401, {"error": "ticket_expired"})
+            return
+        if name == "session/used":
+            ticket = self.headers.get("X-Agam-Ticket", "")
+            self._json(200, {"used": ticket in self.server.redeemed})
             return
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
         if not (key and scheme == "Bearer" and auth.check_token(key, token)):
@@ -108,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
             result = reader(params)
         except data.Unavailable as exc:
             self._json(503, {"error": str(exc)})
+        except sqlite3.Error:
+            self._json(503, {"error": "graph_unreadable"})
         except Exception as exc:  # noqa: BLE001 -- one bad file must not stop the UI
             print(f"agam ui: {name} failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             self._json(500, {"error": "read_failed"})
@@ -117,6 +125,19 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.redeemed: set[str] = set()
+        self._redeem_lock = threading.Lock()
+
+    def redeem(self, ticket: str) -> bool:
+        """Accept each ticket once, so a copied one is useless."""
+        with self._redeem_lock:
+            if ticket in self.redeemed:
+                return False
+            self.redeemed.add(ticket)
+            return True
 
 
 def main() -> int:
