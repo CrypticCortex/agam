@@ -1339,6 +1339,33 @@ def _render_recall(header, entities, rels, props, connected, lessons, *, first):
     return "\n".join(lines)
 
 
+def _record_receipts(context, items, session_id):
+    """Count the entity lines that survived the budget. Never disturbs recall."""
+    try:
+        lines = set(context.splitlines())
+        shown = [item["name"] for item in items if _entity_line(item) in lines]
+        if not shown or not session_id:
+            return
+        if _is_codex_recall():
+            # Published stores are immutable, so write beside the operator graph.
+            from agam import paths
+            from agam.tools import graph_receipts
+            directory = Path(
+                os.environ.get("AGAM_KNOWLEDGE_SCOPE_ROOT", str(paths.scopes_dir()))
+            ).parent
+        else:
+            tools = Path(__file__).resolve().parent.parent / "tools"
+            installed = tools / "agam"
+            sys.path.insert(0, str(installed if installed.is_dir() else tools))
+            import graph_receipts
+            directory = Path(DB_PATH).parent
+        graph_receipts.record_shown(
+            directory / graph_receipts.FILENAME, _recall_agent(), session_id, shown
+        )
+    except Exception:
+        pass
+
+
 def _emit(context):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
@@ -1409,7 +1436,9 @@ def _main_codex(message, session_id):
         header, entities, rels, props, connected, lesson_contexts,
         first=is_first_fire,
     )
-    _emit(_bounded_context(recall))
+    context = _bounded_context(recall)
+    _emit(context)
+    _record_receipts(context, entities + connected, session_id)
 
 
 def _main_claude(message, session_id):
@@ -1443,8 +1472,10 @@ def _main_claude(message, session_id):
         header, entities, rels, props, connected, [lesson] if lesson else [],
         first=first,
     )
-    _emit(_claude_context(boot_context, recall, get_sycophancy_correction(session_id)))
+    context = _claude_context(boot_context, recall, get_sycophancy_correction(session_id))
+    _emit(context)
     mark_session_seen([entity["name"] for entity in entities])
+    _record_receipts(context, entities + connected, session_id)
 
 
 def _run():
