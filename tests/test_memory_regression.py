@@ -189,10 +189,11 @@ def test_obsolete_fact_is_not_recalled(stocked):
 
 # 2. Changed decision
 
-def test_newest_decision_on_a_work_item_is_current(memory):
+@pytest.mark.parametrize("sessions", [("s1", "s1", "s1"), ("s1", "s2", "s3")])
+def test_newest_decision_on_a_work_item_is_current(memory, sessions):
     previous = None
-    for number, choice in enumerate(("Use redis", "Use disk", "Use redis")):
-        event = memory.note("decision", choice, "--work", "PR-9", session=f"s{number}")["event_id"]
+    for session, choice in zip(sessions, ("Use redis", "Use disk", "Use redis")):
+        event = memory.note("decision", choice, "--work", "PR-9", session=session)["event_id"]
         records = memory.ask("Please continue PR-9")
         assert _decisions(records) == [choice]
         # The change is visible: the current decision names the one it replaced.
