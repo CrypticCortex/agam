@@ -9,10 +9,13 @@ can use evidence they already produce.
 | Capability | Current scope | Limit |
 |---|---|---|
 | Conversation continuity | Opt-in capture and quoted recall through `agam history wire` | Source writers, readers and agent switches control visibility. Cursor delivery depends on its hooks. |
-| Live activity | Claude and Codex report edited paths and advisory overlap warnings | Shell edits and Cursor are outside the trace. Traces expire after two hours. |
-| Work notes | Handoffs, failures and decisions keyed by source and work item | A structured assistant reply or explicit CLI command is required. |
-| Graph lifecycle | Provenance, lessons, `agam obsolete` and `agam supersede` | Retraction of a history session leaves independently stored graph facts intact. |
-| Recall receipts | Complete delivered history events, citations and explicit ratings | Receipts measure delivery. Correctness needs separate evaluation. |
+| Live activity | Claude and Codex report edited paths and advisory overlap warnings | Shell edits are outside the trace. Cursor gets an expiring rule file; its reload during a conversation is unconfirmed. Traces expire after two hours. |
+| Work notes | Handoffs, failures, decisions, aliases and possible answers to open questions, keyed by source and work item | A structured assistant reply or explicit CLI command is required. Aliases need a terminal. |
+| Failed commands | Explicit notes warn before a matching Bash command; Claude's failed commands are listed | Codex failures are not observed. Observed failures never trigger advice. |
+| Repository identity | Linked worktrees, and clones listed in `identity.json`, share one history | Activity traces stay per checkout. |
+| Graph lifecycle | Provenance, source sessions, `agam kg retract`, `agam obsolete` and `agam supersede` | Facts from before source tracking are never closed by retraction. Markdown is listed, not rewritten. |
+| Recall receipts | Delivered history events and graph entities, citations and explicit ratings | Receipts measure delivery. Graph use is measured for Claude only. |
+| Consolidation report | `agam kg consolidate` lists likely duplicates and unstated facts | Report only. |
 | Scoped knowledge | Vault registry, sealed classification, review, publication and Codex recall | Claude and Cursor still use the shared graph. |
 | Operations | Multi-agent install, launchd, systemd user timer, foreground watchdog and dashboard | Live client trust and profile selection require separate checks. |
 
@@ -21,30 +24,18 @@ and the [vault implementation map](docs/plans/2026-07-19-user-defined-vaults.md)
 
 ## Next work
 
-1. **Work-item aliases and forks.** Let users map a closed item to its successors.
-   Deduplicate repeated prompts from forks while preserving deliberate reversions.
-   The [weekly status case](docs/research/2026-12-21-use-case-work-item-handoff.md)
-   shows why a project path alone loses detail.
-2. **Evidence links and retraction.** Associate distilled graph facts with source
-   sessions and event IDs. Define what to do when one of several sources is
-   withdrawn, including how a later publication should treat that fact.
-3. **Failed approaches.** Connect confirmed failures to commands or entities.
-   Keep speculative explanations out of the trigger path. Validate automatic
-   extraction separately from the existing explicit failure notes.
-4. **Graph recall measurement.** Count complete injected entities and evaluate
-   stale facts, changed decisions and cases where recall should abstain. Measure
-   quality before using these counts for ranking or retention.
-5. **Cursor coordination.** Evaluate the workspace rule as a delivery channel
-   for permitted activity. Test freshness, removal after policy changes and
-   isolation between projects before adding any shared traces.
+1. **Automatic failure extraction.** Build a labelled transcript set, then measure
+   whether a model can find failed approaches without false warnings.
+2. **Cursor delivery.** Test in a live client whether a changed workspace rule is read
+   during a conversation.
+3. **Recall quality.** Collect real receipts, then decide whether counts may affect
+   ranking or retention. The regression set in `tests/test_memory_regression.py` is the
+   floor for any such change.
+4. **Codex failures.** Record them when Codex documents a failure event or exit code.
 
-## Later experiments
-
-- Link worktrees and clones by repository identity while keeping work keys for
-  sessions outside repositories.
-- Match unresolved questions with later, cited answers.
-- Evaluate consolidation and forgetting policies against a regression set
-  with conflicting evidence, failed approaches and missing information.
+The design and its limits are in the
+[Tier 2 and Tier 3 plan](docs/plans/2026-12-29-memory-tier2-tier3.md). Usage is in the
+[coordination guide](docs/memory-coordination.md).
 
 ## Constraints
 
