@@ -34,6 +34,7 @@ _REPORT_USAGE = """\
 Evidence and reports:
     kg retract --agent <a> --session <id>         Withdraw a session and close facts only it supports
     kg receipts                                   Count recalled entities and those replies named
+    kg consolidate [--days N] [--limit N]         Report likely duplicates and unrestated facts
 """
 
 
@@ -99,6 +100,42 @@ def _cmd_receipts(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_consolidate(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    from .tools.graph_consolidation import describe, report
+
+    kg = _kg_path()
+    if not kg.exists():
+        print(f"[agam kg consolidate] no KG at {kg}.", file=sys.stderr)
+        return 1
+    try:
+        found = report(kg, days=args.days)
+    except sqlite3.Error as error:
+        print(f"[agam kg consolidate] {error}", file=sys.stderr)
+        return 1
+    duplicates, unrestated = found["duplicates"], found["unrestated"]
+    print(f"Likely duplicates: {len(duplicates)}")
+    for rule, facts in duplicates[:args.limit]:
+        print(f"  {rule}:")
+        for fact in facts:
+            print(f"    {describe(fact)}")
+    print(f"Not stated again for {args.days} days: {len(unrestated)}")
+    for fact in unrestated[:args.limit]:
+        print(f"  {describe(fact)}")
+    if max(len(duplicates), len(unrestated)) > args.limit:
+        print(f"Showing the first {args.limit} of each. Use --limit to see more.")
+    print("Nothing was changed. Close an item with `agam supersede` or `agam obsolete`.")
+    return 0
+
+
+def _positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise ValueError
+    return number
+
+
 def _report_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agam kg")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -108,6 +145,10 @@ def _report_parser() -> argparse.ArgumentParser:
     retract.set_defaults(run=_cmd_retract)
     receipts = commands.add_parser("receipts", help="Count recalled entities.")
     receipts.set_defaults(run=_cmd_receipts)
+    consolidate = commands.add_parser("consolidate", help="Report facts to review.")
+    consolidate.add_argument("--days", type=_positive, default=180)
+    consolidate.add_argument("--limit", type=_positive, default=20)
+    consolidate.set_defaults(run=_cmd_consolidate)
     return parser
 
 
@@ -121,7 +162,7 @@ def graph_command(args: list[str]) -> int:
         from .tools.knowledge_graph import __doc__ as usage
         print(usage + _REPORT_USAGE)
         return 0
-    if args[0] in ("retract", "receipts"):
+    if args[0] in ("retract", "receipts", "consolidate"):
         try:
             options = _report_parser().parse_args(args)
         except SystemExit as stop:
