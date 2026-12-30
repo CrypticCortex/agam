@@ -17,6 +17,12 @@ from .hook_config import remove_commands
 
 
 _MARKER = "agam-continuity/conversation_capture.py"
+# Every module the copied hook imports; the hooks run from one folder.
+_MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "work_memory.py", "history_view.py",
+            "recall_receipts.py", "failures.py"]
+# Modules another build lane still has to deliver. A test fails once one exists, so that the
+# name is removed here and a missing file becomes an error again.
+_PENDING_MODULES = {"failures.py"}
 
 
 def _atomic_update(path, data):
@@ -90,6 +96,11 @@ def wire(*, home, agent, history_root):
     policy = conversations.load_policy(history_root)
     if not isinstance(agent, str) or agent not in conversations.AGENTS or policy is None or agent not in policy["agents"]:
         raise ValueError("continuity_policy_required")
+    package = Path(__file__).parent
+    # copy_files skips a file that is not there, so check first.
+    missing = [name for name in _MODULES if not (package / name).is_file()]
+    if set(missing) - _PENDING_MODULES:
+        raise FileNotFoundError("continuity_module_missing: " + ", ".join(missing))
     folder = Path(home) / ("." + agent)
     configuration = folder / ("settings.json" if agent == "claude" else "hooks.json")
     if any(parent.is_symlink() for parent in reversed(configuration.parents)) or configuration.is_symlink():
@@ -112,13 +123,22 @@ def wire(*, home, agent, history_root):
         edit_tools = "Edit|Write|MultiEdit|NotebookEdit" if agent == "claude" else "apply_patch"
         for event in ("PreToolUse", "PostToolUse"):
             entries[event] = [{"matcher": edit_tools, "hooks": [{"type": "command", "command": command, "timeout": 10}]}]
+        # Failed approaches (failures.py). A separate group, so wiring again over an older install only adds it.
+        bash = {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+        entries["PreToolUse"].append(bash)
+        if agent == "claude":
+            # Codex has no failure event, and its docs do not say where a PostToolUse exit code is.
+            entries["PostToolUseFailure"] = [bash]
     _remove_stale_capture(existing, entries, command)
     merged = merge_hooks(existing, entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     # Modules first: the new hook script imports them, and a hook may run between the two copies.
-    _copy.copy_files(["conversations.py", "continuity.py", "activity.py", "work_memory.py", "history_view.py", "recall_receipts.py"], Path(__file__).parent, hooks_dir, executable=False)
+    _copy.copy_files(_MODULES, package, hooks_dir, executable=False)
     _copy.copy_hooks(["conversation_capture.py"], hooks_dir)
     backup = _atomic_update(configuration, data)
-    return {"agent": agent, "configured": True, "restart_required": True,
+    result = {"agent": agent, "configured": True, "restart_required": True,
             "policy": policy["agents"][agent]["profile"], "backup": str(backup) if backup else None,
             "permissions_changed": False}
+    if missing:
+        result["missing_modules"] = missing
+    return result
