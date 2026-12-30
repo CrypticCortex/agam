@@ -11,6 +11,8 @@ session) and other sessions read the traces of their own authorized profile:
   source, but only when new traces arrived since this session last saw them.
 * ``overlap_for`` names other sessions that edited a file more recently than
   the current session did. It is advice only; nothing here blocks an edit.
+* ``recent_edits`` lists the current edits inside one Cursor workspace, for the
+  rule file (see cursor_activity.py).
 
 Traces expire after ``TTL``. Only paths are stored, never file content, and
 paths are emitted JSON-quoted under an evidence header.
@@ -305,10 +307,47 @@ def context_for(root, *, agent, session_id, cwd="", prompt="", limit_bytes=1536,
     return packet
 
 
+def recent_edits(root, *, agent, session_id, workspace):
+    """Other sessions' unexpired edits under ``workspace``, newest first, relative to it.
+
+    The rule file always shows the full current state, so ``shown`` is not used.
+    """
+    policy = conversations.load_policy(root)
+    if policy is None or agent not in conversations.AGENTS or not _valid_session(session_id):
+        return []
+    profile = _reader(policy, agent)
+    if profile is None:
+        return []
+    store = _store(root, profile)
+    source, _ = _project(policy, agent, workspace, "")
+    if source is None or not store.exists():
+        return []
+    inside = os.path.relpath(workspace, policy["sources"][source]["root"])
+    prefix = "" if inside == "." else inside + os.sep
+    connection = _connect(store, conversations._digest(policy))
+    try:
+        rows = connection.execute(
+            "SELECT source_agent,session_id,path,MAX(seq) AS seq,MAX(recorded_at) AS at FROM traces "
+            "WHERE source_id=? AND substr(path,1,?)=? AND NOT (session_id=? AND source_agent=?) "
+            "GROUP BY source_agent,session_id,path ORDER BY seq DESC",
+            (source, len(prefix), prefix, session_id, agent),
+        ).fetchall()
+        connection.commit()
+    finally:
+        connection.close()
+    if conversations.load_policy(root) != policy:
+        return []
+    return [{"source_agent": row["source_agent"], "session_id": row["session_id"], "at": row["at"],
+             "path": row["path"][len(prefix):]} for row in rows]
+
+
 def edited_paths(agent, payload):
-    """File paths a PreToolUse payload is about to edit, or [] when it is not an edit."""
+    """File paths an edit event names, or [] when it is not an edit."""
     if not isinstance(payload, dict):
         return []
+    if agent == "cursor":
+        path = payload.get("file_path") if payload.get("hook_event_name") == "afterFileEdit" else None
+        return [path] if isinstance(path, str) else []
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
