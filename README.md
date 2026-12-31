@@ -230,8 +230,13 @@ On macOS, `~/Library/LaunchAgents/com.agam.watchdog.plist` schedules a five-minu
 ### Environment variables
 
 The worker tries a named or discovered running Claude container, then a host
-CLI. Container mode expects the Claude layout mounted at `/home/node/.claude`.
-For a host install, use `AGAM_INVOKER=host` to skip Docker discovery.
+CLI. For a shared install, use a trusted container with `~/.agam` mounted
+read-write at `/home/node/.agam` and the relevant transcript directories
+at their corresponding paths under `/home/node`, such as `/home/node/.claude/projects`.
+The worker checks the shared mount before taking a session. If the mount is
+missing, it tries the host CLI. With `AGAM_INVOKER=container`, or without a
+host CLI, it leaves sessions queued. Legacy Claude installs use the existing
+`/home/node/.claude` mount. Use `AGAM_INVOKER=host` to skip Docker discovery.
 
 | Variables | Purpose |
 |---|---|
@@ -280,12 +285,14 @@ Later sessions receive recent turns as quoted evidence. To include Cursor, add
 it to the relevant policy lists and agent map, then wire it. Cursor prompt events
 do not deliver history packets and session-start delivery depends on the client.
 
-For Claude and Codex, edit hooks record relative paths after a tool runs.
-Readers see changed activity for authorized sources and an advisory note before
-an overlapping edit. The owning source is determined by the file path.
+Edit hooks record relative paths for Claude `Edit`, `Write`, `MultiEdit` and
+`NotebookEdit`, Codex `apply_patch` and Cursor `afterFileEdit`. Shell edits are
+outside this coverage. The file path determines the owning source. Claude and
+Codex can warn before an overlapping edit. Cursor receives recent activity in
+`.cursor/rules/agam-activity.mdc` when Agam can exclude the file from Git.
 Activity packets are capped at 1,536 bytes. Traces expire after two hours or
-a policy change. Only Claude `Edit`, `Write`, `MultiEdit` and `NotebookEdit`,
-and Codex `apply_patch` produce traces. Shell edits and Cursor are outside this coverage.
+a policy change. See the [coordination guide](docs/memory-coordination.md)
+for work items, failed commands, linked worktrees and Cursor limitations.
 
 ### Handoffs, failed attempts and decisions
 
@@ -319,7 +326,10 @@ for that source and key. Different attempts coexist. Other prose stays searchabl
 
 `agam history retract --agent claude --root ~/.agam-history --session build-1`
 withdraws that session from future recall and blocks recapture of its ID.
-Private evidence, independent graph facts and previously delivered packets remain.
+It closes graph facts supported only by that session and restores surviving
+descriptions when available. Manual entries, imports, private evidence and
+previously delivered packets remain. Review any listed Markdown entries and
+republish affected Codex stores. See [session retraction](docs/memory-coordination.md#retract-a-session).
 Use `history import` with `--file`, `--transcript-root` and `--session` to recover
 an existing transcript and `history publish` to retry pending publication.
 All history commands require `--agent` and `--root`.
@@ -363,7 +373,12 @@ selected agents. It also removes managed Codex permission profiles when applicab
 The last detected agent owns the shared worker and data. By default, affected
 data directories move to timestamped siblings ending in `.uninstalled-<timestamp>`.
 Adding `--purge` to a confirmed uninstall permanently deletes those data directories.
-The checkout, earlier backups, separate history store and continuity hooks remain.
+The checkout, earlier backups and separate history store remain.
+
+Hooks added by `agam history wire` stay active by default. Preview their removal
+along with the selected integration using `agam uninstall --target codex --include-history-hooks`.
+Repeat with `--confirm` to remove the registrations and unmodified hook copies.
+Custom commands and edited copies are preserved. Restart the affected clients.
 
 ## Subcommand reference
 
