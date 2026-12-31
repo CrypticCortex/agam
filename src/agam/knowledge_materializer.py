@@ -29,7 +29,7 @@ from agam.vault_registry import RegistryError, load_registry
 
 SCOPES = ("portable-guidance", "portable-solutions", "restricted")
 OFFICIAL_GRAPH_SCHEMA_SHA256 = (
-    "c9647c0e0b6ad320486ca7f71bc3959cb2a3d7d71489845503d6017bec2cd91c"
+    "8b6c626282f45b8673b8bd124cdd15960916ed2c1c7e561b4062a25bccd1f288"
 )
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
 _FILE_ID_RE = re.compile(r"[0-9]+")

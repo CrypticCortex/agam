@@ -192,15 +192,15 @@ def relate_cmd(src, relation, target, confidence=1.0):
 
 
 def prop_cmd(entity, key, value):
-    db = get_db()
-    eid = get_entity_id(db, entity)
-    ts = now()
-    db.execute(
-        "INSERT INTO properties (entity_id, key, value, updated) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(entity_id, key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
-        (eid, key, value, ts)
-    )
-    db.commit()
+    with closing(get_db()) as db, db:
+        eid = get_entity_id(db, entity)
+        # Older graphs gain the vocabulary lookup index on a write, never in recall.
+        db.execute("CREATE INDEX IF NOT EXISTS idx_prop_key ON properties(key,entity_id)")
+        db.execute(
+            "INSERT INTO properties (entity_id, key, value, updated) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(entity_id, key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+            (eid, key, value, now())
+        )
     print(f"[OK] {entity}.{key} = {value}")
 
 

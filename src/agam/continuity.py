@@ -55,13 +55,80 @@ def _named_entity_failures(view, prompt, options):
     return found[:2]
 
 
+def _intent(prompt):
+    for label, terms in (
+        ("rationale", r"why|rationale|reasoning|decided"),
+        ("pending", r"pending|remaining|unfinished|what(?:'s| is) (?:left|next)|blockers?|todo"),
+        ("debug", r"fix|debug|error|failure|fails?|failed|broken|traceback|crash"),
+        ("change", r"refactor|migrate|modify|rewrite|replace|implement|edit"),
+        ("resume", r"resume|continue|pick up|carry on|handoff"),
+    ):
+        if re.search(r"\b(?:" + terms + r")\b", prompt[:4096], re.I):
+            return label
+    return "general"
+
+
+def _short_reply(question, text):
+    """A reply without shared terms needs evidence of the expected answer type."""
+    if len(text) > 120:
+        return False
+    if re.search(r"\b(date|when|day|time|deadline)\b", question, re.I):
+        return bool(re.fullmatch(
+            r"(?:(?:on|by|next|this) )?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|"
+            r"\d{1,4}[-/]\d{1,2}[-/]\d{1,4}|\d{1,2}:\d{2})(?: at \d{1,2}(?::\d\d)?(?: ?[ap]m)?)?[.!]?",
+            text.strip(), re.I))
+    if re.match(r"(can|do|did|is|are|will|would|should|may|have)\b", question, re.I):
+        return bool(re.fullmatch(r"(?:yes|no|approved|denied|go ahead|hold off)[.!]?", text.strip(), re.I))
+    return False
+
+
 def _possible_answers(view, handoffs, options):
-    """Later events that may answer the newest handoff's open question. Nothing here closes it."""
-    parsed = work_memory.parse(handoffs[0]["text"], explicit=work_memory.explicit_note(handoffs[0])) if handoffs else None
+    """Tentative answers never close a question. Match same-thread replies before FTS."""
+    if not handoffs:
+        return []
+    asked = handoffs[0]
+    parsed = work_memory.parse(asked["text"], explicit=work_memory.explicit_note(asked))
     question = parsed[2]["Open"] if parsed else "none"
     if question.casefold() == "none" or not re.search(r"\w", question):
         return []
-    return view.search(query=question, after=handoffs[0]["seq"], limit=3, include_unkeyed=True, **options)
+    reply = view.adjacent_reply(asked, **options)
+    results = []
+    if reply and _short_reply(question, reply["text"]):
+        results.append(dict(reply, answer_match="reply"))
+    ignored = {"a", "an", "is", "are", "the", "and", "or", "which", "what", "when", "where", "who",
+               "why", "how", "to", "of", "for", "should", "we", "i", "do", "did", "can", "will"}
+    terms = [w for w in re.findall(r"\w+", question) if w.casefold() not in ignored]
+    if terms:
+        results.extend(view.search(query=" ".join(terms), after=asked["seq"], limit=3,
+                                   include_unkeyed=True, **options))
+    unique = {}
+    for row in results:
+        unique.setdefault(row["event_id"], row)
+    return list(unique.values())[:3]
+
+
+def _verified(groups, root, agent, cwd):
+    """Check only explicit references, giving the handoff the first read slot."""
+    anchored = {}
+    for _label, records in groups:
+        for row in records:
+            if "\nEvidence: " in row["text"] and work_memory.explicit_note(row):
+                anchored.setdefault(row["event_id"], row)
+    if not anchored:
+        return
+    if __package__:
+        from . import code_evidence
+    else:
+        import code_evidence
+    checks = {}
+    for row in sorted(anchored.values(), key=lambda item: item.get("kind") != "handoff")[:3]:
+        checks[row["event_id"]] = code_evidence.assess(root, agent=agent, cwd=cwd, record=row)
+    for _label, records in groups:
+        for row in records:
+            if row.get("event_id") in anchored:
+                # Never present a past result in raw metadata as a current test pass.
+                row["text"] = "\n".join(line for line in row["text"].splitlines() if not line.startswith("Evidence: "))
+                row["verification"] = checks.get(row["event_id"]) or {"state": "unknown"}
 
 
 def _pack(groups, budget, handoff_id):
@@ -69,9 +136,9 @@ def _pack(groups, budget, handoff_id):
     rows, reasons = {}, {}
     for label, records in groups:
         for record in records:
-            key = record["event_id"]
+            key = "pref:" + record["key"] if label == "preference" else record["event_id"]
             # Prefer the work-specific lookup that includes the direct alias attribution.
-            if key not in rows or record.get("via_alias"):
+            if key not in rows or record.get("via_alias") or record.get("answer_match"):
                 rows[key] = record
             reasons.setdefault(key, set()).add(label)
     lines, included, omitted = {}, [], []
@@ -94,17 +161,23 @@ def _pack(groups, budget, handoff_id):
         lines[key] = line
         return True
 
+    preference_bytes = min(1024, budget // 4)
     for key, record in rows.items():
+        if key.startswith("pref:"):
+            size = len((json.dumps(record, ensure_ascii=False, separators=(",", ": ")) + "\n").encode())
+            if size <= preference_bytes and add(key, record):
+                preference_bytes -= size
+            continue
         if key == handoff_id:
             remaining += len(reserved.encode())
         evidence = {field: record[field] for field in
                     ("event_id", "source_id", "source_agent", "session_id", "turn_id", "recorded_at", "role", "supersedes")}
-        for field in ("kind", "work", "via_alias"):
+        for field in ("kind", "work", "via_alias", "verification"):
             if record.get(field):
                 evidence[field] = record[field]
         if "possible_answer" in reasons[key]:
             evidence["possible_answer_to"] = handoff_id
-            evidence["answer_match"] = "decision" if record.get("kind") == "decision" else "text"
+            evidence["answer_match"] = record.get("answer_match", "decision" if record.get("kind") == "decision" else "text")
         if len(record["text"]) <= remaining and add(key, {**evidence, "text": record["text"]}):
             included.append(key)
             continue
@@ -143,6 +216,14 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
     if project is None:
         packet = "Agam history: project is ambiguous; available authorized labels: " + ", ".join(candidates) + "."
         return packet if len(packet.encode("utf-8")) <= budget and conversations.load_policy(root) == policy else ""
+    prefs = []
+    if os.path.isdir(os.path.join(root, "preferences")):
+        if __package__:
+            from . import preferences
+        else:
+            import preferences
+        prefs = preferences.effective(root, policy=policy, agent=agent, cwd=str(cwd), session=session_id, project=project)
+    intent = _intent(str(prompt))
     options = dict(project=project, exclude_session=session_id, work=work)
     try:
         with history_view.reader(root, agent, policy) as view:
@@ -151,25 +232,46 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
             # A prompt that names a known item gets that item's notes without a command.
             named = work or view.named_work(prompt, project=project)
             handoffs = view.search(kind="handoff", limit=2, **{**options, "work": named})
+            if (not named and len(handoffs) == 1 and re.fullmatch(
+                    r"(?:please )?(?:resume|continue|carry on|what(?:'s| is) (?:next|left))[.!? ]*",
+                    str(prompt).strip(), re.I)):
+                named = handoffs[0]["work"]
             item_notes = view.search(limit=4, **{**options, "work": named}) if named and not work else []
             failures = view.search(kind="failure", query=prompt, limit=2, **options) if prompt or work else []
             failures = [*_named_entity_failures(view, str(prompt), options), *failures]
+            focus = "failure" if intent == "debug" else "decision" if intent in ("change", "rationale") else ""
+            targeted = []
+            if focus:
+                target = dict(options, work=named, kind=focus, limit=3)
+                targeted = view.search(**target) if named else view.search(query=prompt, **target)
             answers = _possible_answers(view, handoffs, {**options, "work": named}) if named else []
     except (OSError, TypeError, ValueError, sqlite3.Error):
-        return ""
+        # Explicit settings can predate the first published conversation.
+        if not prefs:
+            return ""
+        named = ""
+        recent, handoffs, answers, item_notes, failures, relevant, targeted = [], [], [], [], [], [], []
+    # Preserve the two recent turns on resume. On a focused question, keep the
+    # recent user evidence ahead of targeted notes and defer unrelated assistant prose.
+    early = [r for r in recent[:2] if r["role"] == "user"] if targeted else recent[:2]
     groups = [
-        ("recent", recent[:2]), ("handoff", handoffs[:1]), ("possible_answer", answers),
-        ("handoff", handoffs[1:]), ("work", item_notes), ("failure", failures),
-        ("search", relevant), ("recent", recent[2:]),
+        ("recent", early), (intent, targeted), ("handoff", handoffs[:1]), ("possible_answer", answers),
+        ("preference", prefs), ("handoff", handoffs[1:]), ("work", item_notes), ("failure", failures),
+        ("search", relevant), ("recent", recent),
     ]
+    _verified(groups, root, agent, cwd)
     packet, included, lines, reasons = _pack(groups, budget, handoffs[0]["event_id"] if named and handoffs else "")
     if conversations.load_policy(root) != policy:
         return ""
     if explain is not None:
-        items = [{"event_id": eid, "reasons": sorted(labels), "bytes": len(lines.get(eid, "").encode()),
-                  "delivery": "body" if eid in included else "pointer" if eid in lines else "omitted"}
-                 for eid, labels in reasons.items()]
-        explain.update(budget_bytes=budget, bytes=len(packet.encode()), items=items)
+        items = []
+        for key, labels in reasons.items():
+            pref = key.startswith("pref:")
+            identity = {"preference": key[5:]} if pref else {"event_id": key}
+            delivery = "omitted" if key not in lines else "body" if pref or key in included else "pointer"
+            items.append({**identity, "reasons": sorted(labels), "bytes": len(lines.get(key, "").encode()),
+                          "delivery": delivery})
+        explain.update(intent=intent, budget_bytes=budget, bytes=len(packet.encode()), items=items)
     elif turn_id and included:
         if __package__:
             from .recall_receipts import record

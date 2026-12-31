@@ -721,6 +721,62 @@ def _description_visible(value):
     )
 
 
+def _identifiers(text):
+    """Split code identifiers as the standalone graph writer does."""
+    text = re.sub(r"([a-z])([A-Z])", r"\1-\2", text)
+    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", text)
+    return re.findall(r"[\w./-]+", text.lower().replace("_", "-"))
+
+
+def _explicit_vocabulary(db, tokens, names, ignored):
+    """Consult only explicit aliases and code references in this store."""
+    # The key index keeps unrelated properties out of the lookup. Limit both
+    # candidate count and input size even if the store contains oversized JSON.
+    rows = db.execute(
+        f"""SELECT e.name,e.type,p.value FROM properties p JOIN entities e ON p.entity_id=e.id
+            WHERE p.key IN ('alias','aliases','symbol','identifier','file','path')
+              AND length(p.value) BETWEEN 2 AND 2048
+              {_general_clause('e.description')} {_current_entity('e')}
+            ORDER BY p.key,p.entity_id LIMIT 1024"""
+    )
+    phrase = " " + " ".join(tokens) + " "
+    matched = {}
+    for name, kind, value in rows:
+        if name.lower() not in names or not isinstance(value, str):
+            continue
+        if value.lstrip().startswith("["):
+            try:
+                variants = json.loads(value)
+            except (ValueError, RecursionError):
+                continue
+        else:
+            variants = [value]
+        for variant in variants:
+            if not isinstance(variant, str):
+                continue
+            normalized = " ".join(_identifiers(variant))
+            if len(normalized) >= 2 and normalized not in ignored and f" {normalized} " in phrase:
+                matched[name.lower()] = kind
+                break
+    return matched
+
+
+def _intent_order(message):
+    """Prefer the evidence requested by the task within the existing output cap."""
+    words = set(re.findall("[a-z]+", message.lower()))
+    if words & {"debug", "debugging", "error", "failure", "failed", "crash", "broken", "fix"}:
+        return ("incident", "bug", "failure", "lesson")
+    if words & {"test", "tests", "testing", "pytest", "verify", "coverage"}:
+        return ("test", "suite", "file", "failure")
+    if words & {"why", "rationale", "decision", "decided", "ditch", "chose", "choose", "rejected"}:
+        return ("decision", "rationale", "tradeoff")
+    if words & {"doc", "docs", "document", "documentation", "readme"}:
+        return ("doc", "documentation", "file")
+    if words & {"review", "change", "edit", "modify", "refactor", "impact", "dependencies"}:
+        return ("file", "test", "decision", "doc", "documentation")
+    return ()
+
+
 def match_entities_3stage(message, entity_names):
     """3-stage entity matching: exact -> concept index -> FTS5 BM25 -> fuzzy.
 
@@ -751,18 +807,20 @@ def match_entities_3stage(message, entity_names):
 
     # Load all entity type names from graph -- taxonomic vocabulary used to
     # suppress single-term matches on type names (product, service, pattern, etc.)
+    identifiers = [part.strip(".") for part in _identifiers(message)]
+    aliases = {}
     all_type_names = set()
     if _database_configured():
         try:
-            _tc = _connect_db()
-            for row in _tc.execute(
-                "SELECT DISTINCT type FROM entities "
-                f"WHERE type IS NOT NULL {_general_clause()}"
-            ):
-                if row[0]:
-                    all_type_names.add(row[0].lower())
-            _tc.close()
-        except Exception:
+            with closing(_connect_db()) as db:
+                for row in db.execute(
+                    "SELECT DISTINCT type FROM entities "
+                    f"WHERE type IS NOT NULL {_general_clause()}"
+                ):
+                    if row[0]:
+                        all_type_names.add(row[0].lower())
+                aliases = _explicit_vocabulary(db, identifiers, entity_names, STOPWORDS | all_type_names)
+        except (OSError, ValueError, sqlite3.Error):
             pass
 
     # Generic qualifiers and type names are useful in combination, but are
@@ -778,7 +836,7 @@ def match_entities_3stage(message, entity_names):
 
     # --- Stage 1: Exact match (word intersection + hyphen-normalized) ---
     # Direct match: message words vs entity names
-    exact = entity_names & words
+    exact = entity_names & (words | {part for part in identifiers if len(part) >= 3})
 
     # Also match hyphen-joined words: "voice fnol" -> "voice-fnol-poc"
     # Build all 2-3 word hyphen combos from message words
@@ -843,7 +901,6 @@ def match_entities_3stage(message, entity_names):
         entity_types = {}
         if entity_hits and _database_configured():
             try:
-                from contextlib import closing
                 with closing(_connect_db()) as db:
                     names = list(entity_hits)
                     for start in range(0, len(names), 400):
@@ -909,9 +966,12 @@ def match_entities_3stage(message, entity_names):
         return (-len(parts & content_words), name)
 
     exact_ordered = sorted(exact, key=rank_exact)
+    intent = _intent_order(message)
+    preference = {kind: rank for rank, kind in enumerate(intent)}
+    alias_ordered = sorted(aliases, key=lambda name: (preference.get(aliases[name], len(intent)), name))
     seen_names = set()
     ordered = []
-    for name in exact_ordered + concept_ranked:
+    for name in exact_ordered + alias_ordered + concept_ranked:
         if name not in seen_names:
             seen_names.add(name)
             ordered.append(name)
@@ -928,7 +988,7 @@ def match_entities_3stage(message, entity_names):
             # Build FTS5 query: prefix-match each content word 5+ chars
             # IDF-based filtering: only use terms specific enough to discriminate
             fts_terms = [
-                f'"{w}"*' for w in content_words
+                f'"{w}"*' for w in sorted(content_words)
                 if len(w) >= 5 and idf_scores.get(w, 6.0) >= IDF_THRESHOLD_FTS
             ]
             if fts_terms:
@@ -936,11 +996,11 @@ def match_entities_3stage(message, entity_names):
                 # Column weights: name=10.0, type=0.1, description=1.0
                 # BM25 returns negative scores (more negative = more relevant)
                 cursor = conn.execute(
-                    f"""SELECT name, bm25(entities_fts, 10.0, 0.1, 1.0) as score
+                    f"""SELECT name, bm25(entities_fts, 10.0, 0.1, 1.0) as score, type, description
                        FROM entities_fts
                        WHERE entities_fts MATCH ?
                        {_general_clause()}
-                       ORDER BY score
+                       ORDER BY score, name
                        LIMIT 10""",
                     (fts_query,)
                 )
@@ -949,11 +1009,22 @@ def match_entities_3stage(message, entity_names):
                 if rows:
                     # Keep entities scoring within 60% of best match
                     best_score = rows[0][1]
-                    for name, score in rows[:5]:  # cap at 5
+                    # A decision may only name the rejected option in its body.
+                    # Require the whole requested subject, never a prefix hit.
+                    subject = content_words - weak_terms - {
+                        "did", "ditch", "ditched", "drop", "dropped", "replace", "replaced",
+                        "choose", "chose", "reject", "rejected", "decision", "rationale",
+                    }
+                    for name, score, kind, description in rows[:5]:  # cap at 5
                         ratio = score / best_score if best_score != 0 else 0
                         if ratio < 0.6:
                             continue
-                        if relevant_name(name, content_words):
+                        alternative = (
+                            intent[:1] == ("decision",) and kind == "decision"
+                            and any(len(term) >= 5 for term in subject)
+                            and subject.issubset(re.findall(r"[\w-]+", (description or "").lower()))
+                        )
+                        if relevant_name(name, content_words) or alternative:
                             fts_matches.append(name.lower())
 
             conn.close()
@@ -1013,9 +1084,23 @@ def is_question(message):
     return "?" in message or re.match(r"^\s*(what|who|where|when|why|how|which|does|is|are|can|did|do|has|have|will|should|could|would)\s", message, re.IGNORECASE)
 
 
-def _current_entity(alias):
+# Edges with no recorded sources predate tracking or were added manually.
+# Only hide a tracked relationship when every source was withdrawn.
+_SUPPORTED_EDGE = """AND (NOT EXISTS (SELECT 1 FROM relationship_sources WHERE relationship_id=r.id)
+                          OR EXISTS (SELECT 1 FROM relationship_sources
+                                     WHERE relationship_id=r.id AND withdrawn_at IS NULL))"""
+
+
+def _hub_names():
+    configured = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
+    if configured:
+        return {name.strip() for name in configured.split(",") if name.strip()}
+    return {os.environ.get("AGAM_USER_ENTITY", "User").strip(), "Claude-Code"}
+
+
+def _current_entity(alias, *, allow_history=True):
     """Resolve status with the unique (entity_id, key) index, including on edges."""
-    if os.environ.get("AGAM_INCLUDE_OBSOLETE", "").strip() == "1":
+    if allow_history and os.environ.get("AGAM_INCLUDE_OBSOLETE", "").strip() == "1":
         return ""
     return f"""AND NOT EXISTS (
         SELECT 1 FROM properties status
@@ -1044,7 +1129,7 @@ def _include_conflicts(conn, item, entity_id):
         item["conflicts"] = [(agent, text) for text, agent in variants.items()]
 
 
-def search_graph(matched_names, *, seen=(), question=False):
+def search_graph(matched_names, *, seen=(), question=False, intent=()):
     """Read only the top matches and their immediate neighbors in one snapshot."""
     if not DB_PATH or not matched_names:
         return [], [], [], []
@@ -1083,26 +1168,21 @@ def search_graph(matched_names, *, seen=(), question=False):
         ids = {item["name"]: ids[item["name"]] for item in results}
 
         # Hide high-degree sources such as the active user in one-hop results.
-        hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
-        if hub_env:
-            hubs = {name.strip() for name in hub_env.split(",") if name.strip()}
-        else:
-            hubs = {os.environ.get("AGAM_USER_ENTITY", "User").strip(), "Claude-Code"}
+        hubs = _hub_names()
         hub_params = sorted(hubs)
         hub_placeholders = ",".join("?" for _ in hub_params)
 
-        rels = []
-        connected_names = set()
-        support = ""
-        if "relationship_sources" in private:
-            # Untracked edges are manual or pre-tracking. Only suppress an edge
-            # when every recorded source for that specific relationship is gone.
-            support = """AND (NOT EXISTS (SELECT 1 FROM relationship_sources WHERE relationship_id=r.id)
-                           OR EXISTS (SELECT 1 FROM relationship_sources
-                                      WHERE relationship_id=r.id AND withdrawn_at IS NULL))"""
+        # Fetch a bounded neighborhood, then rank *before* cutting down to the
+        # four quoted neighbors and six edges that fit the recall packet.
+        default = ("incident", "decision", "lesson", "bug", "pattern", "feature", "tool", "service")
+        priority = list(dict.fromkeys((*intent, *default)))
+        ranks = {kind: index for index, kind in enumerate(priority)}
+        edges = {}
+        connected_names = {}
+        support = _SUPPORTED_EDGE if "relationship_sources" in private else ""
         for name, entity_id in ids.items():
             cursor = conn.execute(
-                f"""SELECT src.name, r.relation, tgt.name, r.weight
+                f"""SELECT src.name, r.relation, tgt.name, r.weight, src.type, tgt.type, r.id
                    FROM relationships r
                    JOIN entities src ON r.source_id = src.id
                    JOIN entities tgt ON r.target_id = tgt.id
@@ -1114,47 +1194,26 @@ def search_graph(matched_names, *, seen=(), question=False):
                    {_general_clause('src.description')}
                    {_general_clause('tgt.description')}
                    ORDER BY r.id
-                   LIMIT 6""",
-                (entity_id, entity_id, *hub_params)
+                   LIMIT ?""",
+                (entity_id, entity_id, *hub_params, 48 if intent else 6)
             )
-            for row in cursor:
-                conf = f" [{row[3]}]" if row[3] != 1.0 else ""
-                rels.append(f"{row[0]} --[{row[1]}]--> {row[2]}{conf}")
-                other = row[2] if row[0] == name else row[0]
-                if other not in ids and other not in hubs:
-                    connected_names.add(other)
+            for src, relation, tgt, weight, src_type, tgt_type, edge_id in cursor:
+                other, kind = (tgt, tgt_type) if src == name else (src, src_type)
+                rank = ranks.get(kind, len(ranks))
+                conf = f" [{weight}]" if weight != 1.0 else ""
+                edges[edge_id] = (rank if intent else 0, f"{src} --[{relation}]--> {tgt}{conf}")
+                if other not in ids and other not in hubs and kind not in ("user", "company", "belief", "strategy"):
+                    connected_names[other] = (rank, other.casefold())
+        rels = [line for _, line in sorted(edges.values(), key=lambda pair: pair[0])]
 
-        # 1-hop expansion: load connected entities as full entries
-        # Prioritize high-signal types (incidents, decisions, lessons, bugs)
-        # Skip hub types (user, company) that add noise
         connected = []
-        if connected_names:
-            placeholders = ",".join("?" for _ in connected_names)
-            cursor = conn.execute(
-                f"""SELECT name, type, description, id FROM entities
-                    WHERE name IN ({placeholders})
-                    AND type NOT IN ('user', 'company', 'belief', 'strategy')
-                    {_general_clause()}
-                    ORDER BY CASE type
-                        WHEN 'incident' THEN 0
-                        WHEN 'decision' THEN 1
-                        WHEN 'lesson' THEN 2
-                        WHEN 'bug' THEN 3
-                        WHEN 'pattern' THEN 4
-                        WHEN 'feature' THEN 5
-                        WHEN 'tool' THEN 6
-                        WHEN 'service' THEN 7
-                        ELSE 8
-                    END, name
-                    LIMIT 5""",
-                sorted(connected_names)
-            )
-            for row in cursor:
-                if _description_visible(row[2]):
-                    item = {"name": row[0], "type": row[1], "desc": row[2]}
-                    if "fact_wordings" in private:
-                        _include_conflicts(conn, item, row[3])
-                    connected.append(item)
+        for name in sorted(connected_names, key=connected_names.get)[:4]:
+            row = conn.execute(lookup, (name,)).fetchone()
+            if row and _description_visible(row[3]):
+                item = {"name": row[1], "type": row[2], "desc": row[3]}
+                if "fact_wordings" in private:
+                    _include_conflicts(conn, item, row[0])
+                connected.append(item)
 
         props = []
         for entity in results[:4]:
@@ -1367,7 +1426,7 @@ def check_lesson_triggers_in_message(message, session_id=""):
 def _recall_matches(message, names):
     matched = match_entities_3stage(message, names) if names else []
     seen = get_session_seen()
-    return search_graph(matched, seen=seen, question=is_question(message))
+    return search_graph(matched, seen=seen, question=is_question(message), intent=_intent_order(message))
 
 
 def _statement_lines(item):

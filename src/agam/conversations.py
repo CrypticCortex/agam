@@ -485,24 +485,41 @@ def resolve(root, *, agent, session_id, cwd, event_id, reason):
                    role="assistant", text=reason, note=True, _resolves=event_id)
 
 
-def _authorized_anchor(policy, source, agent, raw):
-    """Recheck the recorded file's owner without opening any path from memory."""
-    try:
-        ref = json.loads(raw)
-        if not isinstance(ref, dict) or set(ref) != {"repo", "path", "source_path", "sha256", "commit"}:
-            return False
+def _authorized_anchor(policy, source, agent, raw, kind):
+    """Recheck each recorded file's owner without opening paths from memory."""
+    def allowed(file):
         for name in ("source_path", "path"):
-            path = ref[name]
-            if (not isinstance(path, str) or len(os.fsencode(path)) > 400
+            path = file[name]
+            if (not isinstance(path, str) or len(os.fsencode(path)) > 400 or redact(path) != path
                     or any(p in {"", ".", "..", ".git"} for p in path.split("/"))
                     or any(ord(c) < 32 for c in path)):
                 return False
-        absolute = os.path.join(policy["sources"][source]["root"], ref["source_path"])
-        path = "/" + ref["path"]
+        absolute = os.path.join(policy["sources"][source]["root"], file["source_path"])
+        path = "/" + file["path"]
         return (absolute.endswith(path) and ref["repo"] == _digest(absolute[:-len(path)] or "/")
-                and bool(work_memory.EVENT_ID.fullmatch(ref["sha256"]))
-                and bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", ref["commit"]))
+                and bool(work_memory.EVENT_ID.fullmatch(file["sha256"]))
                 and _source(policy, agent, absolute) == source)
+
+    try:
+        ref = json.loads(raw)
+        fields = {"path", "source_path", "sha256"}
+        if (not isinstance(ref, dict) or len(raw.encode()) > 4096
+                or set(ref) - {"files", "test_result", "claim"} != fields | {"repo", "commit"}
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", ref["commit"])):
+            return False
+        if "test_result" in ref and ref["test_result"] not in ("passed", "failed"):
+            return False
+        if "claim" in ref:
+            claim = ref["claim"]
+            if (not isinstance(claim, dict) or set(claim) != {"selector", "textual", "expected_sha256"}
+                    or not isinstance(claim["textual"], bool)
+                    or not work_memory.EVENT_ID.fullmatch(claim["expected_sha256"])
+                    or not isinstance(claim["selector"], str) or not 1 <= len(claim["selector"].encode()) <= 256
+                    or redact(claim["selector"]) != claim["selector"]):
+                return False
+        extra = ref.get("files", [])
+        return (isinstance(extra, list) and len(extra) <= 3 and (not extra or kind == "handoff")
+                and allowed(ref) and all(isinstance(f, dict) and set(f) == fields and allowed(f) for f in extra))
     except (TypeError, ValueError, RecursionError):
         return False
 
@@ -514,8 +531,12 @@ def _visible_note(policy, row, db, *, private=False):
         if not note:
             return "\nEvidence: " not in row["text"]
         values = note[2]
-        if "Evidence" in values and not _authorized_anchor(policy, row["source_id"], row["source_agent"], values["Evidence"]):
+        if "Evidence" in values and not _authorized_anchor(policy, row["source_id"], row["source_agent"], values["Evidence"], note[1]):
             return False
+        for origin in work_memory.review_sources(values):
+            if not db.execute("SELECT 1 FROM events WHERE event_id=? AND source_id=? AND seq<? AND text<>?",
+                              (origin, row["source_id"], row["seq"], WITHDRAWN)).fetchone():
+                return False
         parent = values.get("Based on") or values.get("Resolves")
         if not parent:
             return True
@@ -565,7 +586,7 @@ def _check_revision(db, policy, source, agent, session_id, text, based_on, resol
 
 
 def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, observed=False,
-            based_on="", _resolves=""):
+            based_on="", _resolves="", _expected_snapshot=None):
     policy = load_policy(root)
     if not isinstance(agent, str) or agent not in AGENTS or policy is None or policy["agents"].get(agent, {}).get("capture") is not True:
         return {"status": "disabled"}
@@ -583,8 +604,10 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, ob
         clean = work_memory.parse(redact(text), explicit=True)
         if not clean or clean[2].keys() != parsed[2].keys():
             return {"status": "invalid"}
-        if "Evidence" in clean[2] and not _authorized_anchor(policy, source, agent, clean[2]["Evidence"]):
+        if "Evidence" in clean[2] and not _authorized_anchor(policy, source, agent, clean[2]["Evidence"], parsed[1]):
             return {"status": "denied"}
+        if work_memory.review_sources(parsed[2]) and _expected_snapshot is None:
+            return {"status": "invalid"}
         if parsed[1] == "resolution" or "Based on" in parsed[2]:
             return {"status": "invalid"}
     guarded = based_on or _resolves
@@ -603,6 +626,12 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, ob
         connection.execute("BEGIN IMMEDIATE")
         if _meta(connection, _withdrawal_key(source, agent, session_id), ""):
             return {"status": "withdrawn"}
+        if _expected_snapshot is not None:
+            # A suggestion must still describe this source when its writer gets the lock.
+            digest, project, through = _expected_snapshot
+            if digest != _digest(policy) or project != source or connection.execute(
+                    "SELECT 1 FROM events WHERE source_id=? AND seq>? LIMIT 1", (source, through)).fetchone():
+                return {"status": "unavailable"}
         if guarded:
             try:
                 revision = _check_revision(connection, policy, source, agent, session_id, text, based_on, _resolves)

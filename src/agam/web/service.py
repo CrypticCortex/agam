@@ -72,7 +72,7 @@ def _copy_package(home: Path) -> Path:
 
 def _environment(home: Path, library: Path) -> dict[str, str]:
     root = home / ".agam"
-    return {
+    environment = {
         "HOME": str(home),
         "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         "PYTHONPATH": str(library),
@@ -83,6 +83,11 @@ def _environment(home: Path, library: Path) -> dict[str, str]:
         "AGAM_WORK_LOG": str(root / "work-log.md"),
         "AGAM_UI_PORT": str(port()),
     }
+    history = {key: os.getenv("AGAM_HISTORY_" + key, "") for key in ("AGENT", "ROOT", "CWD")}
+    if (history["AGENT"] in ("claude", "codex", "cursor")
+            and all(os.path.isabs(history[key]) and history[key].isprintable() for key in ("ROOT", "CWD"))):
+        environment.update({"AGAM_HISTORY_" + key: value for key, value in history.items()})
+    return environment
 
 
 def _unit_quote(value: str) -> str:

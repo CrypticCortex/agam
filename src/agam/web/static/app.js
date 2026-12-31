@@ -78,6 +78,33 @@ function headline(data) {
   return needs;
 }
 
+function trialSummary(trials) {
+  if (!trials) return null;
+  if (trials.status !== "ok") return section("Memory trials", h("p", { class: "soft" }, "Trial data is unavailable."));
+  const delta = (number, pairs, unit) => pairs
+    ? `${number.toLocaleString(undefined, { signDisplay: "exceptZero" })} ${unit} across ${count(pairs, "pair")}`
+    : "No paired measurements";
+  const passed = trials.known_pairs
+    ? `${trials.memory_passed} with memory vs ${trials.baseline_passed} without, out of ${count(trials.known_pairs, "pair")}`
+    : "No pairs with both results";
+  return section("Memory trials",
+    h("p", { class: "soft" }, `${count(trials.pairs, "matched task")} · ${count(trials.unpaired, "unpaired run")} · ${count(trials.pairs - trials.known_pairs, "pair")} awaiting results`),
+    h("div", { class: "columns" },
+      rows([
+        line("Passed", passed),
+        line("Outcomes", `${count(trials.wins, "win")} · ${count(trials.regressions, "regression")}`),
+        line("Token change", delta(trials.token_delta, trials.token_pairs, "tokens")),
+        line("Time change", delta(trials.elapsed_ms_delta, trials.time_pairs, "ms")),
+      ]),
+      rows([
+        line("Successful handoffs", trials.handoffs.toLocaleString()),
+        line("Retries avoided", trials.avoided_retries.toLocaleString()),
+        line("Repeated explanations avoided", trials.avoided_repeats.toLocaleString()),
+        line("Outdated feedback", count(trials.outdated, "rating")),
+      ])),
+    h("p", { class: "soft" }, `Negative changes mean fewer tokens or less time with memory. Each total uses only pairs measured in both runs. Handoffs and avoided work were reported across ${count(trials.runs, "memory run")}. Ratings cover this reader and project.`));
+}
+
 async function homePage() {
   const data = await get("home");
   const needs = headline(data);
@@ -90,6 +117,7 @@ async function homePage() {
       needs.length && !data.waiting ? null : waiting + " ",
       sync.last_run ? ["Last sync ", when(sync.last_run), "."] : null),
     needs.length ? h("section", {}, rows(needs.map(([text, href]) => h("a", { href }, text)))) : null,
+    trialSummary(data.effectiveness),
     h("div", { class: "columns" },
       section("Recently learned", data.recent.length
         ? rows(data.recent.map((item) => [line(h("a", { href: `/memory?item=${item.id}` }, item.name), when(item.updated)), item.description ? h("p", { class: "clip" }, item.description) : null]))

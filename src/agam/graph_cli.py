@@ -28,6 +28,7 @@ _REPORT_USAGE = """\
 Evidence and reports:
     kg retract --agent <a> --session <id>         Withdraw a session and close facts only it supports
     kg impact --agent <a> --session <id>          Check published copies and Markdown after withdrawal
+    kg dependencies NAME [--depth N] [--limit N]  Trace change impact through current graph evidence
     kg receipts                                   Count recalled entities and those replies named
     kg consolidate [--days N] [--limit N]         Report likely duplicates and unrestated facts
 """
@@ -71,6 +72,14 @@ def _impact(kg: Path, agent: str, session_id: str) -> dict:
 
 def _cmd_impact(args: argparse.Namespace) -> int:
     result = _impact(_kg_path(), args.agent, args.session)
+    print(json.dumps(result, indent=2))
+    return int(result["status"] != "ok")
+
+
+def _cmd_dependencies(args: argparse.Namespace) -> int:
+    from .graph_impact import dependencies
+
+    result = dependencies(_kg_path(), args.name, depth=args.depth, limit=args.limit, direction=args.direction)
     print(json.dumps(result, indent=2))
     return int(result["status"] != "ok")
 
@@ -174,6 +183,15 @@ def _report_parser() -> argparse.ArgumentParser:
     impact.add_argument("--agent", required=True, choices=("claude", "codex", "cursor"))
     impact.add_argument("--session", required=True)
     impact.set_defaults(run=_cmd_impact)
+    dependencies = commands.add_parser(
+        "dependencies", help="Trace current relationships and quote change evidence as JSON."
+    )
+    dependencies.add_argument("name", metavar="NAME")
+    dependencies.add_argument("--direction", choices=("both", "incoming", "outgoing"), default="both")
+    dependencies.add_argument("--depth", type=int, choices=range(1, 4), default=2, help="Hops (default 2).")
+    dependencies.add_argument("--limit", type=int, choices=range(1, 51), default=20,
+                              metavar="N", help="1 to 50 results (default 20).")
+    dependencies.set_defaults(run=_cmd_dependencies)
     receipts = commands.add_parser("receipts", help="Count recalled entities.")
     receipts.set_defaults(run=_cmd_receipts)
     consolidate = commands.add_parser("consolidate", help="Report facts to review.")
@@ -193,7 +211,7 @@ def graph_command(args: list[str]) -> int:
         from .tools.knowledge_graph import __doc__ as usage
         print(usage + _REPORT_USAGE)
         return 0
-    if args[0] in ("retract", "impact", "receipts", "consolidate"):
+    if args[0] in ("retract", "impact", "dependencies", "receipts", "consolidate"):
         try:
             options = _report_parser().parse_args(args)
         except SystemExit as stop:

@@ -5,12 +5,10 @@ import json
 import shlex
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import agam
 from agam import continuity_install, conversations
 from agam.continuity_install import wire
 from agam.hooks import conversation_capture
@@ -102,7 +100,8 @@ def test_linked_worktree_shares_history_with_its_main_checkout(history, calls, t
     assert "hidden retries" in json.dumps(run(start, session_id="b", conversation_id="b"))
     if agent == "claude":
         shell((root, linked), agent, "PreToolUse")
-        assert calls[-1][1]["cwd"] == str(project)
+        # Advice needs real checkout bytes. It maps history to the shared source internally.
+        assert calls[-1][1]["cwd"] == str(linked)
         # The same relative path in another checkout is another file, so no trace is written.
         for event in ("PreToolUse", "PostToolUse"):
             assert shell((root, linked), agent, event, tool_name="Edit",
@@ -120,18 +119,20 @@ def installed(history, tmp_path, agent):
 
 
 def test_wiring_again_over_an_older_install_adds_each_group_once(history, tmp_path):
-    for agent, events in (("claude", {"PreToolUse": 2, "PostToolUse": 1, "PostToolUseFailure": 1}),
+    for agent, events in (("claude", {"PreToolUse": 2, "PostToolUse": 2, "PostToolUseFailure": 1}),
                           ("codex", {"PreToolUse": 2, "PostToolUse": 1})):
         home, _, hooks = installed(history, tmp_path, agent)
         path = home / ("." + agent) / ("settings.json" if agent == "claude" else "hooks.json")
         # The previous version wired only the edit group and had no failure event.
         hooks["PreToolUse"] = [group for group in hooks["PreToolUse"] if group["matcher"] != "Bash"]
+        hooks["PostToolUse"] = [group for group in hooks["PostToolUse"] if group["matcher"] != "Bash"]
         hooks.pop("PostToolUseFailure", None)
         path.write_text(json.dumps({"hooks": hooks}))
         for _ in range(2):
             _, _, hooks = installed(history, tmp_path, agent)
             assert {event: len(hooks.get(event, [])) for event in events} == events
             assert ("PostToolUseFailure" in hooks) == (agent == "claude")
+            assert sum(group["matcher"] == "Bash" for group in hooks["PostToolUse"]) == int(agent == "claude")
             assert len(hooks["SessionStart"]) == 1
 
 

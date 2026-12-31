@@ -184,6 +184,126 @@ def test_graph_recall_no_crash_on_empty_kg(kg_env, tmp_path):
     assert "hookSpecificOutput" not in r.stdout
 
 
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("prompt", [
+    "Why did we ditch Redis?",
+    "Why did we ditch the memory backend?",
+    "Why did we drop CacheStoreV2?",
+    "Why did we drop cache_store_v2?",
+    "Review the change to src/backend/store.py",
+])
+def test_explicit_vocabulary_reaches_only_its_own_graph(kg_env, tmp_path, agent, prompt):
+    env, db, sidecar = kg_env
+    env["AGAM_RECALL_AGENT"] = agent
+    (sidecar / "entity-names.txt").write_text("origin\nlocal-choice\nexpired\n")
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,?,'0','0')",
+            [("origin", "service", "[GENERAL] Original service."),
+             ("local-choice", "decision", "[GENERAL] Avoid a network round trip."),
+             ("expired", "service", "[GENERAL] Stale alias.")],
+        )
+        conn.execute("INSERT INTO relationships(source_id,target_id,relation,created) "
+                     "VALUES(2,1,'replaces','0')")
+        conn.executemany(
+            "INSERT INTO properties(entity_id,key,value,updated) VALUES(?,?,?,'0')",
+            [(1, "aliases", '["Redis", "memory backend"]'), (1, "symbol", "CacheStoreV2"),
+             (1, "path", "src/backend/store.py"), (3, "alias", "Redis"), (3, "status", "obsolete")],
+        )
+    with sqlite3.connect(_scope_db(env, env["AGAM_TEST_SOLUTIONS_ID"])) as conn:
+        # Same endpoint in another approved store. No alias or named match there.
+        conn.execute("INSERT INTO entities(name,type,description,created,updated) "
+                     "VALUES('origin','service','[GENERAL] Other store.','0','0')")
+    result = _run_hook(env, {"prompt": prompt, "session_id": "vocab"}, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "Avoid a network round trip." in result.stdout
+    assert "replaces" in result.stdout and "Original service." in result.stdout
+    assert "Other store" not in result.stdout and "Stale alias" not in result.stdout
+    unrelated = _run_hook(env, {"prompt": "Any rediscovery today?", "session_id": "else"}, tmp_path)
+    assert not unrelated.stdout
+
+
+@pytest.mark.parametrize(("prompt", "top"), [
+    ("Why did we ditch Redis?", "local-choice"),
+    ("Can we test Redis?", "redischeck"),
+    ("Please debug the Redis crash", "event-0"),
+])
+def test_recall_ranks_neighbors_by_intent_before_capping_fanout(kg_env, tmp_path, prompt, top):
+    env, db, _ = kg_env
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,'[GENERAL] fact','0','0')",
+            [("redis", "service"), *((f"event-{i}", "incident") for i in range(8)),
+             ("local-choice", "decision"), ("redischeck", "test")],
+        )
+        conn.executemany(
+            "INSERT INTO relationships(source_id,target_id,relation,created) VALUES(?,1,?,'0')",
+            [*((i, "affects") for i in range(2, 10)), (10, "replaces"), (11, "tests")],
+        )
+    result = _run_hook(env, {"prompt": prompt, "session_id": "intent"}, tmp_path)
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert context.split("Connected (1-hop):\n", 1)[1].lstrip().startswith(top + " ")
+    assert len(context.encode()) <= 2048
+
+
+def test_decision_recall_can_use_a_named_alternative_in_the_description(kg_env, tmp_path):
+    env, db, _ = kg_env
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,'[GENERAL] Replaced Redis "
+            "to avoid latency.','0','0')",
+            [("cache-choice", "decision"), ("changelog", "file")],
+        )
+        conn.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
+
+    def ask(prompt):
+        return _run_hook(env, {"prompt": prompt, "session_id": "q"}, tmp_path).stdout
+
+    assert not ask("Why did we ditch latency-sensitive Kafka?")
+    result = ask("Why did we ditch Redis?")
+    assert "cache-choice" in result and "changelog" not in result
+    assert not ask("Why did we ditch Redi?")
+
+
+def test_graph_recall_matches_identifiers_like_the_writer(kg_env, tmp_path):
+    env, db, _ = kg_env
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO entities(name,type,description,created,updated) "
+                     "VALUES('http-cache-v2','file','[GENERAL] Review the transport.','0','0')")
+    result = _run_hook(env, {"prompt": "Please review HTTPCacheV2", "session_id": "id"}, tmp_path)
+    assert "Review the transport" in result.stdout
+
+
+def test_rank_direct_aliases_by_requested_evidence_before_limiting(kg_env, tmp_path):
+    env, db, _ = kg_env
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,'[GENERAL] active','0','0')",
+            [*((f"event-{i}", "incident") for i in range(6)), ("local-choice", "decision")],
+        )
+        conn.execute("INSERT INTO properties(entity_id,key,value,updated) SELECT id,'alias','Redis','0' FROM entities")
+    result = _run_hook(env, {"prompt": "Why did we ditch Redis?", "session_id": "decision"}, tmp_path)
+    assert "Matched: local-choice" in result.stdout
+
+
+def test_legacy_aliases_still_work_and_cannot_bypass_vault_labels(kg_env, tmp_path):
+    env, db, _ = kg_env
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_prop_key")
+        conn.executemany(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,'decision',?,'0','0')",
+            [("local-choice", "[GENERAL] Local response."),
+             ("other-store", f"[VAULT:{env['AGAM_TEST_SOLUTIONS_ID']}] Wrong response."),
+             ("private-choice", "Restricted response.")],
+        )
+        conn.execute("INSERT INTO properties(entity_id,key,value,updated) SELECT id,'alias','Redis','0' FROM entities")
+    before = db.read_bytes()
+    result = _run_hook(env, {"prompt": "Why did we ditch Redis?", "session_id": "legacy"}, tmp_path)
+    assert "Local response." in result.stdout
+    assert "Wrong response." not in result.stdout and "Restricted response." not in result.stdout
+    assert db.read_bytes() == before
+
+
 def test_graph_recall_missing_policy_ignores_legacy_graph(tmp_path):
     """Missing policy never falls back to AGAM_KG_PATH."""
     fake_tmp = tmp_path / "tmp"
