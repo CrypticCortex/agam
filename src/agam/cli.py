@@ -755,8 +755,11 @@ def _cmd_ui(_args: argparse.Namespace) -> int:
     """Open the web UI and show a one-use code only on an interactive terminal."""
     import webbrowser
 
+    from agam.graph_cli import _operator_allowed
     from agam.web import auth, service
 
+    if not _operator_allowed():
+        return 1
     instance = service.instance_id()
     if not instance:
         print(

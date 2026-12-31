@@ -183,16 +183,17 @@ Codex wiring after migration.
 
 `agam init` installs a small web server that starts at login and restarts if it
 stops. It listens on `http://127.0.0.1:24260`, so only your computer can reach it.
-Open it once per browser with:
+Open it from an operator terminal with the following command.
 
 ```bash
 uv run agam ui
 ```
 
-The command opens the local address in your browser. If prompted, paste the
-one-use code from your terminal within two minutes. The browser remembers
-your sign-in for seven days. You can bookmark the address. Agam never passes the code in a
-launch argument or writes it to a temporary file.
+The command opens the local address in your browser. If prompted, paste
+the one-use code from your terminal within two minutes. The browser remembers
+your sign-in for seven days. You can bookmark the address. Agam never passes
+the code in a launch argument or writes it to a temporary file. Restarting the
+service invalidates unused codes.
 
 - **Home** shows what needs your attention, what Agam learned, and recent work.
 - **Memory** searches the graph and shows where each entry came from.
