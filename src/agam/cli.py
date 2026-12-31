@@ -710,6 +710,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Permanently delete data instead of moving to .uninstalled-<ts>/.",
     )
     p_un.add_argument(
+        "--include-history-hooks",
+        action="store_true",
+        help="Also remove hooks installed by 'agam history wire'. Keep the history store.",
+    )
+    p_un.add_argument(
         "--target",
         action="append",
         choices=SUPPORTED_AGENT_TARGETS,

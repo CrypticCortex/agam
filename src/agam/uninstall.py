@@ -145,6 +145,10 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         name: target().hook_config_path(home) for name, target in TARGETS.items()
     }
     legacy = (claude / "agam", claude / "knowledge")
+    from .continuity_install import unwire
+
+    include_history = getattr(args, "include_history_hooks", False)
+    history_hooks = set()
     configured = set()
     installed = []
     owned = {}
@@ -153,6 +157,8 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         try:
             if _clean_config(config, name, scripts[name]):
                 configured.add(name)
+            if include_history and unwire(config, name):
+                history_hooks.add(name)
         except (OSError, ValueError, TypeError) as error:
             broken[name] = error
         files = [*scripts[name], config.parent / "tools" / "agam"]
@@ -165,7 +171,9 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         ):
             installed.append(name)
 
-    targets = set(_resolve_uninstall_targets(args, installed=installed))
+    # Optional history wiring alone does not own the shared graph or services.
+    detected = [name for name in configs if name in installed or name in history_hooks]
+    targets = set(_resolve_uninstall_targets(args, installed=detected))
     for name, error in broken.items():
         print(
             f"[agam uninstall] cannot inspect {configs[name]}: {error}", file=sys.stderr
@@ -193,6 +201,8 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         plan.extend((data_action, path) for path in legacy if path.exists())
     for name, config in configs.items():
         if name in targets:
+            if name in history_hooks:
+                plan.append(("clean-history", config))
             plan.extend(("delete", path) for path in owned[name])
             if name in configured:
                 plan.append(("clean-hooks", config))
@@ -232,6 +242,7 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
                 "move": "move to .uninstalled-<ts>/",
                 "delete": "delete",
                 "delete-plist": "unload + delete launchd plist",
+                "clean-history": "remove history hooks and unmodified copies",
                 "clean-hooks": f"remove Agam hook entries from {p.name}",
                 "clean-codex-permissions": "remove Agam permission profiles",
             }[action]
@@ -284,9 +295,12 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
                 )
                 p.unlink()
                 print(f"[agam uninstall] unloaded + deleted: {p}")
-            elif action == "clean-hooks":
+            elif action in ("clean-hooks", "clean-history"):
                 agent = next(name for name, path in configs.items() if path == p)
-                _clean_config(p, agent, scripts[agent], apply=True)
+                if action == "clean-history":
+                    unwire(p, agent, apply=True)
+                else:
+                    _clean_config(p, agent, scripts[agent], apply=True)
                 print(f"[agam uninstall] cleaned: {p}")
         except Exception as exc:  # noqa: BLE001
             msg = f"  {action} {p}: {exc}"

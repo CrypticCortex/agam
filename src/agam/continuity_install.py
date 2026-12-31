@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import json
 import os
 import shlex
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from . import conversations
 from .agents import _copy
-from .hook_config import remove_commands
+from .hook_config import read_config, remove_commands
 
 
 _MARKER = "agam-continuity/conversation_capture.py"
@@ -48,28 +49,64 @@ def _atomic_update(path, data):
     return backup
 
 
-def _remove_stale_capture(existing, entries, command):
-    """Drop this agent's earlier continuity capture hooks (another interpreter or history
-    root) for our events; capture hooks generated for other agents are kept."""
-    def generated(text):
-        # Only the shape wire() writes: <interpreter> -I <.../marker> --agent A --history-root R.
-        try:
-            words = shlex.split(text)
-        except ValueError:
-            return None
-        if (len(words) == 7 and words[1] == "-I" and words[2].endswith("/" + _MARKER)
-                and words[3] == "--agent" and words[5] == "--history-root"):
-            return words[4]
+def _capture_agent(text, *, script=None):
+    """Recognize the exact command that wire writes, including shell quoting."""
+    try:
+        words = shlex.split(text)
+    except ValueError:
         return None
+    if (
+        len(words) == 7 and words[1] == "-I" and words[2].endswith("/" + _MARKER)
+        and words[3] == "--agent" and words[5] == "--history-root"
+        and Path(words[0]).is_absolute() and Path(words[6]).is_absolute()
+        and (script is None or words[2] == str(script)) and shlex.join(words) == text
+    ):
+        return words[4]
+    return None
 
-    agent = generated(command)
 
+def _remove_stale_capture(existing, entries, command):
+    """Replace just this agent's earlier interpreter or history root."""
+    agent = _capture_agent(command)
     if agent is not None:
         remove_commands(
             existing,
-            lambda old: old != command and generated(old) == agent,
+            lambda old: old != command and _capture_agent(old) == agent,
             events=set(entries),
         )
+
+
+def unwire(configuration: Path, agent: str, *, apply: bool = False) -> bool:
+    """Remove this agent's capture hooks even if its history policy is gone."""
+    if not configuration.exists():
+        return False
+    folder = configuration.parent / "hooks" / "agam-continuity"
+    script = folder / "conversation_capture.py"
+    config = read_config(configuration)
+    changed = remove_commands(config, lambda cmd: _capture_agent(cmd, script=script) == agent)
+    if changed and (configuration.is_symlink() or any(p.is_symlink() for p in configuration.parents)):
+        raise OSError("unsafe_configuration")
+    if not changed or not apply:
+        return changed
+
+    data = (json.dumps(config, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    _atomic_update(configuration, data)
+    # A wrapper or a locally edited copy may still depend on the entire bundle.
+    if b"agam-continuity" in data or folder.parent.is_symlink() or folder.is_symlink():
+        return True
+    package = Path(__file__).parent
+    originals = [package / "hooks" / script.name, *(package / name for name in _MODULES)]
+    for original in originals:
+        copy = folder / original.name
+        if copy.is_symlink():
+            return True
+        if copy.exists() and (not original.is_file() or not filecmp.cmp(copy, original, shallow=False)):
+            return True
+    for original in originals:
+        (folder / original.name).unlink(missing_ok=True)
+    if folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+    return True
 
 
 def _read_settings(path, limit=5 * 1024 * 1024):
