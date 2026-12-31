@@ -11,6 +11,16 @@ import pytest
 from tests.test_watchdog_inner import _load_inner
 
 
+def test_container_translates_queued_transcripts_only_for_agent_mounts(monkeypatch):
+    inner = _load_inner()
+    path = "/Users/A Name/.claude/projects/app/chat.jsonl"
+    assert inner._transcript_path(path) == path
+    monkeypatch.setenv("AGAM_CONTAINER_HOST_HOME", "/Users/A Name")
+    assert inner._transcript_path(path) == "/home/node/.claude/projects/app/chat.jsonl"
+    other = "/Users/A Name/.claude-archive/chat.jsonl"
+    assert inner._transcript_path(other) == other
+
+
 def _watchdog(tmp_path, monkeypatch):
     for variable in ("AGAM_HOME", "AGAM_DATA_HOME", "AGAM_HOOKS_DIR", "AGAM_TOOLS_DIR"):
         monkeypatch.setenv(variable, str(tmp_path))

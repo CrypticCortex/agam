@@ -267,6 +267,33 @@ if [[ ${#entries[@]} -eq 0 ]]; then
     exit 0
 fi
 
+# A shared install keeps the graph, prompts and worker together. Check the
+# live lock before claiming any entries: a container with only the legacy
+# Claude mount may have stale data, or no prompt templates at all.
+runtime="$HOME/.claude"
+container_runtime=/home/node/.claude
+container_home="$container_runtime/agam"
+container_log="$container_runtime/work-log.md"
+if [[ -f "$AGAM_HOME/hooks/agam_watchdog_inner.py" ]]; then
+    runtime="$AGAM_HOME"
+    container_runtime=/home/node/.agam
+    container_home="$container_runtime"
+    container_log="$container_home/work-log.md"
+    if [[ "$INVOKER_KIND" != "host" ]] && ! docker exec "$INVOKER_DETAIL" sh -c '
+        test "$(cat "$1/.watchdog.lock")" = "$2" &&
+        test -x "$1/hooks/agam_watchdog_inner.py" &&
+        test -r "$1/prompts/work-log.txt" && test -r "$1/prompts/agam-sync.txt" &&
+        test -w "$1/knowledge/graph.db"
+    ' sh "$container_home" "$$" </dev/null 2>/dev/null; then
+        log "container-runtime-unavailable container=$INVOKER_DETAIL mount=$container_home"
+        if [[ "$PINNED" == "container" ]] || ! probe_host; then
+            log "no-invoker queue-depth=${#entries[@]} shared runtime unavailable"
+            exit 0
+        fi
+        INVOKER_KIND=host
+    fi
+fi
+
 case "$INVOKER_KIND" in
     host)
         log "drain-start invoker=host queue-depth=${#entries[@]}"
@@ -301,38 +328,29 @@ run_entry() {
     local entry_file="$1"
     case "$INVOKER_KIND" in
         host)
-            # Inner script needs AGAM_TOOLS_DIR + AGAM_HOOKS_DIR or it falls
-            # back to defaults that don't match where the installer actually
-            # writes them (installer puts tools at ~/.claude/tools/agam/,
-            # NOT ~/.claude/tools/). Without these the inner script raises
-            # FileNotFoundError calling apply_proposals.py and every queued
-            # session ends up in queue-errors/.
-            # Resolve dirs from env (the scheduler sets these to the shared
-            # ~/.agam location). Fall back to the legacy ~/.claude layout only
-            # when nothing is set, so old installs keep working pre-upgrade.
-            HOOKS_DIR_RESOLVED="${AGAM_HOOKS_DIR:-$HOME/.claude/hooks}"
+            HOOKS_DIR_RESOLVED="${AGAM_HOOKS_DIR:-$runtime/hooks}"
             env AGAM_HOME="$AGAM_HOME" \
-                AGAM_TOOLS_DIR="${AGAM_TOOLS_DIR:-$HOME/.claude/tools/agam}" \
+                AGAM_TOOLS_DIR="${AGAM_TOOLS_DIR:-$runtime/tools/agam}" \
                 AGAM_HOOKS_DIR="$HOOKS_DIR_RESOLVED" \
                 AGAM_PROMPTS_DIR="${AGAM_PROMPTS_DIR:-$AGAM_HOME/prompts}" \
-                AGAM_KG_PATH="${AGAM_KG_PATH:-$HOME/.claude/knowledge/graph.db}" \
+                AGAM_KG_PATH="${AGAM_KG_PATH:-$runtime/knowledge/graph.db}" \
                 AGAM_USER_ENTITY="${AGAM_USER_ENTITY:-User}" \
                 AGAM_LLM_CLI="$AGAM_LLM_CLI" \
                 AGAM_LLM_CLI_PATH="${AGAM_LLM_CLI_PATH:-}" \
                 "$HOOKS_DIR_RESOLVED/agam_watchdog_inner.py" < "$entry_file"
             ;;
         container|named-container)
-            # Inside the container, ~/.claude is bind-mounted at
-            # /home/node/.claude/. Inner-script-side env vars must use the
-            # container-internal paths.
             docker exec -i "$INVOKER_DETAIL" env \
-                AGAM_HOME=/home/node/.claude/agam \
-                AGAM_TOOLS_DIR=/home/node/.claude/tools/agam \
-                AGAM_HOOKS_DIR=/home/node/.claude/hooks \
-                AGAM_PROMPTS_DIR=/home/node/.claude/agam/prompts \
-                AGAM_KG_PATH=/home/node/.claude/knowledge/graph.db \
+                AGAM_HOME="$container_home" \
+                AGAM_TOOLS_DIR="$container_runtime/tools/agam" \
+                AGAM_HOOKS_DIR="$container_runtime/hooks" \
+                AGAM_PROMPTS_DIR="$container_home/prompts" \
+                AGAM_KG_PATH="$container_runtime/knowledge/graph.db" \
+                AGAM_WORK_LOG="$container_log" \
+                AGAM_CONTAINER_HOST_HOME="$HOME" \
+                ${AGAM_GRAPH_ONLY:+AGAM_GRAPH_ONLY="$AGAM_GRAPH_ONLY"} \
                 AGAM_USER_ENTITY="${AGAM_USER_ENTITY:-User}" \
-                /home/node/.claude/hooks/agam_watchdog_inner.py < "$entry_file"
+                "$container_runtime/hooks/agam_watchdog_inner.py" < "$entry_file"
             ;;
     esac
 }
