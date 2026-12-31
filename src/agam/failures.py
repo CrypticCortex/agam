@@ -43,6 +43,8 @@ def advice(root, *, agent, session_id, cwd, command):
         # Notes are stored redacted, so compare them with the redacted command.
         words = conversations.redact(command).split()
         with history_view.reader(root, agent, policy) as view:
+            if not view.complete:
+                return ""  # A pre-fork index cannot reliably distinguish the active warning.
             notes = [note for note in view.search(kind="failure", project=project, line="Command", limit=None)
                      if _starts_with(words, note)]
         shown = recall_receipts.first_shown(root, policy, agent, project, session_id,

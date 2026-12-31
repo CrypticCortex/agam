@@ -423,7 +423,22 @@ def _set_meta(connection, key, value):
     connection.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
 
-def _record(connection, *, source, agent, session_id, turn_id, role, text, withdraw=False):
+def _sync_notes(db, source):
+    """Catch up this source's private index under BEGIN IMMEDIATE, only for conditional writes.
+
+    A published view can lag or be unavailable after a policy change. Replay the same
+    slot, revision, withdrawal and fork logic here without a second copy of the text.
+    """
+    key = "note_index_v3:" + source
+    seq = int(_meta(db, key))
+    rows = db.execute("SELECT * FROM events WHERE source_id=? AND seq>? ORDER BY seq", (source, seq))
+    for row in rows:
+        work_memory.index_event(db, row)
+        seq = row["seq"]
+    _set_meta(db, key, seq)
+
+
+def _record(connection, *, source, agent, session_id, turn_id, role, text, withdraw=False, before_import=None):
     values = (session_id, turn_id, text)
     if role not in ("user", "assistant") or any(not isinstance(value, str) or not value.strip() or "\x00" in value for value in values):
         raise ValueError("continuity_invalid_event")
@@ -437,7 +452,24 @@ def _record(connection, *, source, agent, session_id, turn_id, role, text, withd
     existing = connection.execute("SELECT seq FROM events WHERE event_id=?", (event_id,)).fetchone()
     if existing:
         return existing[0], event_id
-    previous = connection.execute("SELECT event_id FROM events WHERE message_key=? ORDER BY seq DESC LIMIT 1", (message_key,)).fetchone()
+    previous = connection.execute(
+        "SELECT event_id,text,seq FROM events WHERE message_key=? ORDER BY seq DESC LIMIT 1", (message_key,),
+    ).fetchone()
+    if before_import is not None and role == "assistant":
+        # A transcript orders its own revisions. Only records already present
+        # before this batch can conflict with a newly imported note.
+        reused = previous and previous["seq"] <= before_import
+        parsed = work_memory.parse(text)
+        if parsed:
+            _sync_notes(connection, source)
+            if reused or connection.execute(
+                "SELECT 1 FROM work_notes WHERE source_id=? AND slot=? AND seq<=? LIMIT 1",
+                (source, work_memory.slot(*parsed), before_import),
+            ).fetchone():
+                return _record(connection, source=source, agent=agent, session_id=session_id,
+                               turn_id=work_memory.IMPORT_REVIEW + event_id, role=role, text=text)
+        elif reused and work_memory.parse(previous["text"]):
+            raise ValueError("reconciliation_required")
     cursor = connection.execute(
         "INSERT INTO events(event_id,message_key,source_id,source_agent,session_id,turn_id,role,text,recorded_at,supersedes) VALUES(?,?,?,?,?,?,?,?,?,?)",
         (event_id, message_key, source, agent, session_id, turn_id, role, text, datetime.now(timezone.utc).isoformat(), previous[0] if previous else None),
@@ -445,7 +477,95 @@ def _record(connection, *, source, agent, session_id, turn_id, role, text, withd
     return cursor.lastrowid, event_id
 
 
-def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, observed=False):
+def resolve(root, *, agent, session_id, cwd, event_id, reason):
+    """Only the explicit CLI action can resolve an active warning by exact ID."""
+    if not isinstance(event_id, str) or not work_memory.EVENT_ID.fullmatch(event_id):
+        return {"status": "invalid"}
+    return capture(root, agent=agent, session_id=session_id, cwd=cwd, turn_id="note",
+                   role="assistant", text=reason, note=True, _resolves=event_id)
+
+
+def _authorized_anchor(policy, source, agent, raw):
+    """Recheck the recorded file's owner without opening any path from memory."""
+    try:
+        ref = json.loads(raw)
+        if not isinstance(ref, dict) or set(ref) != {"repo", "path", "source_path", "sha256", "commit"}:
+            return False
+        for name in ("source_path", "path"):
+            path = ref[name]
+            if (not isinstance(path, str) or len(os.fsencode(path)) > 400
+                    or any(p in {"", ".", "..", ".git"} for p in path.split("/"))
+                    or any(ord(c) < 32 for c in path)):
+                return False
+        absolute = os.path.join(policy["sources"][source]["root"], ref["source_path"])
+        path = "/" + ref["path"]
+        return (absolute.endswith(path) and ref["repo"] == _digest(absolute[:-len(path)] or "/")
+                and bool(work_memory.EVENT_ID.fullmatch(ref["sha256"]))
+                and bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", ref["commit"]))
+                and _source(policy, agent, absolute) == source)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _visible_note(policy, row, db, *, private=False):
+    """During publication a parent's projection is definitive. Writers must check its lineage."""
+    while work_memory.explicit_note(row):
+        note = work_memory.parse(row["text"], explicit=True)
+        if not note:
+            return "\nEvidence: " not in row["text"]
+        values = note[2]
+        if "Evidence" in values and not _authorized_anchor(policy, row["source_id"], row["source_agent"], values["Evidence"]):
+            return False
+        parent = values.get("Based on") or values.get("Resolves")
+        if not parent:
+            return True
+        row = db.execute(
+            "SELECT * FROM events WHERE event_id=? AND source_id=? AND seq<? AND text<>?",
+            (parent, row["source_id"], row["seq"], WITHDRAWN),
+        ).fetchone()
+        if not row or not private:
+            return bool(row)
+    return True
+
+
+def _check_revision(db, policy, source, agent, session_id, text, based_on, resolves):
+    """Validate the requested parent without disclosing the current event ID."""
+    _sync_notes(db, source)
+    parent = db.execute(
+        """SELECT n.work,n.slot,n.kind,n.current,e.seq,e.turn_id,e.text,e.source_id,e.source_agent
+           FROM work_notes n JOIN events e USING(seq)
+           WHERE n.source_id=? AND e.event_id=?""", (source, based_on or resolves),
+    ).fetchone()
+    if not parent or not _visible_note(policy, parent, db, private=True):
+        return None
+    if resolves:
+        if parent["kind"] != "failure":
+            return None
+        text = work_memory.format_note("resolution", parent["work"], {"Resolves": resolves, "Reason": text})
+    else:
+        text += "\nBased on: " + based_on
+        parsed = work_memory.parse(redact(text), explicit=True)
+        if not parsed or parsed[2].get("Based on") != based_on:
+            raise ValueError("invalid_guard")
+        if parsed[1] != parent["kind"] or work_memory.slot(*parsed) != parent["slot"]:
+            return None
+    if not parent["current"]:
+        # Identical retries remain idempotent across intervening, unrelated activity.
+        retry = db.execute(
+            """SELECT e.turn_id FROM work_notes n JOIN events e USING(seq)
+               WHERE n.source_id=? AND n.previous=? AND (n.current=1 OR n.kind='conflict')
+               AND e.source_agent=? AND e.session_id=? AND e.text=?""",
+            (source, based_on or resolves, agent, session_id, redact(text)),
+        ).fetchone()
+        if retry:
+            return text, retry[0]
+        if resolves:
+            return None
+    return text, work_memory.next_turn(db, source, agent, session_id, redact(text))
+
+
+def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, observed=False,
+            based_on="", _resolves=""):
     policy = load_policy(root)
     if not isinstance(agent, str) or agent not in AGENTS or policy is None or policy["agents"].get(agent, {}).get("capture") is not True:
         return {"status": "disabled"}
@@ -454,20 +574,53 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, ob
         return {"status": "invalid"}
     if len(session_id) > 512 or len(turn_id) > 512 or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         return {"status": "invalid", "reason": "event_too_large"}
-    if work_memory.reserved_turn(turn_id) and not observed:
+    if work_memory.reserved_turn(turn_id) and not (observed and turn_id.startswith(work_memory.OBSERVED)):
         return {"status": "invalid", "reason": "reserved_turn_id"}
     source = _source(policy, agent, canonical_cwd(root, policy, cwd))
     if source is None:
         return {"status": "denied", "reason": "source_not_authorized"}
+    if note and (parsed := work_memory.parse(text, explicit=True)) and not _resolves:
+        clean = work_memory.parse(redact(text), explicit=True)
+        if not clean or clean[2].keys() != parsed[2].keys():
+            return {"status": "invalid"}
+        if "Evidence" in clean[2] and not _authorized_anchor(policy, source, agent, clean[2]["Evidence"]):
+            return {"status": "denied"}
+        if parsed[1] == "resolution" or "Based on" in parsed[2]:
+            return {"status": "invalid"}
+    guarded = based_on or _resolves
+    if guarded:
+        if not note or role != "assistant" or not isinstance(guarded, str) or not work_memory.EVENT_ID.fullmatch(guarded):
+            return {"status": "invalid"}
+        config = policy["agents"][agent]
+        profile = policy["profiles"][config["profile"]]
+        if not config["recall"] or agent not in profile["readers"] or source not in profile["sources"]:
+            return {"status": "denied"}
     connection = _connect(_path(root, "private", "evidence.sqlite", create=True), write=True)
+    conflict = False
     try:
+        if guarded:
+            connection.executescript(work_memory.SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         if _meta(connection, _withdrawal_key(source, agent, session_id), ""):
             return {"status": "withdrawn"}
-        if note:
+        if guarded:
+            try:
+                revision = _check_revision(connection, policy, source, agent, session_id, text, based_on, _resolves)
+            except ValueError:
+                return {"status": "invalid"}
+            if not revision:
+                return {"status": "denied"}
+            text, turn_id = revision
+        elif note:
             turn_id = work_memory.next_turn(connection, source, agent, session_id, redact(text))
         captured, event_id = _record(connection, source=source, agent=agent, session_id=session_id,
                                      turn_id=turn_id, role=role, text=text)
+        if guarded:
+            _sync_notes(connection, source)
+            record = connection.execute("SELECT kind FROM work_notes WHERE seq=?", (captured,)).fetchone()
+            if not record:
+                return {"status": "invalid"}
+            conflict = record["kind"] == "conflict"
         if load_policy(root) != policy:
             raise ValueError("continuity_policy_changed")
         connection.commit()
@@ -482,6 +635,8 @@ def capture(root, *, agent, session_id, turn_id, role, text, cwd, note=False, ob
             result.update(status="ready", published_through=progress[profile])
     except (OSError, ValueError, sqlite3.Error):
         result["reason"] = "publication_pending"
+    if conflict:
+        result["status"] = "conflict"
     return result
 
 
@@ -521,18 +676,22 @@ def _publish(root, evidence, view, policy, name):
         raise ValueError("continuity_policy_changed")
     if not previous_digest:
         _set_meta(view, "index_version", work_memory.INDEX_VERSION)
-    complete = int(_meta(view, "index_version")) >= work_memory.INDEX_VERSION
+    complete = int(_meta(view, "index_version")) >= work_memory.RUN_INDEX_VERSION
     cursor = int(_meta(view, "published_through"))
     through = evidence.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
     rows = evidence.execute(f"SELECT {_COLUMNS} FROM events WHERE seq>? AND seq<=? ORDER BY seq", (cursor, through))
     for row in rows:
         if row["source_id"] in policy["profiles"][name]["sources"]:
+            visible = _visible_note(policy, row, view)
+            # Never put restricted text into the view or its FTS index, even transiently.
+            # Replay its slot change so an older decision does not become current again.
+            values = tuple(row) if visible else tuple(dict(row, text=WITHDRAWN).values())
             inserted = view.execute(
                 f"INSERT OR IGNORE INTO events({_COLUMNS}) VALUES({','.join('?' for _ in range(11))})",
-                tuple(row),
+                values,
             )
             if inserted.rowcount:
-                work_memory.index_event(view, row, complete=complete)
+                work_memory.index_event(view, row, complete=complete, visible=visible)
     if load_policy(root) != policy:
         raise ValueError("continuity_policy_changed")
     _set_meta(view, "policy", digest)
@@ -636,6 +795,31 @@ def search(root, *, agent, query="", limit=12, project="", exclude_session="", e
         with reader(root, agent, load_policy(root)) as view:
             return view.search(query=query, limit=limit, project=project, exclude_session=exclude_session,
                                event_id=event_id, work=work, observed=observed)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return []
+
+
+def alternatives(root, *, agent, cwd, work="", limit=12):
+    """Read quarantined changes only from the reader's currently authorized source."""
+    from .continuity import _project
+    from .history_view import reader
+
+    policy = load_policy(root)
+    try:
+        with reader(root, agent, policy) as view:
+            project, _ = _project(policy, agent, canonical_cwd(root, policy, cwd), "")
+            if project not in view.sources or not view.indexed:
+                return []
+            rows = view.db.execute(
+                """SELECT e.*,n.work,n.kind AS review_reason FROM work_notes n JOIN events e USING(seq)
+                   WHERE n.source_id=? AND e.source_id=n.source_id AND n.kind IN ('conflict','import-review')
+                   AND (n.work=? OR ?='') AND NOT EXISTS(
+                       SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq)
+                   ORDER BY e.seq DESC LIMIT ?""",
+                (project, work.casefold(), work, max(1, min(limit, 50))),
+            )
+            return [dict(row, kind=note[1]) for row in rows
+                    if (note := work_memory.parse(row["text"], explicit=work_memory.explicit_note(row)))]
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return []
 

@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import stat
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from agam.knowledge_classifier import (
     _validate_run_integrity,
     sha256_file,
 )
+from agam.tools.graph_sources import has_table
 from agam.vault_registry import RegistryError, load_registry
 
 
@@ -386,6 +388,7 @@ def _copy_scope(
     scope: str,
     *,
     opaque: bool = False,
+    unsupported: frozenset[int] = frozenset(),
 ) -> tuple[int, int, int]:
     entity_ids = tuple(entity_id for entity_id, route in routes.items() if route == scope)
     if entity_ids:
@@ -429,6 +432,8 @@ def _copy_scope(
             "ORDER BY id",
             entity_ids + entity_ids,
         ).fetchall()
+        if unsupported:
+            relationships = [row for row in relationships if row[0] not in unsupported]
         target.executemany(
             "INSERT INTO relationships(id,source_id,target_id,relation,weight,created) "
             "VALUES(?,?,?,?,?,?)",
@@ -538,16 +543,20 @@ def materialize_graph(
     except MaterializationContractError:
         raise
     try:
-        source_connection = sqlite3.connect(
-            f"{source.as_uri()}?mode=ro", uri=True
-        )
-        source_connection.execute("PRAGMA query_only=ON")
-        current_snapshot_hash = _sqlite_snapshot_sha256(source_connection)
-        source_connection.close()
+        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as source_connection:
+            source_connection.execute("PRAGMA query_only=ON")
+            source_connection.execute("BEGIN")
+            # Pin the operator snapshot before hashing. The staging seal excludes
+            # private support metadata, so every vault uses this same evidence.
+            tracked = has_table(source_connection, "relationship_sources")
+            if _sqlite_snapshot_sha256(source_connection) != expected_source_snapshot_hash:
+                raise MaterializationContractError("source_snapshot_mismatch")
+            unsupported = frozenset(row[0] for row in source_connection.execute(
+                "SELECT relationship_id FROM relationship_sources GROUP BY relationship_id "
+                "HAVING count(*) = count(withdrawn_at)"
+            )) if tracked else frozenset()
     except sqlite3.Error:
         raise MaterializationContractError("invalid_source") from None
-    if current_snapshot_hash != expected_source_snapshot_hash:
-        raise MaterializationContractError("source_snapshot_mismatch")
     schema = _load_official_schema(schema_file, schema_identity)
 
     scope_root = _secure_directory(scopes_root)
@@ -618,6 +627,7 @@ def materialize_graph(
                 routes,
                 scope,
                 opaque=registry_file is not None,
+                unsupported=unsupported,
             )
             target.close()
             del outputs[scope]

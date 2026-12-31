@@ -190,6 +190,20 @@ def test_retraction_can_repeat_without_reclosing(home, kg, monkeypatch):
     assert _status(kg, "once") == status
 
 
+def test_retraction_effects_remain_inspectable_after_retry(home, kg, monkeypatch):
+    knowledge_graph.write_graph(kg, [{"name": "revised", "type": "lesson", "description": "Manual."}], [])
+    _apply(home, kg, monkeypatch, "s1", "Once", "Shared", "Revised")
+    _apply(home, kg, monkeypatch, "s2", "Shared")
+    for _ in range(2):
+        graph_cli.withdraw_session("claude", "s1")
+        with sqlite3.connect(kg) as db:
+            assert dict(db.execute("""SELECT e.name, w.effect FROM withdrawal_effects w
+                                      JOIN entities e ON e.id=w.entity_id
+                                      WHERE agent='claude' AND session_id='s1'""")) == {
+                "once": "closed", "shared": "retained", "revised": "restored",
+            }
+
+
 def test_a_crash_during_retraction_leaves_nothing_half_done(home, kg, monkeypatch):
     _apply(home, kg, monkeypatch, "s1", "Atomic")
     with sqlite3.connect(kg) as db:
@@ -201,6 +215,7 @@ def test_a_crash_during_retraction_leaves_nothing_half_done(home, kg, monkeypatc
     assert _sources(kg, "atomic") == {("claude", "s1"): False}
     with sqlite3.connect(kg) as db:
         assert not db.execute("SELECT 1 FROM withdrawn_sessions").fetchone()
+        assert not db.execute("SELECT 1 FROM withdrawal_effects").fetchone()
         db.execute("DROP TRIGGER stop")
     assert graph_cli.withdraw_session("claude", "s1")["closed"] == ["atomic"]
 
@@ -306,6 +321,58 @@ def _stop(kg, tmp_path, session, *, agent=None, transcript=True, **env):
 def test_claude_stop_hook_links_the_session_without_an_agent_field(kg, tmp_path):
     _stop(kg, tmp_path, "s1", AGAM_RECALL_AGENT="claude")
     assert _sources(kg, "alpha") == {("claude", "s1"): False}
+
+
+@pytest.fixture
+def endpoints(kg):
+    knowledge_graph.write_graph(kg, [
+        {"name": "user", "type": "user"}, {"name": "alpha", "type": "project"},
+    ], [])
+    return kg
+
+
+def test_stop_relationship_has_its_own_sources_and_review_lifecycle(endpoints, tmp_path, monkeypatch):
+    kg = endpoints
+    monkeypatch.setattr(graph_recall, "DB_PATH", str(kg))
+    monkeypatch.setattr(graph_recall, "_LEGACY_ACTIVE", True)
+    monkeypatch.setenv("AGAM_HUB_ENTITIES", "other")
+    _stop(kg, tmp_path, "s1", agent="claude")
+    _stop(kg, tmp_path, "s2", agent="cursor")
+    graph_sources.withdraw(kg, "claude", "s1")
+    with sqlite3.connect(kg) as db:
+        assert not graph_sources.relationships_for_review(db)
+        assert graph_recall.search_graph(["alpha"])[1]
+        graph_sources.withdraw(kg, "cursor", "s2")
+        assert graph_sources.relationships_for_review(db, ("cursor", "s2")) == [
+            {"source": "user", "relation": "works-on", "target": "alpha"}
+        ]
+        assert not graph_sources.relationships_for_review(db, ("cursor", "other"))
+        assert db.execute("SELECT COUNT(*) FROM relationships").fetchone() == (1,)
+        assert not graph_recall.search_graph(["alpha"])[1]
+        _stop(kg, tmp_path, "s3", agent="cursor")
+        assert not graph_sources.relationships_for_review(db)
+        assert graph_recall.search_graph(["alpha"])[1]
+
+
+@pytest.mark.parametrize("kind", ["old", "manual", "import", "merged"])
+def test_manual_relationship_support_is_permanent(endpoints, tmp_path, kind):
+    kg = endpoints
+    if kind == "old":
+        with sqlite3.connect(kg) as db:
+            db.execute("INSERT INTO relationships(source_id,target_id,relation,created) VALUES(1,2,'works-on','t')")
+    _stop(kg, tmp_path, "s1", agent="claude")
+    if kind == "manual":
+        knowledge_graph.relate_cmd("user", "works-on", "alpha")
+    if kind == "import":
+        knowledge_graph.write_graph(kg, [], [{"source": "user", "target": "alpha", "relation": "works-on"}])
+    if kind == "merged":
+        knowledge_graph.entity_cmd("before-alpha", "project", "")
+        knowledge_graph.relate_cmd("user", "works-on", "before-alpha")
+        knowledge_graph.merge_cmd("before-alpha", "alpha")
+    graph_sources.withdraw(kg, "claude", "s1")
+    with sqlite3.connect(kg) as db:
+        assert not graph_sources.relationships_for_review(db)
+        assert db.execute("SELECT COUNT(*) FROM relationships").fetchone() == (1,)
 
 
 def test_unidentified_client_is_not_credited_to_claude(kg, tmp_path):

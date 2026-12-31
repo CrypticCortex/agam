@@ -23,7 +23,7 @@ from pathlib import Path
 
 try:
     from agam import activity, conversations, cursor_activity, recall_receipts, repo_identity
-    from agam.continuity import context_for
+    from agam.continuity import HOOK_HISTORY_BYTES, context_for
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import activity
@@ -31,7 +31,7 @@ except ImportError:
     import cursor_activity
     import recall_receipts
     import repo_identity
-    from continuity import context_for
+    from continuity import HOOK_HISTORY_BYTES, context_for
 
 try:
     # From the same place as conversations. `agam history wire` reports it when it is missing.
@@ -75,7 +75,13 @@ def _edit(payload, *, event, agent, root, session, cwd):
     try:
         note = activity.overlap_for(root, agent=agent, session_id=session, cwd=cwd, paths=paths)
     except (OSError, ValueError, TypeError, sqlite3.Error):
-        return {}
+        note = ""
+    try:
+        module = "agam.code_evidence" if conversations.__package__ else "code_evidence"
+        hint = importlib.import_module(module).before_edit(root, agent=agent, session=session, cwd=cwd, paths=paths)
+        note = "\n".join(part for part in (note, hint) if part)
+    except (ImportError, OSError, ValueError, TypeError, sqlite3.Error):
+        pass  # An unavailable code reference must not suppress an overlap warning.
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}} if note else {}
 
 
@@ -180,7 +186,7 @@ def handle(payload, *, agent, root):
         receipt = "start" if event == start else payload.get(turn_key, "")
         packet = "" if agent == "cursor" and event == prompt_event else context_for(
             root, agent=agent, session_id=session, cwd=place, prompt=payload.get("prompt", ""),
-            limit_bytes=6144, turn_id=receipt,
+            limit_bytes=HOOK_HISTORY_BYTES, turn_id=receipt,
         )
         live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""), fresh=event == start)
         packet = "\n".join(part for part in (packet, live) if part)

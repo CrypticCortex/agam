@@ -588,6 +588,15 @@ def test_graph_recall_state_is_namespaced_by_version_and_scope(kg_env, tmp_path)
     )
 
 
+def test_long_store_versions_do_not_collide_or_disable_seen_state(kg_env, monkeypatch):
+    env, _, _ = kg_env
+    _, store = _select_guidance_store_for_module(env, monkeypatch)
+    for suffix in ("a", "b"):
+        graph_recall._select_store("v" * 127 + suffix, store)
+        assert graph_recall.get_header_and_mark("s" * 64)
+        assert not graph_recall.get_header_and_mark("s" * 64)
+
+
 def test_graph_recall_keeps_codex_boot_context_disabled(kg_env, tmp_path):
     env, _, _ = kg_env
     marker = tmp_path / "boot-ran"
@@ -800,7 +809,7 @@ def test_graph_recall_rejects_symlink_swap_after_store_selection(
             "post-selection-private-marker appeared in this synthetic prompt",
             "s-post-selection-symlink",
         )
-        == ""
+        is None
     )
 
 
@@ -979,7 +988,7 @@ def test_graph_recall_ignores_symlinked_lesson_cache_content(
         "s-cache-symlink",
     )
 
-    assert marker not in result
+    assert result is None
     assert other_scope_cache.read_text() == payload
     assert cache.is_symlink()
 
@@ -1011,7 +1020,7 @@ def test_graph_recall_does_not_overwrite_symlinked_lesson_cache_target(
         "s-cache-target",
     )
 
-    assert "allowed-cache-lesson" in result
+    assert "allowed-cache-lesson" in result.text
     assert target.read_text() == sentinel
     assert cache.is_symlink()
 
@@ -1081,7 +1090,8 @@ def test_graph_recall_does_not_append_through_symlinked_lesson_seen_file(
         "s-seen-link",
     )
 
-    assert "allowed-seen-lesson" in result
+    assert "allowed-seen-lesson" in result.text
+    graph_recall._record_delivery(result.items, "s-seen-link")
     assert target.read_text() == sentinel
     assert seen_file.is_symlink()
 
@@ -1161,10 +1171,10 @@ def _run_claude_recall(monkeypatch, capsys, tmp_path, message, *, boot, entities
     monkeypatch.setattr(graph_recall, "match_entities_3stage", lambda message, names: sorted(names))
     monkeypatch.setattr(graph_recall, "get_session_seen", lambda: set())
     monkeypatch.setattr(graph_recall, "check_lesson_triggers_in_message", lambda *args: "")
-    monkeypatch.setattr(graph_recall, "search_graph", lambda selected: (list(entities), [], [], []))
+    monkeypatch.setattr(graph_recall, "search_graph", lambda selected, **kwargs: (list(entities), [], [], []))
     monkeypatch.setattr(graph_recall, "get_header_and_mark", lambda session_id: False)
     monkeypatch.setattr(graph_recall, "get_sycophancy_correction", lambda session_id="": correction)
-    monkeypatch.setattr(graph_recall, "mark_session_seen", lambda names: None)
+    monkeypatch.setattr(graph_recall, "mark_session_seen", lambda names, **kwargs: None)
     graph_recall._main_claude(message, "boot-session")
     return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
 

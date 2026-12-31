@@ -29,6 +29,20 @@ _TABLES = (
         withdrawn_at TEXT,
         UNIQUE(entity_id, agent, session_id))""",
     "CREATE INDEX IF NOT EXISTS idx_fact_sources_session ON fact_sources(agent, session_id)",
+    """CREATE TABLE IF NOT EXISTS relationship_sources (
+        relationship_id INTEGER NOT NULL REFERENCES relationships(id) ON DELETE CASCADE,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        withdrawn_at TEXT,
+        PRIMARY KEY(relationship_id, agent, session_id))""",
+    "CREATE INDEX IF NOT EXISTS idx_relationship_sources_session ON relationship_sources(agent, session_id)",
+    """CREATE TABLE IF NOT EXISTS withdrawal_effects (
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+        effect TEXT NOT NULL CHECK(effect IN ('closed', 'restored', 'retained')),
+        PRIMARY KEY(agent, session_id, entity_id))""",
     """CREATE TABLE IF NOT EXISTS fact_wordings (
         seq INTEGER PRIMARY KEY,
         entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
@@ -162,6 +176,69 @@ def record_untracked(db, names):
     )
 
 
+def observe_relationship(db, name, relation, target_id, source):
+    """Capture one observation in the same transaction as its target entity."""
+    origin = db.execute("SELECT id FROM entities WHERE name=?", (name,)).fetchone()
+    if not origin:
+        return
+    stamp = _now()
+    edge = (origin[0], target_id, relation)
+    inserted = db.execute(
+        """INSERT INTO relationships(source_id,target_id,relation,weight,created)
+           VALUES(?,?,?,0.7,?) ON CONFLICT(source_id,target_id,relation) DO NOTHING""",
+        (*edge, stamp),
+    )
+    add = """INSERT OR IGNORE INTO relationship_sources(relationship_id,agent,session_id,recorded_at)
+             VALUES(?,?,?,?)"""
+    if inserted.rowcount:
+        edge_id = inserted.lastrowid
+    else:
+        edge_id, = db.execute(
+            "SELECT id FROM relationships WHERE source_id=? AND target_id=? AND relation=?", edge
+        ).fetchone()
+        if not db.execute("SELECT 1 FROM relationship_sources WHERE relationship_id=?", (edge_id,)).fetchone():
+            db.execute(add, (edge_id, PRE_TRACKING, "", stamp))
+    db.execute(add, (edge_id, *(source or (PRE_TRACKING, "")), stamp))
+
+
+def record_manual_relationships(db, edges):
+    """An operator can confirm an existing observed edge by importing or relating it."""
+    if not has_table(db, "relationship_sources") or not db.execute(
+        "SELECT 1 FROM relationship_sources LIMIT 1"
+    ).fetchone():
+        return  # Bulk loads into a fresh or pre-tracking graph have no observations to confirm.
+    stamp = _now()
+    db.executemany(
+        """INSERT OR IGNORE INTO relationship_sources(relationship_id,agent,session_id,recorded_at)
+           SELECT r.id,?,'',? FROM relationships r
+           JOIN entities s ON s.id=r.source_id JOIN entities t ON t.id=r.target_id
+           WHERE s.name=? AND t.name=? AND r.relation=?
+           AND EXISTS (SELECT 1 FROM relationship_sources WHERE relationship_id=r.id)""",
+        ((PRE_TRACKING, stamp, *edge) for edge in edges),
+    )
+
+
+def relationships_for_review(db, source=None):
+    """Operator-only candidates whose endpoints still exist but all edge support is gone."""
+    if not has_table(db, "relationship_sources") or not has_table(db, "relationships"):
+        return []
+    where = "AND f.agent=? AND f.session_id=?" if source else ""
+    return [
+        {"source": name, "relation": relation, "target": target}
+        for name, relation, target in db.execute(
+            f"""SELECT DISTINCT s.name,r.relation,t.name FROM relationship_sources f
+                JOIN relationships r ON r.id=f.relationship_id
+                JOIN entities s ON s.id=r.source_id JOIN entities t ON t.id=r.target_id
+                WHERE f.withdrawn_at IS NOT NULL {where}
+                AND NOT EXISTS (SELECT 1 FROM relationship_sources live
+                                WHERE live.relationship_id=r.id AND live.withdrawn_at IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM properties p WHERE p.entity_id IN (s.id,t.id)
+                                AND p.key='status' AND p.value='obsolete')
+                ORDER BY s.name,r.relation,t.name""", source or (),
+        )
+    ]
+
+
 def _reopen(db, entity_id):
     """Match the exact automatic closure. Operator commands change the timestamp."""
     closed = db.execute(
@@ -200,6 +277,34 @@ def merge_sources(db, source_id, target_id):
         "UPDATE OR IGNORE fact_sources SET entity_id=? WHERE entity_id=?",
         (target_id, source_id),
     )
+    db.execute(
+        "UPDATE OR IGNORE withdrawal_effects SET entity_id=? WHERE entity_id=?",
+        (target_id, source_id),
+    )
+    # Merge moves the non-conflicting edges in place. The ones left on the old
+    # entity will be cascade-deleted, so move their support to the surviving edge.
+    duplicates = db.execute(
+        """SELECT old.id,kept.id FROM relationships old JOIN relationships kept
+           ON kept.relation=old.relation
+           AND kept.source_id=CASE old.source_id WHEN ? THEN ? ELSE old.source_id END
+           AND kept.target_id=CASE old.target_id WHEN ? THEN ? ELSE old.target_id END
+           WHERE old.source_id=? OR old.target_id=?""",
+        (source_id, target_id, source_id, target_id, source_id, source_id),
+    ).fetchall()
+    for old, kept in duplicates:
+        tracked = db.execute(
+            "SELECT COUNT(DISTINCT relationship_id) FROM relationship_sources WHERE relationship_id IN (?,?)",
+            (old, kept),
+        ).fetchone()[0]
+        if tracked == 1:
+            db.execute(
+                """INSERT OR IGNORE INTO relationship_sources(relationship_id,agent,session_id,recorded_at)
+                   VALUES(?,?,'',?)""", (kept, PRE_TRACKING, _now()),
+            )
+        db.execute(
+            "UPDATE OR IGNORE relationship_sources SET relationship_id=? WHERE relationship_id=?",
+            (kept, old),
+        )
 
 
 def claim_markdown(path, source, entries):
@@ -266,6 +371,7 @@ def _restore_wording(db, entity_id, source, stamp):
                    ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated""",
                 (entity_id, key, value, stamp),
             )
+    return description != old[3]
 
 
 def withdraw(path, agent, session_id):
@@ -286,12 +392,17 @@ def withdraw(path, agent, session_id):
         db.execute(
             """UPDATE fact_sources SET withdrawn_at=?
                WHERE agent=? AND session_id=? AND withdrawn_at IS NULL""", (stamp, *source))
+        db.execute(
+            """UPDATE relationship_sources SET withdrawn_at=?
+               WHERE agent=? AND session_id=? AND withdrawn_at IS NULL""", (stamp, *source))
+        effects = {entity_id: "retained" for entity_id, _ in affected}
         closed = []
         for entity_id, name in affected:
             if db.execute(
                 "SELECT 1 FROM fact_sources WHERE entity_id=? AND withdrawn_at IS NULL", (entity_id,)
             ).fetchone():
-                _restore_wording(db, entity_id, source, stamp)
+                if _restore_wording(db, entity_id, source, stamp):
+                    effects[entity_id] = "restored"
                 continue
             if db.execute(
                 "SELECT 1 FROM properties WHERE entity_id=? AND key='status' AND value='obsolete'",
@@ -306,6 +417,11 @@ def withdraw(path, agent, session_id):
                  zip(_STATUS_KEYS, ("obsolete", stamp, WITHDRAWN_REASON))],
             )
             closed.append(name)
+            effects[entity_id] = "closed"
+        db.executemany(
+            "INSERT INTO withdrawal_effects(agent,session_id,entity_id,effect) VALUES(?,?,?,?)",
+            ((*source, entity_id, effect) for entity_id, effect in effects.items()),
+        )
         markdown = [{"file": file, "title": title} for file, title in db.execute(
             """SELECT file,title FROM markdown_sources WHERE agent=? AND session_id=?
                ORDER BY file,title""", source)]

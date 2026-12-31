@@ -11,8 +11,8 @@ import sys
 import pytest
 
 from agam import cli
-from agam.tools import graph_receipts
-from tests.test_graph_recall import _run_hook, scoped_graph_env  # noqa: F401
+from agam.tools import graph_receipts, graph_sources
+from tests.test_graph_recall import _insert_lesson_trigger, _run_hook, scoped_graph_env  # noqa: F401
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -80,6 +80,7 @@ def test_a_locked_receipt_file_does_not_hold_up_recall(claude):
     with sqlite3.connect(directory / graph_receipts.FILENAME) as lock:
         lock.execute("BEGIN EXCLUSIVE")
         assert "beta-tool" in run("graph_recall.py", prompt="use beta-tool")
+        assert not run("graph_recall.py", prompt="use beta-tool")
     assert [row[2] for row in _rows(directory)] == ["alpha-tool"]
 
 
@@ -103,13 +104,14 @@ def test_stop_marks_exact_names_on_every_turn(claude, tmp_path):
     assert [bool(row[3]) for row in _rows(directory)] == [False, True]
 
 
-def test_codex_counts_only_lines_inside_the_budget(kg_env, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("length", [200, 240, 300, 600])
+def test_codex_counts_only_lines_inside_the_budget(kg_env, tmp_path, monkeypatch, capsys, length):
     env, kg, _ = kg_env
     scopes = pathlib.Path(env["AGAM_KNOWLEDGE_SCOPE_ROOT"])
     names = [f"wide-{word}" for word in ("one", "two", "three", "four")]
     for scope, prefix in ((env["AGAM_TEST_GUIDANCE_ID"], "a"), (env["AGAM_TEST_SOLUTIONS_ID"], "b")):
         (store,) = (scopes / scope).glob("*/graph.db")
-        _add(store, *((f"{prefix}-{n}", f"[VAULT:{scope}] " + "x" * 600) for n in names))
+        _add(store, *((f"{prefix}-{n}", f"[VAULT:{scope}] " + "x" * length) for n in names))
     prompt = "compare " + " ".join(f"{p}-{n}" for p in "ab" for n in names)
     result = _run_hook(env, {"session_id": "s1", "prompt": prompt}, cwd=str(tmp_path))
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -124,6 +126,82 @@ def test_codex_counts_only_lines_inside_the_budget(kg_env, tmp_path, monkeypatch
     assert lines["claude"].split() == ["claude", "0", "0", "0"]
     assert lines["codex"].split()[1:3] == ["1", str(len(survived))]
     assert lines["codex"].endswith("not measured") and lines["cursor"].endswith("not measured")
+
+    for name in sorted({f"{p}-{n}" for p in "ab" for n in names} - survived):
+        request = {"session_id": "s1", "prompt": f"use {name}"}
+        assert name + " [tool]" in _run_hook(env, request, tmp_path).stdout
+        assert not _run_hook(env, request, tmp_path).stdout
+
+
+def test_same_name_in_two_stores_only_suppresses_the_delivered_version(kg_env, tmp_path):
+    env, guidance, _ = kg_env
+    scopes = pathlib.Path(env["AGAM_KNOWLEDGE_SCOPE_ROOT"])
+    (solutions,) = (scopes / env["AGAM_TEST_SOLUTIONS_ID"]).glob("*/graph.db")
+    _add(guidance, ("alpha-tool", "[GENERAL] guidance"))
+    _add(solutions, ("alpha-tool", "[GENERAL] solutions"))
+    query = {"session_id": "s1", "prompt": "use alpha-tool"}
+    first = _run_hook(env, query, tmp_path).stdout
+    assert "guidance" in first and "solutions" not in first
+    narrowed = {**env, "AGAM_KNOWLEDGE_SCOPES": env["AGAM_TEST_GUIDANCE_ID"]}
+    assert not _run_hook(narrowed, query, tmp_path).stdout
+    assert "solutions" in _run_hook(env, query, tmp_path).stdout
+    assert not _run_hook(env, query, tmp_path).stdout
+
+
+def test_omitted_trigger_can_still_warn_on_the_next_prompt(kg_env, tmp_path):
+    env, guidance, _ = kg_env
+    names = ["alpha-tool", "beta-tool", "gamma-tool", "delta-tool"]
+    _add(guidance, *((name, "[GENERAL] " + "x" * 600) for name in names))
+    _insert_lesson_trigger(guidance, name="certificate", pattern="pip install",
+                           description="[GENERAL] " + "x" * 150)
+    query = {"session_id": "s1", "prompt": "compare " + " ".join(names) + " pip install"}
+    first = _run_hook(env, query, tmp_path).stdout
+    assert "omitted" in first and "LESSON ACTIVATION" not in first
+    query["prompt"] = "pip install"
+    assert "LESSON ACTIVATION" in _run_hook(env, query, tmp_path).stdout
+    assert not _run_hook(env, query, tmp_path).stdout
+
+
+def test_retraction_restores_a_previously_seen_wording_in_the_same_session(claude):
+    directory, run = claude
+    graph = directory / "graph.db"
+    assert "First." in run("graph_recall.py", prompt="use alpha-tool")
+    with sqlite3.connect(graph) as db:
+        db.execute("UPDATE entities SET description='Revised.' WHERE id=1")
+        graph_sources.record_source(db, 1, ("claude", "new"), existed=True,
+                                    previous="First.", description="Revised.")
+    assert "Revised." in run("graph_recall.py", prompt="use alpha-tool")
+    assert not run("graph_recall.py", prompt="use alpha-tool")
+    graph_sources.withdraw(graph, "claude", "new")
+    assert "First." in run("graph_recall.py", prompt="use alpha-tool")
+    assert not run("graph_recall.py", prompt="use alpha-tool")
+    assert "First." in run("graph_recall.py", prompt="what is alpha-tool?")
+
+
+def test_crowded_conflicts_are_kept_together_or_retried(claude):
+    directory, run = claude
+    graph = directory / "graph.db"
+    names = ["alpha-tool", "beta-tool", "gamma-tool"]
+    _add(graph, ("gamma-tool", "Third."))
+    (directory / "entity-names.txt").write_text("\n".join(names))
+    with sqlite3.connect(graph) as db:
+        for index, name in enumerate(names, 1):
+            for agent in ("claude", "cursor"):
+                claim = f"{name} by {agent} " + "🐛" * 200
+                db.execute("UPDATE entities SET description=? WHERE id=?", (claim, index))
+                graph_sources.record_source(db, index, (agent, "s"), existed=False, description=claim)
+    raw = run("graph_recall.py", prompt="compare " + " ".join(names))
+    packet = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+    assert len(packet.encode()) <= 2048 and "omitted" in packet
+    for name in names:
+        delivered = name + " by claude" in packet
+        assert (name + " by cursor" in packet) == delivered
+        follow = run("graph_recall.py", prompt=f"use {name}")
+        if delivered:
+            assert not follow
+        else:
+            assert "Conflicting statements" in follow
+            assert name + " by claude" in follow and name + " by cursor" in follow
 
 
 def test_receipts_report_works_before_any_recall(tmp_path, monkeypatch, capsys):

@@ -319,7 +319,9 @@ agam history wire --agent codex --root ~/.agam-history
 agam history status --agent codex --root ~/.agam-history
 ```
 
-Restart each client and review new Codex hooks in `/hooks`. Rewire after updates.
+Restart each client and review new Codex hooks in `/hooks`. When upgrading, follow the
+[rewire and rebuild steps](docs/memory-coordination.md#upgrade-an-existing-history)
+for the current work index.
 The separate `hooks/agam-continuity/` scripts capture permitted prompts and replies.
 Later sessions receive recent turns as quoted evidence. To include Cursor, add
 it to the relevant policy lists and agent map, then wire it. Cursor prompt events
@@ -361,8 +363,15 @@ Open: Check rollback
 
 Use `Open: none` when there are no questions. For a decision, follow the work
 item with just `Decision: ...`. For a failure, use `Tried: ...` and
-`Failed because: ...`. The latest handoff and decision replace earlier ones
-for that source and key. Different attempts coexist. Other prose stays searchable.
+`Failed because: ...`. Each source and key keeps one current handoff and one
+default decision. Give explicit decisions a separate `--topic` for each independent
+choice. `--based-on EVENT_ID` protects an edit against a newer revision.
+Different attempts coexist. `history resolve` retires one failure by ID.
+
+Use [the coordination guide](docs/memory-coordination.md#review-a-handoff) to
+preview exactly which evidence fits, expand an event, check a decision against
+the tracked file it cites, or review a stale write. After withdrawing a session,
+`agam kg impact --agent claude --session build-1` shows what still needs review.
 
 `agam history retract --agent claude --root ~/.agam-history --session build-1`
 withdraws that session from future recall and blocks recapture of its ID.
@@ -378,16 +387,18 @@ All history commands require `--agent` and `--root`.
 
 ```bash
 agam history metrics --agent codex --root ~/.agam-history
-agam history feedback used --event-id EVENT_ID --session review-2 \
+agam history feedback outdated --event-id EVENT_ID --session review-2 \
+  --reason "The rollback flag changed" --agent codex --root ~/.agam-history
+agam history outcome passed --event-id EVENT_ID --session review-2 \
   --agent codex --root ~/.agam-history
 ```
 
 Replace `EVENT_ID` with a citation from context. A receipt counts a complete
-delivered event once per reader, session and turn. Context previews need both
-`--session` and a stable `--turn` to record receipts. A captured citation marks
-the latest matching receipt used. Explicit ratings accept `used` or `ignored`.
-Unrated events stay separate. Metrics measure delivery and citation within the
-current policy and source. Answer quality needs separate evaluation.
+delivered event once per reader, session and turn. Use a stable `--turn`
+and `--session` for measured CLI calls. `history context --explain` never
+records receipts. `metrics` distinguishes automatic citations, explicit ratings
+and separately reported task results. An agent can cite a wrong claim and
+still finish the task. See [how to read the counts](docs/memory-coordination.md#read-the-counts).
 
 ## Troubleshooting
 

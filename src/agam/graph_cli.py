@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ def _kg_path() -> Path:
 _REPORT_USAGE = """\
 Evidence and reports:
     kg retract --agent <a> --session <id>         Withdraw a session and close facts only it supports
+    kg impact --agent <a> --session <id>          Check published copies and Markdown after withdrawal
     kg receipts                                   Count recalled entities and those replies named
     kg consolidate [--days N] [--limit N]         Report likely duplicates and unrestated facts
 """
@@ -48,9 +50,29 @@ def withdraw_session(agent: str, session_id: str) -> dict:
         kg = _kg_path()
         if not kg.exists():
             return {"status": "missing", "closed": []}
-        return withdraw(kg, agent, session_id)
+        result = withdraw(kg, agent, session_id)
+        if result["status"] == "withdrawn":
+            result["impact"] = _impact(kg, agent, session_id)
+        return result
     except (OSError, sqlite3.Error) as error:
         return {"status": "failed", "closed": [], "reason": str(error)}
+
+
+def _impact(kg: Path, agent: str, session_id: str) -> dict:
+    import sqlite3
+
+    from .impact import report
+
+    try:
+        return report(kg, agent, session_id)
+    except (OSError, ValueError, sqlite3.Error):
+        return {"status": "unavailable"}
+
+
+def _cmd_impact(args: argparse.Namespace) -> int:
+    result = _impact(_kg_path(), args.agent, args.session)
+    print(json.dumps(result, indent=2))
+    return int(result["status"] != "ok")
 
 
 def _cmd_retract(args: argparse.Namespace) -> int:
@@ -72,6 +94,16 @@ def _cmd_retract(args: argparse.Namespace) -> int:
         for entry in result["markdown"]:
             print(f"  {entry['file']}: {entry['title']}")
         print("SUVADU.md may also keep an audit line for each.")
+    impact = result["impact"]
+    if impact["status"] == "ok":
+        print("Publication:", impact["publication"], impact["version"] or "")
+        for item in impact["facts"]:
+            print(f"  {item['name']}: {item['effect']}, published copy {item['publication']}")
+        if impact["relationships_for_review"]:
+            print(f"Relationships to review: {len(impact['relationships_for_review'])}")
+    else:
+        print("Publication impact unknown.")
+    print("Review again with agam kg impact --agent AGENT --session ID.")
     print("Published Codex stores keep these facts until you publish them again.")
     return 0
 
@@ -138,6 +170,10 @@ def _report_parser() -> argparse.ArgumentParser:
     retract.add_argument("--agent", required=True, choices=("claude", "codex", "cursor"))
     retract.add_argument("--session", required=True)
     retract.set_defaults(run=_cmd_retract)
+    impact = commands.add_parser("impact", help="Check a withdrawn session against the active publication.")
+    impact.add_argument("--agent", required=True, choices=("claude", "codex", "cursor"))
+    impact.add_argument("--session", required=True)
+    impact.set_defaults(run=_cmd_impact)
     receipts = commands.add_parser("receipts", help="Count recalled entities.")
     receipts.set_defaults(run=_cmd_receipts)
     consolidate = commands.add_parser("consolidate", help="Report facts to review.")
@@ -157,7 +193,7 @@ def graph_command(args: list[str]) -> int:
         from .tools.knowledge_graph import __doc__ as usage
         print(usage + _REPORT_USAGE)
         return 0
-    if args[0] in ("retract", "receipts", "consolidate"):
+    if args[0] in ("retract", "impact", "receipts", "consolidate"):
         try:
             options = _report_parser().parse_args(args)
         except SystemExit as stop:

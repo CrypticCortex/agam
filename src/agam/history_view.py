@@ -12,6 +12,10 @@ else:
     import work_memory
 
 
+# Only conspicuous numeric ticket references count in otherwise unstructured replies.
+_TICKET = re.compile(r"(?<![\w-])[a-zA-Z][a-zA-Z0-9_.-]{0,60}[-_]\d+(?![\w-])")
+
+
 @contextmanager
 def reader(root, agent, policy):
     if not isinstance(agent, str) or not policy or not policy["agents"].get(agent, {}).get("recall"):
@@ -36,7 +40,7 @@ class HistoryView:
         self.indexed = bool(db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_notes'"
         ).fetchone())
-        self.complete = int(store._meta(db, "index_version")) >= work_memory.INDEX_VERSION
+        self.complete = int(store._meta(db, "index_version")) >= work_memory.RUN_INDEX_VERSION
 
     def cited_sources(self, event_ids):
         """Map citation IDs to the reader's actual sources, without reading bodies."""
@@ -44,7 +48,12 @@ class HistoryView:
         if not ids:
             return {}
         marks = ",".join("?" for _ in ids)
-        rows = self.db.execute(f"SELECT event_id,source_id FROM events WHERE event_id IN ({marks})", ids)
+        current = "LEFT JOIN work_notes n ON n.seq=e.seq" if self.indexed else ""
+        active = "AND (n.seq IS NULL OR n.current=1)" if self.indexed else ""
+        rows = self.db.execute(
+            f"SELECT e.event_id,e.source_id FROM events e {current} WHERE e.event_id IN ({marks}) {active} "
+            "AND e.text<>? AND NOT EXISTS (SELECT 1 FROM events v WHERE v.message_key=e.message_key AND v.seq>e.seq)",
+            [*ids, store.WITHDRAWN])
         return {event: source for event, source in rows if source in self.sources}
 
     def named_work(self, text, *, project):
@@ -65,8 +74,37 @@ class HistoryView:
                 f"WHERE a.source_id=? AND a.successor IN ({marks})", (project, *keys)))
         return next((key for key in keys if key in known), "")
 
+    def _answer_filter(self, project, work):
+        """Reject other tickets before ranking. The query already scopes structured notes."""
+        allowed = {work.casefold()}
+        if self.complete:
+            allowed.update(row[0] for row in self.db.execute(
+                "SELECT a.work FROM work_aliases a JOIN work_notes n ON n.seq=a.seq AND n.current=1 "
+                "WHERE a.source_id=? AND a.successor=?", (project, work.casefold())))
+
+        def compatible(text):
+            return len(text) <= 65536 and all(m[0].casefold() in allowed for m in _TICKET.finditer(text))
+
+        self.db.create_function("compatible_answer", 1, compatible)
+        return "(n.seq IS NOT NULL OR compatible_answer(e.text))"
+
+    def around(self, event_id, radius):
+        """Bound the timeline before querying. Never expand a hidden or copied anchor."""
+        if not event_id or not 1 <= radius <= 10:
+            return []
+        anchors = self.search(event_id=event_id, visible_only=True)
+        if not anchors:
+            return []
+        anchor = anchors[0]
+        same = dict(project=anchor["source_id"], session=(anchor["source_agent"], anchor["session_id"]),
+                    limit=radius)
+        prior = self.search(before=anchor["seq"], **same)
+        later = self.search(after=anchor["seq"], **same)
+        return [*reversed(prior), anchor, *later]
+
     def search(self, *, query="", limit=12, project="", exclude_session="", event_id="", work="", kind="",
-               after=0, line="", observed=False):
+               after=0, line="", observed=False, before=0, session=None, visible_only=False,
+               include_unkeyed=False, match_all=False):
         """Return matching current events.
 
         `after` keeps later events only, `line` keeps notes holding that optional line,
@@ -87,13 +125,20 @@ class HistoryView:
         select, chosen = "e.*", []
         tables = "events e"
         order = "e.seq DESC"
-        if not event_id:
+        if not event_id or visible_only:
             where.append(f"e.turn_id {'' if observed else 'NOT '}GLOB '{work_memory.OBSERVED}*'")
         if self.indexed:
             select += ",n.kind,n.work,n.previous"
             if work or kind:
-                tables = "work_notes n JOIN events e ON n.seq=e.seq AND n.source_id=e.source_id"
-                where.append("n.current=1")
+                if include_unkeyed:
+                    tables += " LEFT JOIN work_notes n ON n.seq=e.seq AND n.source_id=e.source_id"
+                    where.append("(n.seq IS NULL OR n.current=1)")
+                    if work:
+                        where.append(self._answer_filter(project, work))
+                else:
+                    tables = "work_notes n JOIN events e ON n.seq=e.seq AND n.source_id=e.source_id"
+                    where.append("n.current=1")
+                unkeyed = "n.seq IS NULL OR " if include_unkeyed else ""
                 if work and self.complete:
                     # Direct predecessors only, so a cycle of aliases cannot loop.
                     alias = """FROM work_aliases a JOIN work_notes c ON c.seq=a.seq AND c.current=1
@@ -101,11 +146,11 @@ class HistoryView:
                                WHERE a.source_id=n.source_id AND a.work=n.work AND a.successor=?"""
                     select += f",CASE WHEN n.work<>? THEN (SELECT ae.event_id {alias}) END AS via_alias"
                     chosen = [work.casefold()] * 2
-                    where.append(f"(n.work=? OR EXISTS(SELECT 1 {alias}))")
+                    where.append(f"({unkeyed}n.work=? OR EXISTS(SELECT 1 {alias}))")
                     params.extend(chosen)
                     order = "via_alias IS NOT NULL,e.seq DESC"
                 elif work:
-                    where.append("n.work=?")
+                    where.append(f"({unkeyed}n.work=?)")
                     params.append(work.casefold())
                 if kind:
                     where.append("n.kind=?")
@@ -113,11 +158,19 @@ class HistoryView:
             else:
                 tables += " LEFT JOIN work_notes n ON n.seq=e.seq"
                 where.append("(n.seq IS NULL OR n.current=1)")
-                if self.complete and not event_id:
-                    where.append(f"(n.seq IS NOT NULL OR NOT {work_memory.COPIED.format(seq='e.seq')})")
+            if self.complete and (not event_id or visible_only) and (include_unkeyed or not (work or kind)):
+                where.append(f"(n.seq IS NOT NULL OR NOT {work_memory.COPIED.format(seq='e.seq')})")
         if event_id:
             where.append("e.event_id=?")
             params.append(event_id)
+        if session:
+            where.append("e.source_agent=? AND e.session_id=?")
+            params.extend(session)
+            if after:
+                order = "e.seq ASC"
+        if before:
+            where.append("e.seq<?")
+            params.append(before)
         if after:
             where.append("e.seq>?")
             params.append(after)
@@ -131,7 +184,7 @@ class HistoryView:
         if tokens:
             tables += " JOIN events_fts ON e.seq=events_fts.rowid"
             where.append("events_fts MATCH ?")
-            params.append(" OR ".join('"' + token + '"' for token in tokens))
+            params.append((" AND " if match_all else " OR ").join('"' + token + '"' for token in tokens))
             order = "bm25(events_fts),e.seq DESC"
         sql = f"SELECT {select} FROM {tables} WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
         params.append(-1 if limit is None else max(1, min(int(limit), 50)))

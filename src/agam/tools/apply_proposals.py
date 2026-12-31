@@ -5,6 +5,7 @@
 """Mechanical merger for Agam sync proposals. Writes .bak before every edit.
 Refuses on structural mismatch (missing expected section headers)."""
 
+import hashlib
 import json
 import shutil
 import sys
@@ -12,6 +13,7 @@ import os
 import pathlib
 import re
 import sqlite3
+import stat
 import tempfile
 from datetime import date
 
@@ -286,6 +288,28 @@ def _open_graph(path: pathlib.Path):
         return None
 
 
+def _track_markdown(db, source, written, agam_md, thisai_md, memory_dir):
+    """Keep one file digest per source for read-only review after a withdrawal."""
+    db.execute("""CREATE TABLE IF NOT EXISTS markdown_versions(
+        agent TEXT, session_id TEXT, file TEXT, location TEXT, sha256 TEXT,
+        PRIMARY KEY(agent,session_id,file))""")
+    for name in {name for name, _ in written}:
+        path = {"AGAM.md": agam_md, "THISAI.md": thisai_md}.get(name)
+        if path is None:
+            path = memory_dir / pathlib.Path(name).name
+        location = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+        digest = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            pass  # Missing review metadata must not roll back a successful write.
+        db.execute("INSERT OR REPLACE INTO markdown_versions VALUES(?,?,?,?,?)",
+                   (*source, name, location, digest))
+
+
 def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathlib.Path,
                     suvadu_md: pathlib.Path, memory_dir: pathlib.Path,
                     kg_path: pathlib.Path | None = None,
@@ -418,6 +442,8 @@ def apply_proposals(proposals: dict, *, agam_md: pathlib.Path, thisai_md: pathli
 
         _append_suvadu(suvadu_md, suvadu_lines)
         if conn is not None:
+            if source and written:
+                _track_markdown(conn, source, written, agam_md, thisai_md, memory_dir)
             if claimed:
                 release_markdown(conn, source, set(claimed) - written)
             conn.commit()

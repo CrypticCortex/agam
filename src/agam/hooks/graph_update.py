@@ -41,12 +41,12 @@ if (_tools / "agam" / "knowledge_graph.py").is_file():
     _tools = _tools / "agam"
 if __package__:
     from ..tools import graph_receipts
-    from ..tools.graph_sources import is_withdrawn, known_source
+    from ..tools.graph_sources import is_withdrawn, known_source, observe_relationship
     from ..tools.knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 else:
     sys.path.insert(0, str(_tools))
     import graph_receipts
-    from graph_sources import is_withdrawn, known_source
+    from graph_sources import is_withdrawn, known_source, observe_relationship
     from knowledge_graph import normalize_name, now, observe_entity, refresh_cache
 
 DB_PATH = Path(
@@ -79,15 +79,6 @@ def get_db():
     db.execute("PRAGMA busy_timeout=15000")
     db.execute("PRAGMA foreign_keys=ON")
     return db
-
-
-def ensure_relation(db, source, relation, target_id):
-    """Link to the observed entity only when the source already exists."""
-    db.execute(
-        """INSERT OR IGNORE INTO relationships(source_id,target_id,relation,weight,created)
-           SELECT id,?,?,0.7,? FROM entities WHERE name=?""",
-        (target_id, relation, now(), source),
-    )
 
 
 def set_prop(db, entity_id, key, value):
@@ -263,21 +254,21 @@ def main():
         for project in projects:
             entity_id = observe(project, "project")
             set_prop(db, entity_id, "last-worked", today)
-            ensure_relation(db, user_entity, "works-on", entity_id)
+            observe_relationship(db, user_entity, "works-on", entity_id, source)
 
         # Preserve the deterministic project choice for multi-project sessions.
         package_project = max(projects, default=None)
         for package in extract_npm_packages(transcript):
             entity_id = observe(package, "package", f"npm package {package}")
             if package_project:
-                ensure_relation(db, normalize_name(package_project), "uses-package", entity_id)
+                observe_relationship(db, normalize_name(package_project), "uses-package", entity_id, source)
 
         for research in extract_research_activity(transcript):
             entity_id = observe(research["slug"], "research-project", f"Research: {research['topic']}")
             for key in ("date", "framework", "depth"):
                 if research.get(key) and research[key] != "unknown":
                     set_prop(db, entity_id, key, research[key])
-            ensure_relation(db, user_entity, "researched", entity_id)
+            observe_relationship(db, user_entity, "researched", entity_id, source)
 
         if db.total_changes:
             db.commit()

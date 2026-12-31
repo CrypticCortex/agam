@@ -305,3 +305,13 @@ def test_copied_cursor_hook_records_and_delivers_without_the_package(history, re
     assert run("afterFileEdit", "one", file_path=str(repo / "a.py"), edits=[]) == {}
     assert run("beforeSubmitPrompt", "two", prompt="go") == {"continue": True}
     assert paths(repo) == ["a.py"] and entries(repo)[0]["session_id"] == "one"
+
+
+def test_empty_git_marker_above_workspace_cannot_receive_private_traces(history, tmp_path):
+    root, project, _ = history
+    info = tmp_path / ".git" / "info"
+    info.mkdir(parents=True)
+    claude_edit(root, project, "a.py")
+    cursor(root, "sessionStart", project)
+    assert not (info / "exclude").exists()
+    assert not (project / RULE).exists()

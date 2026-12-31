@@ -20,7 +20,7 @@ from .hook_config import read_config, remove_commands
 _MARKER = "agam-continuity/conversation_capture.py"
 # Every module the copied hook imports; the hooks run from one folder.
 _MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "cursor_activity.py", "work_memory.py", "history_view.py",
-            "recall_receipts.py", "failures.py"]
+            "recall_receipts.py", "failures.py", "code_evidence.py"]
 
 
 def _atomic_update(path, data):
