@@ -14,6 +14,8 @@ uses that data differently.
 integration for all three agents. [Vault permissions](#set-up-your-vaults) govern scoped
 knowledge recall. They do not restrict the shared graph used by Claude and Cursor.
 
+[Preview the web UI](#web-ui) to see how Agam connects memories and tracks recent work.
+
 ## Install
 
 Use a regular macOS or Linux account with Bash, [uv](https://docs.astral.sh/uv/)
@@ -183,9 +185,28 @@ Codex wiring after migration.
 
 ## Web UI
 
-`agam init` installs a small web server that starts at login and restarts if it
-stops. It listens on `http://127.0.0.1:24260`, so only your computer can reach it.
-Open it from an operator terminal with the following command.
+In this fictional checkout project, both the Atlas API and the event worker
+use the same rule for webhook retries. Select a memory in **Graph** to see its details.
+
+![Agam graph showing 12 connected memories, including the Atlas API, webhook retries and the event worker](docs/images/web-graph.png)
+
+<details>
+<summary>See the Home dashboard with recent work and optional memory trials</summary>
+
+The dashboard compares runs of the same task with and without memory.
+All project data and trial results in this example are synthetic.
+
+![Agam Home showing paired trials, recently learned lessons and work on the checkout project](docs/images/web-home.png)
+
+</details>
+
+The web UI listens on `http://127.0.0.1:24260`, so only your computer can reach it.
+`agam init` installs a service that starts at login and restarts if it stops.
+It uses launchd on macOS or a systemd user service on Linux.
+
+To try the UI without installing the service, run `uv run python -m agam.web`
+from the checkout and leave that terminal open. Once the server is running,
+open the UI from a separate operator terminal.
 
 ```bash
 uv run agam ui
