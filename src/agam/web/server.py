@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from agam.web import auth, data, service
@@ -97,10 +98,6 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(401, {"error": "ticket_expired"})
             return
-        if name == "session/used":
-            ticket = self.headers.get("X-Agam-Ticket", "")
-            self._json(200, {"used": ticket in self.server.redeemed})
-            return
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
         if not (key and scheme == "Bearer" and auth.check_token(key, token)):
             self._json(401, {"error": "locked"})
@@ -128,15 +125,17 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, *args) -> None:
         super().__init__(*args)
-        self.redeemed: set[str] = set()
+        self._redeemed: dict[str, float] = {}
         self._redeem_lock = threading.Lock()
 
     def redeem(self, ticket: str) -> bool:
         """Accept each ticket once, so a copied one is useless."""
         with self._redeem_lock:
-            if ticket in self.redeemed:
+            now = time.time()
+            self._redeemed = {code: end for code, end in self._redeemed.items() if end >= now}
+            if ticket in self._redeemed:
                 return False
-            self.redeemed.add(ticket)
+            self._redeemed[ticket] = int(ticket.partition(".")[0]) + auth.TICKET_SECONDS
             return True
 
 

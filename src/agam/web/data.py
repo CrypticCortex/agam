@@ -266,7 +266,10 @@ def _read_reviews() -> list[dict[str, object]]:
 
     pointer = paths.sealed_knowledge_dir() / "review-active.json"
     # Without a pointer, discover() finds the run through the active manifest.
-    if not pointer.exists() and not (paths.scopes_dir() / "active.json").exists():
+    if pointer.is_symlink():
+        raise Unavailable("reviews_unreadable")
+    has_pointer = pointer.exists()
+    if not has_pointer and not (paths.scopes_dir() / "active.json").exists():
         return []
     try:
         # discover() checks the run's hashes; the query itself is read-only.
@@ -276,7 +279,15 @@ def _read_reviews() -> list[dict[str, object]]:
                 "FROM agam_classifications c JOIN entities e ON e.id=c.entity_id "
                 "WHERE c.privacy='REVIEW' AND c.kind='REVIEW' ORDER BY c.classified_at"
             ).fetchall()
-    except (OSError, sqlite3.Error, ReviewQueueError):
+    except ReviewQueueError as exc:
+        if not has_pointer and str(exc) in {
+            "active_manifest_unavailable",
+            "review_provenance_unavailable",
+            "sealed_review_run_unavailable",
+        }:
+            return []
+        raise Unavailable("reviews_unreadable") from None
+    except (OSError, sqlite3.Error):
         raise Unavailable("reviews_unreadable") from None
     return [
         {

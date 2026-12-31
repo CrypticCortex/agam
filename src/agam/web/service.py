@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
 
 from agam import linux_watchdog
 
@@ -194,15 +194,6 @@ def can_run(home: Path) -> bool:
     except OSError:
         return False
     return True
-
-
-def ticket_used(ticket: str) -> bool:
-    request = Request(url() + "/api/session/used", headers={"X-Agam-Ticket": ticket})
-    try:
-        with build_opener(ProxyHandler({})).open(request, timeout=2) as reply:
-            return json.load(reply) == {"used": True}
-    except (OSError, ValueError):
-        return False
 
 
 def installed(home: Path) -> bool:

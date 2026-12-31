@@ -52,15 +52,16 @@ def session_token(key: bytes) -> str:
 
 
 def make_ticket(key: bytes, now: float | None = None) -> str:
-    stamp = str(int(time.time() if now is None else now))
+    stamp = f"{int(time.time() if now is None else now)}.{secrets.token_hex(8)}"
     return f"{stamp}.{_sign(key, 'ticket:' + stamp)}"
 
 
 def check_ticket(key: bytes, ticket: str, now: float | None = None) -> bool:
-    stamp, _, signature = ticket.partition(".")
-    if not (stamp.isascii() and stamp.isdigit() and len(stamp) < 12):
+    stamp, _, signature = ticket.rpartition(".")
+    seconds, _, nonce = stamp.partition(".")
+    if not (seconds.isascii() and seconds.isdigit() and len(seconds) < 12 and len(nonce) == 16):
         return False
-    age = (time.time() if now is None else now) - int(stamp)
+    age = (time.time() if now is None else now) - int(seconds)
     expected = _sign(key, "ticket:" + stamp)
     return -5 <= age <= TICKET_SECONDS and hmac.compare_digest(
         signature.encode(), expected.encode()
