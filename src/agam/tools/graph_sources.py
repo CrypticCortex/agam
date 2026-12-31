@@ -9,6 +9,11 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 
+if __package__:
+    from .graph_fts import index_entity
+else:
+    from graph_fts import index_entity
+
 PRE_TRACKING = "pre-tracking"
 WITHDRAWN_REASON = "source-withdrawn"
 # Placeholders the hooks use when a client sends no session ID. Many sessions
@@ -24,6 +29,17 @@ _TABLES = (
         withdrawn_at TEXT,
         UNIQUE(entity_id, agent, session_id))""",
     "CREATE INDEX IF NOT EXISTS idx_fact_sources_session ON fact_sources(agent, session_id)",
+    """CREATE TABLE IF NOT EXISTS fact_wordings (
+        seq INTEGER PRIMARY KEY,
+        entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        description TEXT NOT NULL,
+        severity TEXT,
+        UNIQUE(entity_id, agent, session_id))""",
+    """CREATE TABLE IF NOT EXISTS proposal_closures (
+        entity_id INTEGER PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+        closed_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS withdrawn_sessions (
         agent TEXT NOT NULL,
         session_id TEXT NOT NULL,
@@ -70,7 +86,15 @@ def is_withdrawn(db, source):
     ).fetchone())
 
 
-def record_source(db, entity_id, source, *, existed):
+def _remember(db, entity_id, source, description, severity):
+    # REPLACE allocates a new sequence even for two writes in the same second.
+    db.execute(
+        """INSERT OR REPLACE INTO fact_wordings(entity_id,agent,session_id,description,severity)
+           VALUES(?,?,?,?,?)""", (entity_id, *source, description, severity),
+    )
+
+
+def record_source(db, entity_id, source, *, existed, previous=None, description=None, severity=None):
     """Link a fact to its session in the caller's transaction.
 
     A fact that predates tracking, or that an unidentified writer states, gets a
@@ -89,7 +113,16 @@ def record_source(db, entity_id, source, *, existed):
            VALUES(?,?,?,?)""",
         [(entity_id, *row, stamp) for row in rows],
     )
-    if source and tracked:
+    if description is not None:
+        # Preserve manual/imported text before the first tracked change.
+        if source and previous is not None and db.execute(
+            """SELECT 1 FROM fact_sources WHERE entity_id=? AND agent=?
+               AND NOT EXISTS (SELECT 1 FROM fact_wordings WHERE entity_id=?)""",
+            (entity_id, PRE_TRACKING, entity_id),
+        ).fetchone():
+            _remember(db, entity_id, (PRE_TRACKING, ""), previous, None)
+        _remember(db, entity_id, source or (PRE_TRACKING, ""), description, severity)
+    if source and existed:
         _reopen(db, entity_id)
 
 
@@ -97,27 +130,38 @@ def record_untracked(db, names):
     """Mark a batch of facts whose writer has no session, without reopening any."""
     ensure_tables(db)
     stamp = _now()
+    names = list(names)
     db.executemany(
         """INSERT OR IGNORE INTO fact_sources(entity_id,agent,session_id,recorded_at)
            SELECT id,?,'',? FROM entities WHERE name=?""",
         ((PRE_TRACKING, stamp, name) for name in names),
     )
 
+    # An explicit import supersedes earlier agent wording. Snapshot only
+    # previously tracked facts so bulk imports need no second copy of the graph.
+    db.executemany(
+        """INSERT OR REPLACE INTO fact_wordings(entity_id,agent,session_id,description)
+           SELECT id,?,'',coalesce(description,'') FROM entities e WHERE name=?
+           AND EXISTS (SELECT 1 FROM fact_wordings WHERE entity_id=e.id)""",
+        ((PRE_TRACKING, name) for name in names),
+    )
+
 
 def _reopen(db, entity_id):
-    """Undo only our own closure. A later `agam obsolete` changes the timestamp."""
+    """Match the exact automatic closure. Operator commands change the timestamp."""
     closed = db.execute(
         """SELECT 1 FROM properties status
            JOIN properties closed ON closed.entity_id=status.entity_id
                 AND closed.key='obsoleted-at' AND closed.value=status.updated
-           JOIN properties reason ON reason.entity_id=status.entity_id
-                AND reason.key='obsolete-reason' AND reason.value=?
            WHERE status.entity_id=? AND status.key='status' AND status.value='obsolete'
-             AND EXISTS (SELECT 1 FROM fact_sources f WHERE f.entity_id=status.entity_id
-                         AND f.withdrawn_at=closed.value)""",
-        (WITHDRAWN_REASON, entity_id),
+             AND (EXISTS (SELECT 1 FROM proposal_closures p WHERE p.entity_id=status.entity_id
+                          AND p.closed_at=closed.value)
+                  OR EXISTS (SELECT 1 FROM fact_sources f WHERE f.entity_id=status.entity_id
+                             AND f.withdrawn_at=closed.value))""",
+        (entity_id,),
     ).fetchone()
     if closed:
+        db.execute("DELETE FROM proposal_closures WHERE entity_id=?", (entity_id,))
         db.executemany(
             "DELETE FROM properties WHERE entity_id=? AND key=?",
             [(entity_id, key) for key in _STATUS_KEYS],
@@ -133,6 +177,10 @@ def merge_sources(db, source_id, target_id):
     )}
     if len(tracked) == 1:
         record_source(db, target_id, None, existed=True)
+    db.execute(
+        "UPDATE OR IGNORE fact_wordings SET entity_id=? WHERE entity_id=?",
+        (target_id, source_id),
+    )
     db.execute(
         "UPDATE OR IGNORE fact_sources SET entity_id=? WHERE entity_id=?",
         (target_id, source_id),
@@ -165,6 +213,43 @@ def release_markdown(db, source, entries):
     )
 
 
+def _restore_wording(db, entity_id, source, stamp):
+    """If this session supplied the current text, restore the latest active statement."""
+    latest = db.execute(
+        """SELECT agent,session_id,description FROM fact_wordings w
+           JOIN fact_sources f USING(entity_id,agent,session_id)
+           WHERE entity_id=? AND (f.withdrawn_at IS NULL OR (agent=? AND session_id=?))
+           ORDER BY seq DESC LIMIT 1""", (entity_id, *source),
+    ).fetchone()
+    if not latest or latest[:2] != source:
+        return
+    old = db.execute(
+        "SELECT id,name,type,description FROM entities WHERE id=?", (entity_id,)
+    ).fetchone()
+    if old[3] != latest[2]:
+        return  # Preserve a later edit made outside the tracked writers.
+    remaining = db.execute(
+        """SELECT w.agent,w.description,w.severity FROM fact_wordings w
+           JOIN fact_sources f USING(entity_id,agent,session_id)
+           WHERE w.entity_id=? AND f.withdrawn_at IS NULL ORDER BY w.seq DESC LIMIT 1""",
+        (entity_id,),
+    ).fetchone()
+    # Legacy evidence can establish the name without retaining any wording.
+    agent, description, severity = remaining or (PRE_TRACKING, "", None)
+    if description != old[3]:
+        db.execute("UPDATE entities SET description=?,updated=? WHERE id=?", (description, stamp, entity_id))
+        index_entity(db, (*old[:3], description), old=old)
+    for key, value in (("source-agent", agent if agent != PRE_TRACKING else None), ("severity", severity)):
+        if value is None:
+            db.execute("DELETE FROM properties WHERE entity_id=? AND key=?", (entity_id, key))
+        else:
+            db.execute(
+                """INSERT INTO properties(entity_id,key,value,updated) VALUES(?,?,?,?)
+                   ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated""",
+                (entity_id, key, value, stamp),
+            )
+
+
 def withdraw(path, agent, session_id):
     """Close facts that only this session supports. Safe to repeat."""
     source = known_source(agent, session_id)
@@ -186,10 +271,13 @@ def withdraw(path, agent, session_id):
         closed = []
         for entity_id, name in affected:
             if db.execute(
-                """SELECT 1 FROM fact_sources WHERE entity_id=? AND withdrawn_at IS NULL
-                   UNION ALL SELECT 1 FROM properties
-                   WHERE entity_id=? AND key='status' AND value='obsolete'""",
-                (entity_id, entity_id),
+                "SELECT 1 FROM fact_sources WHERE entity_id=? AND withdrawn_at IS NULL", (entity_id,)
+            ).fetchone():
+                _restore_wording(db, entity_id, source, stamp)
+                continue
+            if db.execute(
+                "SELECT 1 FROM properties WHERE entity_id=? AND key='status' AND value='obsolete'",
+                (entity_id,),
             ).fetchone():
                 continue
             db.executemany(

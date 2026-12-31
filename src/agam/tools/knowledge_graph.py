@@ -48,10 +48,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
+    from .graph_fts import index_entity, sync_fts
     from .graph_sources import merge_sources, record_source, record_untracked
 else:
     # `python -I` does not add this script's directory to the import path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from graph_fts import index_entity, sync_fts
     from graph_sources import merge_sources, record_source, record_untracked
 
 DB_PATH = Path(
@@ -97,14 +99,7 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _search_indexes(db):
-    # Older installations may have only the first FTS index.
-    for table in ("entities_fts", "entities_fts_v2"):
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-            yield table
-
-
-def observe_entity(db, name, kind, description, timestamp, *, source=None):
+def observe_entity(db, name, kind, description, timestamp, *, source=None, severity=None):
     """Record a hook observation without changing an existing entity's type.
 
     ``source`` is the (agent, session) that states the fact, None when unidentified.
@@ -121,51 +116,21 @@ def observe_entity(db, name, kind, description, timestamp, *, source=None):
         entity_id, name, kind, previous = old
         if description is None or description == previous:
             db.execute("UPDATE entities SET updated=? WHERE id=?", (timestamp, entity_id))
-            record_source(db, entity_id, source, existed=True)
-            return entity_id
-        db.execute(
-            "UPDATE entities SET description=?,updated=? WHERE id=?",
-            (description, timestamp, entity_id),
-        )
-    else:
-        description = description or ""
-        entity_id = db.execute(
-            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,?,?,?)",
-            (name, kind, description, timestamp, timestamp),
-        ).lastrowid
-
-    for table in _search_indexes(db):
-        try:
-            if old:
-                db.execute(
-                    f"INSERT INTO {table}({table},rowid,name,type,description) "
-                    "VALUES('delete',?,?,?,?)", tuple(old)
-                )
-            db.execute(
-                f"INSERT INTO {table}(rowid,name,type,description) VALUES(?,?,?,?)",
-                (entity_id, name, kind, description),
-            )
-        except sqlite3.DatabaseError as error:
-            # Older writers populated only the first FTS index. Deleting terms
-            # absent from an external-content index raises SQLITE_CORRUPT_VTAB.
-            if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
-                raise
-            db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
-    record_source(db, entity_id, source, existed=bool(old))
-    return entity_id
-
-
-def sync_fts(db, *, after_id=None):
-    """Append new rows cheaply. Rebuild after changing or removing indexed text."""
-    for table in _search_indexes(db):
-        if after_id is None:
-            db.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
         else:
             db.execute(
-                f"INSERT INTO {table}(rowid,name,type,description) "
-                "SELECT id,name,type,description FROM entities WHERE id > ?",
-                (after_id,),
+                "UPDATE entities SET description=?,updated=? WHERE id=?",
+                (description, timestamp, entity_id),
             )
+            index_entity(db, (entity_id, name, kind, description), old=old)
+    else:
+        entity_id = db.execute(
+            "INSERT INTO entities(name,type,description,created,updated) VALUES(?,?,?,?,?)",
+            (name, kind, description or "", timestamp, timestamp),
+        ).lastrowid
+        index_entity(db, (entity_id, name, kind, description or ""))
+    record_source(db, entity_id, source, existed=bool(old), previous=old[3] if old else None,
+                  description=description, severity=severity)
+    return entity_id
 
 
 def refresh_cache(db, path=None):

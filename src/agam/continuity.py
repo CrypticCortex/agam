@@ -100,7 +100,10 @@ def context_for(root, *, agent, session_id="", cwd="", prompt="", limit_bytes=81
     except (OSError, TypeError, ValueError, sqlite3.Error):
         return ""
     # Preserve recent corrections, even when old notes have stronger keyword scores.
-    records = [*recent[:2], *handoffs, *item_notes, *failures, *relevant, *recent[2:], *answers]
+    # Keep the newest open question and its evidence together, before
+    # longer background turns can use the rest of the byte budget.
+    records = [*recent[:2], *handoffs[:1], *answers, *handoffs[1:],
+               *item_notes, *failures, *relevant, *recent[2:]]
     answer_ids = {record["event_id"] for record in answers}
     packet, seen, included = _HEADER, set(), []
     remaining = budget - len(packet.encode())

@@ -16,12 +16,12 @@ import tempfile
 from datetime import date
 
 if __package__:
-    from .graph_sources import claim_markdown, is_withdrawn, known_source, release_markdown
+    from .graph_sources import claim_markdown, ensure_tables, is_withdrawn, known_source, release_markdown
     from .knowledge_graph import normalize_name, observe_entity
 else:
     # Standalone scripts are installed together in the agent's tools directory.
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-    from graph_sources import claim_markdown, is_withdrawn, known_source, release_markdown
+    from graph_sources import claim_markdown, ensure_tables, is_withdrawn, known_source, release_markdown
     from knowledge_graph import normalize_name, observe_entity
 
 
@@ -184,7 +184,15 @@ def _apply_obsolete(kg_path: pathlib.Path, name: str, reason: str = "", *, conn=
         if not row:
             return False
         eid = row[0]
+        # Never replace an operator's closure with one we could later undo.
+        if conn.execute(
+            "SELECT 1 FROM properties WHERE entity_id=? AND key='status' AND value='obsolete'",
+            (eid,),
+        ).fetchone():
+            return False
         ts = datetime.now(timezone.utc).isoformat()
+        ensure_tables(conn)
+        conn.execute("INSERT OR REPLACE INTO proposal_closures VALUES(?,?)", (eid, ts))
         for key, value in (
             ("status", "obsolete"),
             ("obsoleted-at", ts),
@@ -237,7 +245,7 @@ def _write_lesson_entities(kg_path: pathlib.Path, items: list, etype: str,
                 continue
             severity = (item.get("severity") or "medium").strip()
             try:
-                eid = observe_entity(conn, name, etype, body[:500], today, source=source)
+                eid = observe_entity(conn, name, etype, body[:500], today, source=source, severity=severity)
                 for k, v in (("source-agent", agent), ("severity", severity)):
                     if v and v != "unknown":
                         conn.execute(

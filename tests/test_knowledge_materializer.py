@@ -731,5 +731,5 @@ def test_session_evidence_stays_out_of_published_stores(tmp_path, monkeypatch):
         with sqlite3.connect(store) as db:
             assert not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name IN "
-                "('fact_sources','withdrawn_sessions','markdown_sources')").fetchone()
+                "('fact_sources','withdrawn_sessions','markdown_sources','fact_wordings','proposal_closures')").fetchone()
             assert db.execute("SELECT 1 FROM properties WHERE value='obsolete'").fetchone()

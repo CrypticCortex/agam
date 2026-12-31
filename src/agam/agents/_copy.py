@@ -52,7 +52,7 @@ def copy_tools_tree(dst_dir: Path) -> None:
 
     tools = [
         "agam_context.py", "agam_lint.py", "apply_proposals.py", "graph_receipts.py",
-        "graph_sources.py", "knowledge_graph.py", "pending_queue.py", "session_patterns.py",
+        "graph_fts.py", "graph_sources.py", "knowledge_graph.py", "pending_queue.py", "session_patterns.py",
         "watchdog_monitor.py",
     ]
     copy_files(tools, TOOLS, dst_dir, executable=True)
