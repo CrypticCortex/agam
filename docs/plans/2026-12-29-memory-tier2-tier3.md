@@ -54,6 +54,8 @@ New graph tables, created by every graph writer when absent:
 
 - `fact_sources(entity_id, agent, session_id, recorded_at, withdrawn_at)`, unique on
   (entity, agent, session).
+- Private fact wordings by entity, agent and session, ordered by write sequence.
+- Proposal closure timestamps that distinguish automatic replacements from manual decisions.
 - `withdrawn_sessions(agent, session_id, withdrawn_at)`.
 - `markdown_sources(agent, session_id, file, title, recorded_at)`.
 
@@ -70,9 +72,11 @@ a graph failure exits non-zero.
 - No active source remains: `status=obsolete`, with the reason `source-withdrawn`.
 - A withdrawn session's later batch is refused whole, Markdown included, so a queued
   distillation cannot restore the fact.
-- Another session states the fact again: it reopens only when Agam closed it by
-  withdrawal and `obsoleted-at` still equals that time. Reopening deletes the status
-  rows. A user's own `agam obsolete` is never reversed.
+- A later statement reopens an automatic withdrawal or proposal closure only when
+  both timestamps still match that exact closure. An operator decision stays closed.
+- When active sources remain, restore the newest surviving wording, attribution
+  and search entries. Private recall labels disagreements between agents. Each
+  agent’s latest active statement replaces its own earlier wording.
 
 Retraction prints the affected Markdown titles, and it does not rewrite those files.
 It states that published Codex stores keep a fact until they are published again.

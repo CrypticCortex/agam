@@ -1,7 +1,6 @@
 """Memory regression set: what an agent receives after realistic changes to memory.
 
 Every step goes through a shipped entry point in its own process, without a model.
-A strict xfail marks a known defect: it fails the run once the defect is fixed.
 """
 
 import itertools
@@ -18,11 +17,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 HOOKS = SRC / "agam" / "hooks"
-
-
-def known_defect(reason):
-    """Only a failed assertion counts, so a broken setup step cannot pass as the defect."""
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
 class Memory:
@@ -209,7 +203,6 @@ def test_restated_fact_follows_each_change(memory):
         assert f"uses {other}" not in context
 
 
-@known_defect("a session that returns to an obsoleted fact does not make it current again")
 def test_fact_replaced_by_name_can_become_current_again(memory):
     question = "Should the ledger use postgres or use sqlite?"
     memory.learn("s1", {"Use Postgres": "The ledger is in postgres."})
@@ -222,6 +215,18 @@ def test_fact_replaced_by_name_can_become_current_again(memory):
     if "is in sqlite" in context:
         pytest.fail("the second change was not applied")
     assert "is in postgres" in context
+
+
+@pytest.mark.parametrize("operator_first", [True, False])
+def test_proposals_never_reopen_a_user_closure(memory, operator_first):
+    memory.learn("s1", {"Use Postgres": "Use postgres for the ledger."})
+    if operator_first:
+        memory.agam("obsolete", "use-postgres")
+    memory.learn("s2", {"Use Disk": "Use local disk."}, obsolete=["use-postgres"])
+    if not operator_first:
+        memory.agam("obsolete", "use-postgres")
+    memory.learn("s3", {"Use Postgres": "Use postgres for the ledger."})
+    assert "use-postgres" not in memory.recall("Should I use postgres?")
 
 
 # 3. Failed approach
@@ -254,11 +259,12 @@ def test_question_about_an_unknown_subject_gets_no_fact(stocked):
     assert "after 40 seconds" in stocked.recall("What is the gateway timeout?")
 
 
-@known_defect("one shared everyday word in a fact's name is enough to recall it")
 def test_shared_everyday_word_does_not_recall_an_unrelated_fact(stocked):
     if "lives in redis" not in stocked.recall("What is the parser cache location?"):
         pytest.fail("the fact cannot be recalled at all")
     assert stocked.recall("What is the kafka cluster location?") == ""
+    assert stocked.recall("What is the kafka partition limit?") == ""
+    assert "lives in redis" in stocked.recall("parser-cache-location")
 
 
 # 5. Unrelated prompt
@@ -311,7 +317,6 @@ def test_withdrawn_session_closes_only_its_own_facts(stocked):
     assert "npm package quokkajs" in context
 
 
-@known_defect("a shared fact keeps the wording that only the withdrawn session gave it")
 def test_shared_fact_drops_the_wording_of_a_withdrawn_session(memory):
     question = "Where is the parser cache location?"
     memory.learn("kept", {"Parser Cache Location": "The parser cache lives in redis."})
@@ -321,6 +326,11 @@ def test_shared_fact_drops_the_wording_of_a_withdrawn_session(memory):
     if "parser-cache-location" not in context:
         pytest.fail("the shared fact was closed")
     assert "lives on local disk" not in context
+    assert "lives in redis" in context
+    with sqlite3.connect(memory.kg) as db:
+        for table in ("entities_fts", "entities_fts_v2"):
+            assert not db.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH 'disk'").fetchall()
+            assert db.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH 'redis'").fetchone()
 
 
 # 7. Forked session
@@ -373,14 +383,28 @@ def test_conflicting_facts_are_both_recalled_with_their_source(memory):
     assert "quota is 50" not in context
 
 
-@known_defect("a second session's text replaces the first when both use the same fact name")
 def test_conflict_under_one_fact_name_is_not_settled_silently(memory):
     memory.learn("s1", {"Staging Quota": "The staging quota is 90."})
     memory.learn("s2", {"Staging Quota": "The staging quota is 50."}, agent="codex")
     context = memory.recall("What is the staging quota?")
     if "quota is 50" not in context:
         pytest.fail("the newer fact was not recalled")
-    assert "quota is 90" in context
+    assert "claude: The staging quota is 90" in context
+    assert "codex: The staging quota is 50" in context
+    assert "Conflicting statements" in context
+    memory.agam("kg", "retract", "--agent", "codex", "--session", "s2")
+    context = memory.recall("What is the staging quota?")
+    assert "quota is 90" in context and "quota is 50" not in context
+    assert "Conflicting statements" not in context and "source-agent = claude" in context
+
+
+def test_consecutive_retractions_restore_prior_statements_and_the_manual_original(memory):
+    memory.agam("kg", "entity", "staging-quota", "lesson", "Original manual quota")
+    for session, description in (("s1", "First quota"), ("s2", "Next quota"), ("s3", "Last quota")):
+        memory.learn(session, {"Staging Quota": description})
+    for session, expected in (("s3", "Next quota"), ("s2", "First quota"), ("s1", "Original manual quota")):
+        memory.agam("kg", "retract", "--agent", "claude", "--session", session)
+        assert expected in memory.recall("What is the staging quota?")
 
 
 # 9. Consolidation
@@ -439,7 +463,6 @@ def test_handoff_reaches_another_agent_under_the_new_name(memory):
     assert received("Resume PR-77") == (False, [])
 
 
-@known_defect("possible answers come last in the packet, so turns of ordinary length push them out")
 def test_answer_survives_turns_of_ordinary_length(memory):
     received = _hand_off(memory, detail=" and describe each step of the finished work" * 12)
     memory.alias("PR-41", "PR-42")

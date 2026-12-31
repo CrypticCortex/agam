@@ -746,6 +746,17 @@ def match_entities_3stage(message, entity_names):
         except Exception:
             pass
 
+    # Generic qualifiers and type names are useful in combination, but are
+    # too weak on their own, especially in small graphs without reliable IDF.
+    weak_terms = all_type_names | {
+        "location", "version", "default", "setting", "settings", "value",
+        "limit", "limits", "config", "configuration", "status", "details",
+    }
+
+    def relevant_name(name, terms):
+        matched = set(re.findall(r"[a-zA-Z]{3,}", name.lower())) & terms
+        return len(matched) >= 2 or bool(matched - weak_terms)
+
     # --- Stage 1: Exact match (word intersection + hyphen-normalized) ---
     # Direct match: message words vs entity names
     exact = entity_names & words
@@ -846,26 +857,8 @@ def match_entities_3stage(message, entity_names):
             effective_hits = actual_term_count + type_boost  # boost for ranking only
             if is_multi:
                 ranked.append((ename, effective_hits, True))
-            elif any(len(t) >= 6 for t in terms):
-                # Name-relevance gate for single-term matches:
-                # The matching term must appear in the entity NAME (not just description).
-                # "checks" -> wiki-lint-operation is noise (description-only match).
-                # "fnol" -> voice-fnol-poc is signal (name match).
-                name_parts = set(re.findall(r"[a-zA-Z]{3,}", ename.lower()))
-                if name_parts & terms:
-                    # Entity-type suppression: if the ONLY matching term is a
-                    # type name ANYWHERE in the graph, suppress it.
-                    # Type names are taxonomic vocabulary (product, service, tool,
-                    # pattern, lesson, etc.) -- when users say these words they
-                    # mean the English word, not a specific entity reference.
-                    # "product" -> product-mismatch-pattern is noise even though
-                    # the entity type is "pattern", because "product" is a known
-                    # type name in the graph.
-                    matching_terms = name_parts & terms
-                    if len(matching_terms) == 1 and list(matching_terms)[0] in all_type_names:
-                        pass  # suppress: only match is a graph type name
-                    else:
-                        ranked.append((ename, len(terms), False))
+            elif any(len(t) >= 6 for t in terms) and relevant_name(ename, terms):
+                ranked.append((ename, len(terms), False))
 
         # Secondary relevance: count how many EXACT query words appear in entity name
         # Intentionally no stemming here -- stemming causes type-derived words
@@ -941,16 +934,7 @@ def match_entities_3stage(message, entity_names):
                         ratio = score / best_score if best_score != 0 else 0
                         if ratio < 0.6:
                             continue
-                        # Name relevance gate: at least one query word (4+ chars)
-                        # must appear in the entity name (hyphen-split).
-                        # This prevents description-only matches from polluting results.
-                        name_parts = set(re.findall(r"[a-zA-Z]{3,}", name.lower()))
-                        matching = name_parts & content_words
-                        if matching:
-                            # Type suppression: if the only matching term is a
-                            # graph type name, it's taxonomic not referential
-                            if len(matching) == 1 and list(matching)[0] in all_type_names:
-                                continue
+                        if relevant_name(name, content_words):
                             fts_matches.append(name.lower())
 
             conn.close()
@@ -997,13 +981,8 @@ def match_entities_3stage(message, entity_names):
 
     for name, _, _ in matches:
         if name not in seen_names:
-            # Name-relevance + type suppression (same gates as stages 1.5/2)
-            fname_parts = set(re.findall(r"[a-zA-Z]{3,}", name.lower()))
-            fname_matching = fname_parts & content_words
-            if not fname_matching:
-                continue  # no content word in entity name = pure noise
-            if len(fname_matching) == 1 and list(fname_matching)[0] in all_type_names:
-                continue  # only match is a type name = taxonomic noise
+            if not relevant_name(name, content_words):
+                continue
             seen_names.add(name)
             ordered.append(name)
 
@@ -1024,6 +1003,31 @@ def _current_entity(alias):
         WHERE status.entity_id = {alias}.id
           AND status.key = 'status' AND status.value = 'obsolete'
     )"""
+
+
+def _include_conflicts(conn, results, ids):
+    """Quote each agent's latest distinct statement only in the private graph."""
+    if _is_codex_recall() or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_wordings'"
+    ).fetchone():
+        return
+    for item in results[:4]:
+        claims = conn.execute(
+            """SELECT w.agent, w.description FROM fact_wordings w
+               WHERE w.seq IN (
+                   SELECT max(seq) FROM fact_wordings JOIN fact_sources
+                   USING(entity_id,agent,session_id)
+                   WHERE entity_id=? AND withdrawn_at IS NULL GROUP BY agent
+               ) ORDER BY w.seq DESC""", (ids[item["name"]],),
+        ).fetchall()
+        if not claims or claims[0][0] == "pre-tracking" or claims[0][1] != item["desc"]:
+            continue  # A manual edit takes precedence.
+        variants = {item["desc"]: claims[0][0]}
+        for agent, text in claims[1:]:
+            if agent != "pre-tracking" and text:
+                variants.setdefault(text, agent)
+        if len(variants) > 1:
+            item["conflicts"] = [(agent, text) for text, agent in variants.items()]
 
 
 def search_graph(matched_names):
@@ -1049,6 +1053,7 @@ def search_graph(matched_names):
                 if len(results) == 5:
                     break
 
+        _include_conflicts(conn, results, ids)
         # Hide high-degree sources such as the active user in one-hop results.
         hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
         if hub_env:
@@ -1321,11 +1326,22 @@ def _select_matches(message, names, question):
     return fresh or (matched if question else [])
 
 
+def _statement_lines(item):
+    if not item.get("conflicts"):
+        yield _entity_line(item)
+        return
+    for agent, text in item["conflicts"][:4]:
+        yield _entity_line({**item, "desc": f"{agent}: {text}"})
+
+
 def _render_recall(header, entities, rels, props, connected, lessons, *, first):
     lines = [header]
     if entities:
         lines.append("Matched: " + ", ".join(e["name"] for e in entities[:8]))
-        lines.extend(_entity_line(entity) for entity in entities)
+        for entity in entities:
+            if entity.get("conflicts"):
+                lines.append("Conflicting statements about " + entity["name"] + " (verify before use):")
+            lines.extend(_statement_lines(entity))
     if connected:
         lines.append("Connected (1-hop):")
         lines.extend(_entity_line(item) for item in connected[:4 if first else 2])
@@ -1343,7 +1359,7 @@ def _record_receipts(context, items, session_id):
     """Count the entity lines that survived the budget. Never disturbs recall."""
     try:
         lines = set(context.splitlines())
-        shown = [item["name"] for item in items if _entity_line(item) in lines]
+        shown = [item["name"] for item in items if not lines.isdisjoint(_statement_lines(item))]
         if not shown or not session_id:
             return
         if _is_codex_recall():

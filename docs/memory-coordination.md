@@ -76,6 +76,17 @@ manual entries and imports are never closed. Text in `AGAM.md` and `THISAI.md` i
 for you to review, and is not changed. Published Codex stores keep a fact until you
 publish again. A fork is a separate session, so retract it separately.
 
+The private graph keeps each session’s latest wording from the time this
+version is installed. A change by the same agent replaces its earlier statement
+in recall. If different agents disagree under one name, private graph recall
+quotes their latest accounts separately. Retracting the latest statement restores
+the previous active wording and updates search. Agam cannot recover wording
+overwritten before the upgrade. Session IDs and alternate statements stay out of
+published stores.
+
+An agent can restate a fact that an automated proposal closed. An explicit
+operator decision to retire or supersede the fact still takes precedence.
+
 ## Worktrees and clones
 
 A linked worktree outside the source root uses the history of its main checkout, with
