@@ -800,9 +800,9 @@ def _secure_staging_path(path: Path, *, create_parent: bool) -> Path:
     return parent / path.name
 
 
-def _open_guarded_file(path: Path, *, create: bool) -> int:
+def _open_guarded_file(path: Path, *, create: bool, read_only: bool = False) -> int:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    flags = os.O_RDWR | nofollow
+    flags = (os.O_RDONLY if read_only else os.O_RDWR) | nofollow
     if create:
         flags |= os.O_CREAT | os.O_EXCL
     try:
@@ -810,7 +810,8 @@ def _open_guarded_file(path: Path, *, create: bool) -> int:
         file_stat = os.fstat(descriptor)
         if not stat.S_ISREG(file_stat.st_mode):
             raise OSError
-        os.chmod(path, 0o600, follow_symlinks=False)
+        if not read_only:
+            os.chmod(path, 0o600, follow_symlinks=False)
         return descriptor
     except OSError:
         try:
@@ -1041,32 +1042,33 @@ def _prepare_staging(
         not allow_initialize and existing_tables != reserved_tables
     ):
         raise ClassifierContractError("staging_mismatch")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS agam_classifier_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS agam_classifications (
-            entity_id INTEGER PRIMARY KEY,
-            opaque_id TEXT UNIQUE NOT NULL,
-            vault_id TEXT,
-            privacy TEXT,
-            kind TEXT,
-            confidence REAL,
-            reason_code TEXT,
-            failed INTEGER NOT NULL DEFAULT 0 CHECK(failed IN (0,1)),
-            classified_at TEXT,
-            integrity TEXT
-        );
-        CREATE TABLE IF NOT EXISTS agam_run_integrity (
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            schema_version TEXT NOT NULL,
-            algorithm TEXT NOT NULL,
-            signature TEXT NOT NULL
-        );
-        """
-    )
+    if allow_initialize:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS agam_classifier_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agam_classifications (
+                entity_id INTEGER PRIMARY KEY,
+                opaque_id TEXT UNIQUE NOT NULL,
+                vault_id TEXT,
+                privacy TEXT,
+                kind TEXT,
+                confidence REAL,
+                reason_code TEXT,
+                failed INTEGER NOT NULL DEFAULT 0 CHECK(failed IN (0,1)),
+                classified_at TEXT,
+                integrity TEXT
+            );
+            CREATE TABLE IF NOT EXISTS agam_run_integrity (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                schema_version TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                signature TEXT NOT NULL
+            );
+            """
+        )
     metadata = dict(conn.execute("SELECT key,value FROM agam_classifier_meta"))
     if metadata:
         if (
@@ -1272,9 +1274,11 @@ def classify_graph(
     retry_review_id: str | None = None,
     registry_path: str | Path | None = None,
     event_sink: Callable[[ClassifierProgressEvent], None] | None = None,
+    validate_only: bool = False,
 ) -> ClassificationRunSummary:
     """Classify a graph through a resumable sealed staging copy.
 
+    Validation opens an existing completed run read-only and never invokes the runner.
     The function is intentionally silent: it returns aggregate metadata and
     sends aggregate events only. Raw graph/model content is never logged.
     """
@@ -1300,6 +1304,7 @@ def classify_graph(
             retry_review_id is not None
             and not _is_opaque_id(retry_review_id)
         )
+        or (validate_only and (retry_failed or retry_review_id is not None))
         or (retry_failed and retry_review_id is not None)
         or runner_model != model
     ):
@@ -1341,10 +1346,12 @@ def classify_graph(
             raise ClassifierContractError("source_unavailable")
         _assert_source_identity(source, source_stat)
         staging = _secure_staging_path(
-            staging_input, create_parent=not staging_input.exists()
+            staging_input, create_parent=not validate_only and not staging_input.exists()
         )
         new_staging = not staging.exists()
-        guard_descriptor = _open_guarded_file(staging, create=new_staging)
+        if validate_only and new_staging:
+            raise ClassifierContractError("staging_mismatch")
+        guard_descriptor = _open_guarded_file(staging, create=new_staging, read_only=validate_only)
         if _same_inode(source_stat, os.fstat(guard_descriptor)):
             raise ClassifierContractError("source_staging_conflict")
         _assert_guarded_path(staging, guard_descriptor)
@@ -1363,7 +1370,11 @@ def classify_graph(
         ):
             raise ClassifierContractError("source_changed")
 
-        conn = sqlite3.connect(staging)
+        if validate_only:
+            conn = sqlite3.connect(f"{staging.as_uri()}?mode=ro", uri=True)
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn = sqlite3.connect(staging)
         _assert_guarded_path(staging, guard_descriptor)
         if new_staging:
             source_snapshot_conn.backup(conn)
@@ -1451,6 +1462,8 @@ def classify_graph(
             "LEFT JOIN agam_classifications c ON c.entity_id=e.id "
             "WHERE c.privacy IS NULL ORDER BY e.id"
         ).fetchall()
+        if validate_only and pending:
+            raise ClassifierContractError("classification_incomplete")
         stored_model = conn.execute(
             "SELECT value FROM agam_classifier_meta WHERE key='model'"
         ).fetchone()[0]

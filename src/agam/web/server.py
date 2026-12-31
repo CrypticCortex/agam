@@ -5,6 +5,7 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 import sys
 import threading
@@ -88,12 +89,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api(self, name: str, query: str) -> None:
         if name == "ping":
-            self._json(200, {"app": "agam"})
+            self._json(200, {"app": "agam", "instance": self.server.instance})
             return
         key = auth.load_key()
         if name == "session":
             ticket = self.headers.get("X-Agam-Ticket", "")
-            if key and auth.check_ticket(key, ticket) and self.server.redeem(ticket):
+            if key and self.server.redeem(key, ticket):
                 self._json(200, {"token": auth.session_token(key)})
             else:
                 self._json(401, {"error": "ticket_expired"})
@@ -125,13 +126,17 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, *args) -> None:
         super().__init__(*args)
-        self._redeemed: dict[str, float] = {}
+        # A fresh challenge invalidates *all* previous codes on restart.
+        self.instance = secrets.token_hex(16)
+        self._redeemed: dict[str, int] = {}
         self._redeem_lock = threading.Lock()
 
-    def redeem(self, ticket: str) -> bool:
+    def redeem(self, key: bytes, ticket: str) -> bool:
         """Accept each ticket once, so a copied one is useless."""
         with self._redeem_lock:
             now = time.time()
+            if not auth.check_ticket(key, self.instance, ticket, now):
+                return False
             self._redeemed = {code: end for code, end in self._redeemed.items() if end >= now}
             if ticket in self._redeemed:
                 return False

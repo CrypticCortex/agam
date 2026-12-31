@@ -191,7 +191,7 @@ uv run agam ui
 
 The command opens the local address in your browser. If prompted, paste the
 one-use code from your terminal within two minutes. The browser remembers
-your sign-in. You can bookmark the address. Agam never passes the code in a
+your sign-in for seven days. You can bookmark the address. Agam never passes the code in a
 launch argument or writes it to a temporary file.
 
 - **Home** shows what needs your attention, what Agam learned, and recent work.

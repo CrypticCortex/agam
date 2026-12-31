@@ -91,12 +91,29 @@ def _unit_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("%", "%%")
 
 
+def _managed_plist(home: Path) -> bool:
+    path = plist_path(home)
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        job = plistlib.loads(path.read_bytes())
+        return (
+            job.get("Label") == LABEL
+            and job["ProgramArguments"][1:] == ["-P", "-m", "agam.web"]
+            and job["EnvironmentVariables"]["PYTHONPATH"] == str(home / ".agam" / "ui" / "lib")
+        )
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, plistlib.InvalidFileException):
+        return False
+
+
 def install(home: Path, platform: str) -> Path | None:
     """Write service files. This never contacts launchd or systemd."""
     if platform not in {"mac", "linux"}:
         return None
     if platform == "linux":
         linux_watchdog._check_destination(unit_path(home))
+    elif os.path.lexists(plist_path(home)) and not _managed_plist(home):
+        raise OSError("refusing to replace an unmanaged launch agent")
     library = _copy_package(home)
     # The base interpreter outlives the virtual environment that runs init.
     command = [getattr(sys, "_base_executable", None) or sys.executable]
@@ -122,21 +139,27 @@ def install(home: Path, platform: str) -> Path | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     logs = home / ".agam" / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(
-        plistlib.dumps(
-            {
-                "Label": LABEL,
-                "ProgramArguments": command,
-                "EnvironmentVariables": environment,
-                "RunAtLoad": True,
-                "KeepAlive": True,
-                "ThrottleInterval": 30,
-                "ProcessType": "Background",
-                "StandardOutPath": "/dev/null",
-                "StandardErrorPath": str(logs / "ui.stderr.log"),
-            }
-        )
-    )
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            plistlib.dump(
+                {
+                    "Label": LABEL,
+                    "ProgramArguments": command,
+                    "EnvironmentVariables": environment,
+                    "RunAtLoad": True,
+                    "KeepAlive": True,
+                    "ThrottleInterval": 30,
+                    "ProcessType": "Background",
+                    "StandardOutPath": "/dev/null",
+                    "StandardErrorPath": str(logs / "ui.stderr.log"),
+                },
+                stream,
+            )
+            stream.flush()
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
     return path
 
 
@@ -175,12 +198,22 @@ def enable(home: Path) -> None:
     raise OSError(f"the service started but {url()} does not answer")
 
 
-def responding() -> bool:
+def instance_id() -> str | None:
+    """The public challenge changes whenever the user service restarts."""
     try:
         with build_opener(ProxyHandler({})).open(url() + "/api/ping", timeout=2) as reply:
-            return json.load(reply) == {"app": "agam"}
+            info = json.load(reply)
+        if isinstance(info, dict) and info.get("app") == "agam":
+            value = info.get("instance")
+            if isinstance(value, str) and len(value) == 32 and value.isascii() and value.isalnum():
+                return value
     except (OSError, URLError, ValueError):
-        return False
+        pass
+    return None
+
+
+def responding() -> bool:
+    return instance_id() is not None
 
 
 def can_run(home: Path) -> bool:
@@ -197,12 +230,12 @@ def can_run(home: Path) -> bool:
 
 
 def installed(home: Path) -> bool:
-    return plist_path(home).exists() or linux_watchdog._managed(unit_path(home))
+    return _managed_plist(home) or linux_watchdog._managed(unit_path(home))
 
 
 def uninstall(home: Path) -> None:
     plist = plist_path(home)
-    if plist.exists():
+    if _managed_plist(home):
         if sys.platform == "darwin" and is_login_home(home):
             _launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
         plist.unlink()

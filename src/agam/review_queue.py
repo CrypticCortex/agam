@@ -244,6 +244,7 @@ class ReviewQueue:
             self.source,
             self.staging,
             _ValidationRunner(),
+            validate_only=True,
             model="haiku",
             registry_path=self.registry_path,
         )

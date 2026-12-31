@@ -1,5 +1,6 @@
 """The local web UI: access rules, read-only data, and the user service."""
 
+from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 import os
@@ -51,6 +52,12 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(home):
+    with running_client() as request:
+        yield request
+
+
+@contextmanager
+def running_client():
     running = server.Server(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=running.serve_forever, args=(0.02,), daemon=True).start()
     port = running.server_address[1]
@@ -71,9 +78,12 @@ def client(home):
         return reply, body
 
     request.port = port
-    yield request
-    running.shutdown()
-    running.server_close()
+    request.instance = running.instance
+    try:
+        yield request
+    finally:
+        running.shutdown()
+        running.server_close()
 
 
 @pytest.mark.parametrize("name", sorted(data.READERS))
@@ -115,11 +125,11 @@ def test_static_files_cannot_escape_their_folder(client, path):
 
 def test_ticket_is_short_lived_and_signed(client):
     key = auth.load_key(create=True)
-    ticket = auth.make_ticket(key)
+    ticket = auth.make_ticket(key, client.instance)
     reply, body = client("/api/session", key=False, X_Agam_Ticket=ticket)
     assert reply.status == 200
     assert auth.check_token(key, json.loads(body)["token"])
-    old = auth.make_ticket(key, time.time() - auth.TICKET_SECONDS - 5)
+    old = auth.make_ticket(key, client.instance, time.time() - auth.TICKET_SECONDS - 5)
     for bad in (old, ticket[:-1] + "x", "", "\u00b2.x".encode().decode("latin-1")):
         assert client("/api/session", key=False, X_Agam_Ticket=bad)[0].status == 401
 
@@ -127,10 +137,19 @@ def test_ticket_is_short_lived_and_signed(client):
 def test_simultaneous_sign_ins_have_distinct_codes(client):
     key = auth.load_key(create=True)
     now = time.time()
-    codes = [auth.make_ticket(key, now) for _ in range(2)]
+    codes = [auth.make_ticket(key, client.instance, now) for _ in range(2)]
     for code in codes:
         assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 200
         assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 401
+
+
+def test_expired_browser_session_requires_pairing_again(client, monkeypatch):
+    key = auth.load_key(create=True)
+    old = auth.session_token(key)
+    later = time.time() + auth.SESSION_SECONDS + 1
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert client("/api/home", key=False, Authorization=f"Bearer {old}")[0].status == 401
+    assert client("/api/home")[0].status == 200
 
 
 def test_key_is_private_and_inside_the_guarded_folder(home):
@@ -257,6 +276,21 @@ def test_unmanaged_unit_is_not_replaced(home):
     assert path.read_text() == "[Service]\n"
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_foreign_launchd_job_is_not_changed_or_removed(home, symlink):
+    plist = service.plist_path(home)
+    plist.parent.mkdir(parents=True)
+    if symlink:
+        plist.symlink_to(home / "foreign.plist")
+    original = plistlib.dumps({"Label": "org.example.other"})
+    plist.write_bytes(original)
+    with pytest.raises(OSError):
+        service.install(home, "mac")
+    service.uninstall(home)
+    assert plist.read_bytes() == original
+    assert plist.is_symlink() == symlink
+
+
 def test_staged_home_never_controls_real_services(home, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("touched the host"))
     service.install(home, "mac")
@@ -326,6 +360,21 @@ def test_ui_command_opens_only_the_http_address(client, home, monkeypatch, capsy
     token = json.loads(body)["token"]
     assert client("/api/health", key=False, Authorization=f"Bearer {token}")[0].status == 200
     assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 401
+
+
+def test_ui_code_cannot_be_replayed_after_restart(home, monkeypatch, capsys):
+    import webbrowser
+    from agam import cli
+
+    with running_client() as first:
+        monkeypatch.setenv("AGAM_UI_PORT", str(first.port))
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        monkeypatch.setattr(webbrowser, "open", lambda address: True)
+        assert cli.main(["ui"]) == 0
+        code = capsys.readouterr().out.strip().splitlines()[-1]
+        assert first("/api/session", key=False, X_Agam_Ticket=code)[0].status == 200
+    with running_client() as second:
+        assert second("/api/session", key=False, X_Agam_Ticket=code)[0].status == 401
 
 
 def test_ui_command_never_stages_credentials_or_signs_in_from_a_pipe(client, home, monkeypatch, capsys):

@@ -229,7 +229,7 @@ async function vaultsPage() {
     data.reviews_readable ? null : section("Reviews", h("p", { class: "bad" }, "Agam cannot read the review file. Run this to find the cause:"), command("uv run agam doctor")),
     data.reviews.length ? section(`${count(data.reviews.length, "memory", "memories")} ${data.reviews.length === 1 ? "needs" : "need"} a vault`,
       h("p", { class: "soft" }, "Choose a vault for each one in the terminal, under Reviews:"), command("uv run agam tui"), h("br"),
-      rows(data.reviews.map((item) => [line(h("h3", {}, item.name), item.failed ? "Sorting failed" : item.reason), item.description ? h("p", { class: "clip" }, item.description) : null]))) : null,
+      rows(data.reviews.map((item) => line(h("code", {}, item.id), item.failed ? "Sorting failed" : item.reason)))) : null,
   ];
 }
 
