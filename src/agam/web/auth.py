@@ -18,6 +18,7 @@ import time
 from agam import paths
 
 TICKET_SECONDS = 120
+SESSION_SECONDS = 7 * 24 * 60 * 60
 
 
 def key_path() -> Path:
@@ -48,25 +49,31 @@ def _sign(key: bytes, message: str) -> str:
 
 
 def session_token(key: bytes) -> str:
-    return _sign(key, "session")
+    stamp = str(int(time.time()))
+    return f"{stamp}.{_sign(key, 'session:' + stamp)}"
 
 
-def make_ticket(key: bytes, now: float | None = None) -> str:
+def make_ticket(key: bytes, instance: str, now: float | None = None) -> str:
     stamp = f"{int(time.time() if now is None else now)}.{secrets.token_hex(8)}"
-    return f"{stamp}.{_sign(key, 'ticket:' + stamp)}"
+    return f"{stamp}.{_sign(key, 'ticket:' + instance + ':' + stamp)}"
 
 
-def check_ticket(key: bytes, ticket: str, now: float | None = None) -> bool:
+def check_ticket(key: bytes, instance: str, ticket: str, now: float | None = None) -> bool:
     stamp, _, signature = ticket.rpartition(".")
     seconds, _, nonce = stamp.partition(".")
     if not (seconds.isascii() and seconds.isdigit() and len(seconds) < 12 and len(nonce) == 16):
         return False
     age = (time.time() if now is None else now) - int(seconds)
-    expected = _sign(key, "ticket:" + stamp)
+    expected = _sign(key, "ticket:" + instance + ":" + stamp)
     return -5 <= age <= TICKET_SECONDS and hmac.compare_digest(
         signature.encode(), expected.encode()
     )
 
 
 def check_token(key: bytes, token: str) -> bool:
-    return hmac.compare_digest(token.encode(), session_token(key).encode())
+    stamp, _, signature = token.partition(".")
+    if not (stamp.isascii() and stamp.isdigit() and len(stamp) < 12):
+        return False
+    age = time.time() - int(stamp)
+    expected = _sign(key, "session:" + stamp)
+    return -5 <= age <= SESSION_SECONDS and hmac.compare_digest(signature.encode(), expected.encode())

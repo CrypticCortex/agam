@@ -239,7 +239,7 @@ def test_review_validation_never_consumes_an_incomplete_classifier_run(tmp_path)
     assert before == after == 1
 
 
-def test_review_queue_discovers_active_run_and_persists_updated_pointer(tmp_path):
+def test_review_queue_discovers_active_run_and_persists_updated_pointer(tmp_path, monkeypatch):
     from agam.review_queue import ReviewQueue
 
     data_home = tmp_path / ".agam"
@@ -284,6 +284,15 @@ def test_review_queue_discovers_active_run_and_persists_updated_pointer(tmp_path
         )
     )
 
+    # Discovery from the web UI must leave the sealed run untouched.
+    from agam.web import data
+    monkeypatch.setenv("AGAM_DATA_HOME", str(data_home))
+    staging.chmod(0o400)
+    before = staging.stat()
+    items = data._read_reviews()
+    assert staging.stat().st_ctime_ns == before.st_ctime_ns
+    assert len(items) == 1 and set(items[0]) == {"id", "reason", "failed"}
+    staging.chmod(0o600)
     queue = ReviewQueue.discover(data_home)
     opaque_id = queue.items()[0].opaque_id
     queue.resolve(opaque_id, vault_id=target.id)

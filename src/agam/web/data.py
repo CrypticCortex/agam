@@ -272,13 +272,7 @@ def _read_reviews() -> list[dict[str, object]]:
     if not has_pointer and not (paths.scopes_dir() / "active.json").exists():
         return []
     try:
-        # discover() checks the run's hashes; the query itself is read-only.
-        with closing(ReviewQueue.discover(paths.data_home())._connect()) as staging:
-            rows = staging.execute(
-                "SELECT e.name, e.type, e.description, c.reason_code, c.failed "
-                "FROM agam_classifications c JOIN entities e ON e.id=c.entity_id "
-                "WHERE c.privacy='REVIEW' AND c.kind='REVIEW' ORDER BY c.classified_at"
-            ).fetchall()
+        queue = ReviewQueue.discover(paths.data_home())
     except ReviewQueueError as exc:
         if not has_pointer and str(exc) in {
             "active_manifest_unavailable",
@@ -289,14 +283,18 @@ def _read_reviews() -> list[dict[str, object]]:
         raise Unavailable("reviews_unreadable") from None
     except (OSError, sqlite3.Error):
         raise Unavailable("reviews_unreadable") from None
+    # Never send sealed content in a list response. The operator can reveal
+    # an individual entry in the terminal's Reviews screen.
+    try:
+        with closing(queue._connect()) as staging:
+            rows = staging.execute(
+                "SELECT opaque_id, reason_code, failed FROM agam_classifications "
+                "WHERE privacy='REVIEW' AND kind='REVIEW' ORDER BY classified_at, opaque_id"
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        raise Unavailable("reviews_unreadable") from None
     return [
-        {
-            "name": row[0],
-            "type": row[1],
-            "description": row[2] or "",
-            "reason": str(row[3] or "").replace("_", " "),
-            "failed": bool(row[4]),
-        }
+        {"id": row[0], "reason": row[1].replace("_", " "), "failed": bool(row[2])}
         for row in rows
     ]
 

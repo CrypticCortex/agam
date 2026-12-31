@@ -757,7 +757,8 @@ def _cmd_ui(_args: argparse.Namespace) -> int:
 
     from agam.web import auth, service
 
-    if not service.responding():
+    instance = service.instance_id()
+    if not instance:
         print(
             f"[agam ui] nothing answers at {service.url()}. Run: uv run agam doctor",
             file=sys.stderr,
@@ -776,7 +777,7 @@ def _cmd_ui(_args: argparse.Namespace) -> int:
         print("[agam ui] could not open a browser", file=sys.stderr)
         return 1
     print(f"If prompted at {service.url()}, paste this one-use code within two minutes.")
-    print(auth.make_ticket(key))
+    print(auth.make_ticket(key, instance))
     return 0
 
 
