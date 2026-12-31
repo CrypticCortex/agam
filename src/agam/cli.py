@@ -6,8 +6,6 @@ import argparse
 import os
 import shutil
 import sys
-import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -754,7 +752,7 @@ def _cmd_tui(_args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(_args: argparse.Namespace) -> int:
-    """Open the web UI in the browser, already signed in."""
+    """Open the web UI and show a one-use code only on an interactive terminal."""
     import webbrowser
 
     from agam.web import auth, service
@@ -765,33 +763,21 @@ def _cmd_ui(_args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    if not sys.stdout.isatty():
+        print("[agam ui] run agam ui in a terminal to get a sign-in code", file=sys.stderr)
+        return 1
     key = auth.load_key(create=True)
     if key is None:
         print(f"[agam ui] cannot read {auth.key_path()}", file=sys.stderr)
         return 1
-    # Browser arguments are visible to other users, so pass the ticket in a private
-    # file. Sandboxed Linux browsers cannot open files in hidden folders.
-    ticket = auth.make_ticket(key)
-    folder = _home() if sys.platform == "linux" else _home() / ".agam"
-    handle, name = tempfile.mkstemp(prefix="agam-sign-in-", suffix=".html", dir=folder)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as page:
-            page.write(
-                '<!doctype html><meta charset="utf-8"><title>Agam</title>'
-                f'<script>location.replace("{service.url()}/#ticket={ticket}")</script>'
-            )
-        if not webbrowser.open(Path(name).as_uri()):
-            print("[agam ui] could not open a browser", file=sys.stderr)
-            return 1
-        for _ in range(120):
-            if service.ticket_used(ticket):
-                print(f"[agam ui] signed in at {service.url()}")
-                return 0
-            time.sleep(0.5)
-    finally:
-        os.unlink(name)
-    print("[agam ui] the browser did not sign in within a minute", file=sys.stderr)
-    return 1
+    # Only the public HTTP address may reach the OS launcher. A same-user
+    # agent could read a temporary HTML file even with permissions of 0600.
+    if not webbrowser.open(service.url()):
+        print("[agam ui] could not open a browser", file=sys.stderr)
+        return 1
+    print(f"If prompted at {service.url()}, paste this one-use code within two minutes.")
+    print(auth.make_ticket(key))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

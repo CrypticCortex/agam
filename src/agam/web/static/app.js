@@ -251,7 +251,7 @@ const pages = { "/": ["Home", homePage], "/memory": ["Memory", memoryPage], "/gr
 
 function problem(code) {
   const retry = h("button", { type: "button", class: "more", onclick: () => render() }, "Try again");
-  if (code === "locked") return [h("h1", {}, "Open Agam from your terminal"), h("p", { class: "lede" }, "This browser is not signed in. Run this in your Agam folder. You need to do it once per browser."), command("uv run agam ui")];
+  if (code === "locked") return signIn();
   if (code === "offline") return [h("h1", {}, "Agam is not running"), h("p", { class: "lede" }, "The page cannot reach Agam on this computer. Run this in your Agam folder to find the cause."), command("uv run agam doctor"), retry];
   if (code === "graph_missing") return [h("h1", {}, "Agam has no memory file yet"), h("p", { class: "lede" }, "Run the installer to create it."), command("uv run agam init"), retry];
   return [h("h1", {}, "Agam cannot read this data"), h("p", { class: "lede" }, "Run this in your Agam folder to find the cause."), command("uv run agam doctor"), retry];
@@ -313,15 +313,39 @@ const refresh = () => { if (!document.hidden && !["/memory", "/graph"].includes(
 setInterval(refresh, 30000);
 document.addEventListener("visibilitychange", refresh);
 
-async function start() {
-  const ticket = location.hash.startsWith("#ticket=") ? location.hash.slice(8) : "";
-  if (ticket) {
-    history.replaceState(null, "", location.pathname);
+function signIn() {
+  const input = h("input", {
+    type: "password", id: "code", autocomplete: "one-time-code", required: true,
+    autocapitalize: "none", spellcheck: "false"
+  });
+  const submit = h("button", { type: "submit" }, "Sign in");
+  const status = h("p", { role: "alert", class: "bad" });
+  async function redeem(event) {
+    event.preventDefault();
+    const code = input.value.trim();
+    input.value = "";
+    submit.disabled = true;
     try {
-      const reply = await fetch("/api/session", { headers: { "X-Agam-Ticket": ticket } });
-      if (reply.ok) localStorage.setItem(STORE, (await reply.json()).token);
-    } catch { /* render() reports that the service is offline */ }
+      const reply = await fetch("/api/session", { headers: { "X-Agam-Ticket": code } });
+      if (!reply.ok) {
+        status.textContent = "Invalid or expired code. Run agam ui again for a new code.";
+        input.focus();
+        return;
+      }
+      localStorage.setItem(STORE, (await reply.json()).token);
+      await render();
+    } catch {
+      status.textContent = "Sign-in failed. Check that Agam is running and browser storage is enabled.";
+    } finally {
+      submit.disabled = false;
+    }
   }
-  await render();
+  return [
+    h("h1", {}, "Sign in to Agam"),
+    h("p", { class: "lede" }, "Run this in your terminal. Paste the code here within two minutes."),
+    command("uv run agam ui"),
+    h("form", { onsubmit: redeem }, h("label", { for: "code" }, "One-use code "), input, " ", submit, status)
+  ];
 }
-start();
+
+render();

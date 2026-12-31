@@ -124,6 +124,15 @@ def test_ticket_is_short_lived_and_signed(client):
         assert client("/api/session", key=False, X_Agam_Ticket=bad)[0].status == 401
 
 
+def test_simultaneous_sign_ins_have_distinct_codes(client):
+    key = auth.load_key(create=True)
+    now = time.time()
+    codes = [auth.make_ticket(key, now) for _ in range(2)]
+    for code in codes:
+        assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 200
+        assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 401
+
+
 def test_key_is_private_and_inside_the_guarded_folder(home):
     auth.load_key(create=True)
     path = auth.key_path()
@@ -291,36 +300,46 @@ def test_ui_stays_light():
     assert not any(b"http://" in path.read_bytes().replace(b"http://www.w3.org/", b"") or b"https://" in path.read_bytes() for path in files if path.suffix != ".woff2")
 
 
-def test_ui_command_signs_the_browser_in(client, monkeypatch, capsys):
+def test_ui_command_opens_only_the_http_address(client, home, monkeypatch, capsys):
     import webbrowser
 
     from agam import cli
 
-    port = client.port
-    monkeypatch.setenv("AGAM_UI_PORT", str(port))
+    monkeypatch.setenv("AGAM_UI_PORT", str(client.port))
     monkeypatch.setenv("AGAM_DATA_HOME", "/elsewhere")  # the service ignores this
-    seen = {}
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    auth.load_key(create=True)
+    files = set(home.rglob("*"))
+    addresses = []
 
     def browser(address):
-        page = Path(address.removeprefix("file://"))
-        seen.update(page=page, mode=page.stat().st_mode & 0o777)
-        target = page.read_text().split('replace("')[1].split('"')[0]
-        seen["address"], _, ticket = target.partition("/#ticket=")
-        seen["ticket"] = ticket
-        seen["reply"] = client("/api/session", key=False, X_Agam_Ticket=ticket)
+        assert set(home.rglob("*")) == files
+        addresses.append(address)
         return True
 
     monkeypatch.setattr(webbrowser, "open", browser)
     assert cli.main(["ui"]) == 0
-    assert seen["address"] == f"http://127.0.0.1:{port}"
-    assert seen["mode"] == 0o600 and not seen["page"].exists()
-    assert seen["ticket"] not in capsys.readouterr().out
-    reply, body = seen["reply"]
+    assert addresses == [f"http://127.0.0.1:{client.port}"]
+    code = capsys.readouterr().out.strip().splitlines()[-1]
+    reply, body = client("/api/session", key=False, X_Agam_Ticket=code)
     assert reply.status == 200
     token = json.loads(body)["token"]
     assert client("/api/health", key=False, Authorization=f"Bearer {token}")[0].status == 200
-    # A copied ticket is useless once the browser has used it.
-    assert client("/api/session", key=False, X_Agam_Ticket=seen["ticket"])[0].status == 401
+    assert client("/api/session", key=False, X_Agam_Ticket=code)[0].status == 401
+
+
+def test_ui_command_never_stages_credentials_or_signs_in_from_a_pipe(client, home, monkeypatch, capsys):
+    import webbrowser
+
+    from agam import cli
+
+    monkeypatch.setenv("AGAM_UI_PORT", str(client.port))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(webbrowser, "open", lambda _: pytest.fail("unexpected launch"))
+    assert cli.main(["ui"]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "terminal" in err
+    assert not auth.key_path().exists()
 
 
 def test_ui_command_reports_a_stopped_service(home, monkeypatch, capsys):
@@ -386,11 +405,33 @@ def test_reviews_are_found_without_a_pointer(home, monkeypatch):
     scopes.mkdir()
     assert data._read_reviews() == []
     (scopes / "active.json").write_text("{}")
+    assert data._read_reviews() == []
     called = []
     monkeypatch.setattr(ReviewQueue, "discover", classmethod(lambda cls, root: called.append(root) or (_ for _ in ()).throw(OSError())))
     with pytest.raises(data.Unavailable):
         data._read_reviews()
     assert called
+
+
+@pytest.mark.parametrize("reason", [
+    "active_manifest_unavailable", "review_provenance_unavailable", "sealed_review_run_unavailable",
+])
+def test_absent_review_run_is_empty_only_without_a_pointer(home, monkeypatch, reason):
+    from agam.review_queue import ReviewQueue, ReviewQueueError
+
+    def unavailable(cls, root):
+        raise ReviewQueueError(reason)
+
+    knowledge = home / ".agam" / "knowledge"
+    (knowledge / "scopes").mkdir()
+    (knowledge / "scopes/active.json").write_text("{}")
+    monkeypatch.setattr(ReviewQueue, "discover", classmethod(unavailable))
+    assert data.home({})["reviews"] == 0
+    assert data.vaults({})["reviews_readable"]
+    (knowledge / "sealed").mkdir()
+    (knowledge / "sealed/review-active.json").write_text("{}")
+    with pytest.raises(data.Unavailable):
+        data._read_reviews()
 
 
 def test_service_ignores_python_files_in_the_home_folder(home):

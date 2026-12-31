@@ -189,7 +189,10 @@ Open it once per browser with:
 uv run agam ui
 ```
 
-That command signs the browser in. After that you can bookmark the address.
+The command opens the local address in your browser. If prompted, paste the
+one-use code from your terminal within two minutes. The browser remembers
+your sign-in. You can bookmark the address. Agam never passes the code in a
+launch argument or writes it to a temporary file.
 
 - **Home** shows what needs your attention, what Agam learned, and recent work.
 - **Memory** searches the graph and shows where each entry came from.
