@@ -5,9 +5,6 @@ worktrees, Cursor activity and the graph reports. Set up
 [conversation history](../README.md#conversation-continuity-and-live-activity-opt-in)
 first. The graph commands also work without it.
 
-This guide is newer than two statements in the README: retraction now also closes
-graph facts, and Cursor edits are now recorded.
-
 ## Upgrade an existing history
 
 Installed hooks are copies, so wire each agent again. Then rebuild the views.
