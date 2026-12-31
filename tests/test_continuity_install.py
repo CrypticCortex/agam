@@ -203,3 +203,74 @@ def test_rewiring_replaces_only_this_agents_capture_hook(history, tmp_path):
     assert old_root_hook not in commands, "this agent's hook for an earlier history root is replaced"
     assert [shlex.split(command)[4] for command in commands] == ["codex", "claude"]
     assert shlex.split(commands[1])[6] == str(history[0])
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])
+def test_uninstall_history_hooks_requires_opt_in_and_confirmation(history, tmp_path, monkeypatch, capsys, agent):
+    from agam import cli
+    from agam.continuity_install import wire
+
+    home = tmp_path / "home with spaces"
+    monkeypatch.setenv("HOME", str(home))
+    folder = home / ("." + agent)
+    folder.mkdir(parents=True)
+    config = folder / ("settings.json" if agent == "claude" else "hooks.json")
+    config.write_text(json.dumps({"custom": 42, "hooks": {"event": [{"command": "keep"}]}}))
+    wire(home=home, agent=agent, history_root=history[0])
+    script = folder / "hooks" / "agam-continuity" / "conversation_capture.py"
+    original = config.read_bytes()
+    policy = (history[0] / "config.json").read_bytes()
+    # A continuity-only installation cannot own an unrelated shared data root.
+    shared = home / ".agam"
+    shared.mkdir()
+    assert cli.main(["uninstall", "--confirm"]) == 0
+    assert config.read_bytes() == original and script.is_file()
+    args = ["uninstall", "--include-history-hooks"]
+    assert cli.main(args) == 0
+    assert "remove history hooks" in capsys.readouterr().out
+    assert config.read_bytes() == original and script.is_file()
+    assert cli.main([*args, "--confirm"]) == 0
+    result = json.loads(config.read_text())
+    assert result["hooks"] == {"event": [{"command": "keep"}]} and result["custom"] == 42
+    assert not script.exists() and shared.exists()
+    assert (history[0] / "config.json").read_bytes() == policy
+    assert cli.main([*args, "--confirm"]) == 0
+
+
+def test_history_uninstall_preserves_other_agents_and_custom_commands(history, tmp_path, monkeypatch):
+    from agam import cli
+    from agam.continuity_install import wire
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    for agent in ("claude", "codex"):
+        wire(home=home, agent=agent, history_root=history[0])
+    other = home / ".codex" / "hooks.json"
+    before = other.read_bytes()
+    config = home / ".claude" / "settings.json"
+    data = json.loads(config.read_text())
+    handlers = data["hooks"]["Stop"][0]["hooks"]
+    extra = handlers[0]["command"] + " && echo custom"
+    handlers.append({"type": "command", "command": extra})
+    config.write_text(json.dumps(data))
+    assert cli.main(["uninstall", "--include-history-hooks", "--target", "claude", "--confirm"]) == 0
+    expected = {**data["hooks"]["Stop"][0], "hooks": handlers[1:]}
+    assert json.loads(config.read_text())["hooks"] == {"Stop": [expected]}
+    assert (config.parent / "hooks/agam-continuity/conversation_capture.py").is_file()
+    assert other.read_bytes() == before
+
+
+def test_history_uninstall_preserves_modified_copies_and_custom_files(history, tmp_path, monkeypatch):
+    from agam import cli
+    from agam.continuity_install import wire
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    wire(home=home, agent="claude", history_root=history[0])
+    folder = home / ".claude/hooks/agam-continuity"
+    for name in ("conversation_capture.py", "private.py"):
+        (folder / name).write_text("# customized")
+    assert cli.main(["uninstall", "--include-history-hooks", "--confirm"]) == 0
+    assert not json.loads((home / ".claude/settings.json").read_text())["hooks"]
+    for name in ("conversation_capture.py", "private.py"):
+        assert (folder / name).read_text() == "# customized"
