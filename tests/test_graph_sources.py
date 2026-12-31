@@ -256,9 +256,14 @@ def test_an_unreadable_graph_directory_is_a_failure_not_missing(kg, monkeypatch)
     assert graph_cli.withdraw_session("claude", "s1")["status"] == "failed"
 
 
-def test_scoped_recall_cannot_retract(kg, monkeypatch):
+def test_scoped_recall_cannot_retract(kg, monkeypatch, history):
+    before = kg.read_bytes()
     monkeypatch.setenv("AGAM_RECALL_AGENT", "codex")
     assert cli.main(["kg", "retract", "--agent", "claude", "--session", "s1"]) == 1
+    assert cli.main(["history", "retract", "--agent", "claude", "--session", "s1",
+                     "--root", str(history[0]), "--cwd", str(history[1])]) == 1
+    assert graph_cli.withdraw_session("claude", "s1")["status"] == "failed"
+    assert kg.read_bytes() == before
 
 
 def test_merge_keeps_the_evidence_of_both_facts(home, kg, monkeypatch):
@@ -306,6 +311,13 @@ def test_claude_stop_hook_links_the_session_without_an_agent_field(kg, tmp_path)
 def test_unidentified_client_is_not_credited_to_claude(kg, tmp_path):
     _stop(kg, tmp_path, "s1")
     assert _sources(kg, "alpha") == {("pre-tracking", ""): False}
+
+
+def test_name_only_sighting_cannot_restore_withdrawn_text(home, kg, tmp_path, monkeypatch):
+    _apply(home, kg, monkeypatch, "secret", "Alpha")
+    assert graph_cli.withdraw_session("claude", "secret")["closed"] == ["alpha"]
+    _stop(kg, tmp_path, "other", agent="cursor")
+    assert _status(kg, "alpha")["status"] == "obsolete"
 
 
 def test_stop_hook_refuses_a_withdrawn_session_and_another_reopens(kg, tmp_path):

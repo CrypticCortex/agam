@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from .cli_common import _format_size, _home
+from .cli_common import _format_size, _home, _operator_allowed
 
 
 def _kg_path() -> Path:
@@ -21,13 +21,6 @@ def _kg_path() -> Path:
     # Prefer the agent-neutral graph. Fall back only for pre-migration installs
     # so maintenance commands remain safe during an upgrade.
     return neutral if neutral.exists() or not legacy.exists() else legacy
-
-
-def _operator_allowed() -> bool:
-    if os.environ.get("AGAM_RECALL_AGENT", "").strip().lower() not in ("", "claude"):
-        print("The operator graph tool is unavailable in scoped recall.", file=sys.stderr)
-        return False
-    return True
 
 
 _REPORT_USAGE = """\
@@ -49,6 +42,8 @@ def withdraw_session(agent: str, session_id: str) -> dict:
 
     from .tools.graph_sources import withdraw
 
+    if not _operator_allowed():
+        return {"status": "failed", "closed": [], "reason": "operator_required"}
     try:
         kg = _kg_path()
         if not kg.exists():

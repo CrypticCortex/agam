@@ -392,6 +392,11 @@ def test_conflict_under_one_fact_name_is_not_settled_silently(memory):
     assert "claude: The staging quota is 90" in context
     assert "codex: The staging quota is 50" in context
     assert "Conflicting statements" in context
+    memory.agam("kg", "entity", "shipyard", "project", "Release management")
+    memory.agam("kg", "relate", "shipyard", "uses", "staging-quota")
+    linked = memory.recall("What is shipyard?")
+    assert "Conflicting statements" in linked
+    assert "quota is 90" in linked and "quota is 50" in linked
     memory.agam("kg", "retract", "--agent", "codex", "--session", "s2")
     context = memory.recall("What is the staging quota?")
     assert "quota is 90" in context and "quota is 50" not in context
@@ -405,6 +410,20 @@ def test_consecutive_retractions_restore_prior_statements_and_the_manual_origina
     for session, expected in (("s3", "Next quota"), ("s2", "First quota"), ("s1", "Original manual quota")):
         memory.agam("kg", "retract", "--agent", "claude", "--session", session)
         assert expected in memory.recall("What is the staging quota?")
+
+
+def test_retraction_restores_manual_metadata_and_preserves_later_edits(memory):
+    memory.agam("kg", "entity", "staging-quota", "lesson", "Manual quota")
+    memory.agam("kg", "prop", "staging-quota", "severity", "high")
+    memory.agam("kg", "prop", "staging-quota", "source-agent", "operator")
+    memory.learn("first", {"Staging Quota": "First quota"})
+    memory.agam("kg", "retract", "--agent", "claude", "--session", "first")
+    context = memory.recall("What is the staging quota?")
+    assert "severity = high" in context and "source-agent = operator" in context
+    memory.learn("second", {"Staging Quota": "Next quota"})
+    memory.agam("kg", "prop", "staging-quota", "severity", "critical")
+    memory.agam("kg", "retract", "--agent", "claude", "--session", "second")
+    assert "severity = critical" in memory.recall("What is the staging quota?")
 
 
 # 9. Consolidation

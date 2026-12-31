@@ -142,7 +142,7 @@ def _listed_checkout(root, key):
         from . import conversations
     else:
         import conversations
-    identity = conversations._read_json(conversations._path(root, "identity.json"))
+    identity = conversations._read_json(conversations._path(root, "identity.json"), private=True)
     if (not isinstance(identity, dict) or set(identity) != {"version", "remotes"} or type(identity["version"]) is not int
             or identity["version"] != 1 or not isinstance(identity["remotes"], dict)):
         return None

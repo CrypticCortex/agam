@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from .agents import TARGETS
 
 SUPPORTED_AGENT_TARGETS = tuple(TARGETS)
+
+
+def _operator_allowed() -> bool:
+    if os.environ.get("AGAM_RECALL_AGENT", "").strip().lower() not in ("", "claude"):
+        print("The operator graph tool is unavailable in scoped recall.", file=sys.stderr)
+        return False
+    return True
 
 
 def _home() -> Path:

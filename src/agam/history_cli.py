@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import conversations, recall_receipts, work_memory
+from .cli_common import _operator_allowed
 from .continuity import context_for
 
 
@@ -111,6 +112,9 @@ def _run(options, parser):
         if options.action == "alias" and conversations.rebuild_needed(options.root):
             result["rebuild_needed"] = True
     elif options.action == "retract":
+        if not _operator_allowed():
+            print(json.dumps({"status": "denied", "reason": "operator_required"}))
+            return 1
         result = conversations.retract(options.root, agent=options.agent, session_id=options.session, cwd=options.cwd)
         if result["status"] == "retracted":
             _withdraw_graph(options, result)

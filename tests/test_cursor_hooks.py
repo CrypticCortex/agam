@@ -33,12 +33,16 @@ def hooks(tmp_path, request):
     return tmp_path / ".cursor" / "hooks"
 
 
-def test_session_end_enqueues_real_work(tmp_path, hooks):
+@pytest.mark.parametrize("extra,expected", [
+    ({}, "sess-1"), ({"conversation_id": "conversation-2"}, "conversation-2"),
+])
+def test_session_end_enqueues_real_work(tmp_path, hooks, extra, expected):
     data_home = tmp_path / ".agam"
     r = _run(
         hooks / "cursor_session_end.py",
         {
             "session_id": "sess-1",
+            **extra,
             "transcript_path": str(FIXTURES / "transcript_with_tools.jsonl"),
             "workspace_roots": [str(tmp_path / "myproj")],
         },
@@ -47,7 +51,7 @@ def test_session_end_enqueues_real_work(tmp_path, hooks):
     assert r.returncode == 0, r.stderr
     (queue_file,) = (data_home / "queue").glob("*.json")
     entry = json.loads(queue_file.read_text())
-    assert entry["session_id"] == "sess-1"
+    assert entry["session_id"] == expected
     assert entry["context"] == "cursor"
     assert entry["agent"] == "cursor"
     assert entry["cwd"] == str(tmp_path / "myproj")
