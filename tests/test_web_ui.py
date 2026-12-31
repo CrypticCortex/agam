@@ -391,6 +391,19 @@ def test_ui_command_never_stages_credentials_or_signs_in_from_a_pipe(client, hom
     assert not auth.key_path().exists()
 
 
+def test_scoped_cli_cannot_issue_a_browser_credential(client, monkeypatch, capsys):
+    import webbrowser
+    from agam import cli
+
+    monkeypatch.setenv("AGAM_UI_PORT", str(client.port))
+    monkeypatch.setenv("AGAM_RECALL_AGENT", "codex")
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(webbrowser, "open", lambda _: pytest.fail("scoped launch"))
+    assert cli.main(["ui"]) == 1
+    assert not auth.key_path().exists()
+    assert "scoped recall" in capsys.readouterr().err
+
+
 def test_ui_command_reports_a_stopped_service(home, monkeypatch, capsys):
     from agam import cli
 
