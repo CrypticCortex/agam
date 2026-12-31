@@ -100,7 +100,8 @@ def main() -> int:
     except ImportError:
         return 0
 
-    session_id = data.get("session_id") or data.get("conversation_id") or "cursor-unknown"
+    # History and graph retraction must identify the same conversation.
+    session_id = data.get("conversation_id") or data.get("session_id") or "cursor-unknown"
     workspace = _workspace_root(data)
     queue_dir = _data_home() / "queue"
     try:

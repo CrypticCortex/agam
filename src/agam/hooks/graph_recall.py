@@ -1011,7 +1011,7 @@ def _include_conflicts(conn, results, ids):
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_wordings'"
     ).fetchone():
         return
-    for item in results[:4]:
+    for item in results:
         claims = conn.execute(
             """SELECT w.agent, w.description FROM fact_wordings w
                WHERE w.seq IN (
@@ -1053,7 +1053,6 @@ def search_graph(matched_names):
                 if len(results) == 5:
                     break
 
-        _include_conflicts(conn, results, ids)
         # Hide high-degree sources such as the active user in one-hop results.
         hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
         if hub_env:
@@ -1095,7 +1094,7 @@ def search_graph(matched_names):
         if connected_names:
             placeholders = ",".join("?" for _ in connected_names)
             cursor = conn.execute(
-                f"""SELECT name, type, description FROM entities
+                f"""SELECT name, type, description, id FROM entities
                     WHERE name IN ({placeholders})
                     AND type NOT IN ('user', 'company', 'belief', 'strategy')
                     {_general_clause()}
@@ -1115,7 +1114,10 @@ def search_graph(matched_names):
             )
             for row in cursor:
                 if _description_visible(row[2]):
+                    ids[row[0]] = row[3]
                     connected.append({"name": row[0], "type": row[1], "desc": row[2]})
+
+        _include_conflicts(conn, results[:4] + connected[:4], ids)
 
         props = []
         for entity in results[:4]:
@@ -1334,17 +1336,21 @@ def _statement_lines(item):
         yield _entity_line({**item, "desc": f"{agent}: {text}"})
 
 
+def _entity_lines(items):
+    for item in items:
+        if item.get("conflicts"):
+            yield "Conflicting statements about " + item["name"] + " (verify before use):"
+        yield from _statement_lines(item)
+
+
 def _render_recall(header, entities, rels, props, connected, lessons, *, first):
     lines = [header]
     if entities:
         lines.append("Matched: " + ", ".join(e["name"] for e in entities[:8]))
-        for entity in entities:
-            if entity.get("conflicts"):
-                lines.append("Conflicting statements about " + entity["name"] + " (verify before use):")
-            lines.extend(_statement_lines(entity))
+        lines.extend(_entity_lines(entities))
     if connected:
         lines.append("Connected (1-hop):")
-        lines.extend(_entity_line(item) for item in connected[:4 if first else 2])
+        lines.extend(_entity_lines(connected[:4 if first else 2]))
     limit = None if first else 3
     for heading, items in (("Relationships:", rels), ("Properties:", props)):
         if items:

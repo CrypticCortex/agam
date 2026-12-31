@@ -156,8 +156,9 @@ def test_only_origin_identifies_a_clone(history, clone):
 
 def test_untrusted_or_invalid_identity_is_ignored(history, clone, tmp_path):
     listed = {"https://github.com/org/app": str(history[1])}
-    write_identity(history[0], listed, mode=0o666)
-    assert resolve(history, clone) == str(clone)
+    for mode in (0o644, 0o666):
+        write_identity(history[0], listed, mode=mode)
+        assert resolve(history, clone) == str(clone)
     path = history[0] / "identity.json"
     path.unlink()
     (tmp_path / "elsewhere.json").write_text(json.dumps({"version": 1, "remotes": listed}))

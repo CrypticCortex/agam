@@ -72,10 +72,12 @@ def _path(root, *parts, create=False):
     return target
 
 
-def _read_json(path, limit=1024 * 1024):
+def _read_json(path, limit=1024 * 1024, *, private=False):
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         before = os.fstat(descriptor)
+        if private and (stat.S_IMODE(before.st_mode) != 0o600 or before.st_uid != os.getuid()):
+            raise ValueError("continuity_untrusted_file")
         if not stat.S_ISREG(before.st_mode) or before.st_size > limit or before.st_mode & 0o022:
             raise ValueError("continuity_untrusted_file")
         raw = b""

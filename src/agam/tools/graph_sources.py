@@ -35,6 +35,7 @@ _TABLES = (
         agent TEXT NOT NULL,
         session_id TEXT NOT NULL,
         description TEXT NOT NULL,
+        attribution TEXT,
         severity TEXT,
         UNIQUE(entity_id, agent, session_id))""",
     """CREATE TABLE IF NOT EXISTS proposal_closures (
@@ -86,11 +87,19 @@ def is_withdrawn(db, source):
     ).fetchone())
 
 
-def _remember(db, entity_id, source, description, severity):
+def _metadata(db, entity_id):
+    return dict(db.execute(
+        "SELECT key,value FROM properties WHERE entity_id=? AND key IN ('source-agent','severity')",
+        (entity_id,),
+    ))
+
+
+def _remember(db, entity_id, source, description, attribution, severity):
     # REPLACE allocates a new sequence even for two writes in the same second.
     db.execute(
-        """INSERT OR REPLACE INTO fact_wordings(entity_id,agent,session_id,description,severity)
-           VALUES(?,?,?,?,?)""", (entity_id, *source, description, severity),
+        """INSERT OR REPLACE INTO fact_wordings
+           (entity_id,agent,session_id,description,attribution,severity) VALUES(?,?,?,?,?,?)""",
+        (entity_id, *source, description, attribution, severity),
     )
 
 
@@ -120,9 +129,11 @@ def record_source(db, entity_id, source, *, existed, previous=None, description=
                AND NOT EXISTS (SELECT 1 FROM fact_wordings WHERE entity_id=?)""",
             (entity_id, PRE_TRACKING, entity_id),
         ).fetchone():
-            _remember(db, entity_id, (PRE_TRACKING, ""), previous, None)
-        _remember(db, entity_id, source or (PRE_TRACKING, ""), description, severity)
-    if source and existed:
+            tags = _metadata(db, entity_id)
+            _remember(db, entity_id, (PRE_TRACKING, ""), previous, tags.get("source-agent"), tags.get("severity"))
+        _remember(db, entity_id, source or (PRE_TRACKING, ""), description, source[0] if source else None, severity)
+    # A path-only sighting supports the name, never a withdrawn description.
+    if source and existed and (description or not previous):
         _reopen(db, entity_id)
 
 
@@ -140,8 +151,12 @@ def record_untracked(db, names):
     # An explicit import supersedes earlier agent wording. Snapshot only
     # previously tracked facts so bulk imports need no second copy of the graph.
     db.executemany(
-        """INSERT OR REPLACE INTO fact_wordings(entity_id,agent,session_id,description)
-           SELECT id,?,'',coalesce(description,'') FROM entities e WHERE name=?
+        """INSERT OR REPLACE INTO fact_wordings
+           (entity_id,agent,session_id,description,attribution,severity)
+           SELECT id,?,'',coalesce(description,''),
+                  (SELECT value FROM properties WHERE entity_id=e.id AND key='source-agent'),
+                  (SELECT value FROM properties WHERE entity_id=e.id AND key='severity')
+           FROM entities e WHERE name=?
            AND EXISTS (SELECT 1 FROM fact_wordings WHERE entity_id=e.id)""",
         ((PRE_TRACKING, name) for name in names),
     )
@@ -216,7 +231,7 @@ def release_markdown(db, source, entries):
 def _restore_wording(db, entity_id, source, stamp):
     """If this session supplied the current text, restore the latest active statement."""
     latest = db.execute(
-        """SELECT agent,session_id,description FROM fact_wordings w
+        """SELECT agent,session_id,description,attribution,severity FROM fact_wordings w
            JOIN fact_sources f USING(entity_id,agent,session_id)
            WHERE entity_id=? AND (f.withdrawn_at IS NULL OR (agent=? AND session_id=?))
            ORDER BY seq DESC LIMIT 1""", (entity_id, *source),
@@ -229,17 +244,20 @@ def _restore_wording(db, entity_id, source, stamp):
     if old[3] != latest[2]:
         return  # Preserve a later edit made outside the tracked writers.
     remaining = db.execute(
-        """SELECT w.agent,w.description,w.severity FROM fact_wordings w
+        """SELECT w.attribution,w.description,w.severity FROM fact_wordings w
            JOIN fact_sources f USING(entity_id,agent,session_id)
            WHERE w.entity_id=? AND f.withdrawn_at IS NULL ORDER BY w.seq DESC LIMIT 1""",
         (entity_id,),
     ).fetchone()
     # Legacy evidence can establish the name without retaining any wording.
-    agent, description, severity = remaining or (PRE_TRACKING, "", None)
+    attribution, description, severity = remaining or (None, "", None)
     if description != old[3]:
         db.execute("UPDATE entities SET description=?,updated=? WHERE id=?", (description, stamp, entity_id))
         index_entity(db, (*old[:3], description), old=old)
-    for key, value in (("source-agent", agent if agent != PRE_TRACKING else None), ("severity", severity)):
+    current = _metadata(db, entity_id)
+    for key, prior, value in (("source-agent", latest[3], attribution), ("severity", latest[4], severity)):
+        if current.get(key) != prior:
+            continue  # Leave later manual metadata edits intact.
         if value is None:
             db.execute("DELETE FROM properties WHERE entity_id=? AND key=?", (entity_id, key))
         else:
