@@ -160,9 +160,24 @@ def handle(payload, *, agent, root):
     # relative path in two checkouts is a different file.
     place = repo_identity.canonical_cwd(root, policy, cwd)
     if failed:
-        return _observe(payload, agent=agent, root=root, session=session, turn=payload.get(turn_key, ""), cwd=place)
+        call = payload.get("tool_use_id")
+        turn = payload.get(turn_key, "")
+        if isinstance(call, str) and call:
+            turn = conversations._digest([turn, call])
+        return _observe(payload, agent=agent, root=root, session=session, turn=turn, cwd=place)
     if event == "PreToolUse" and payload.get("tool_name") == "Bash":
-        return _advice(payload, agent=agent, root=root, session=session, cwd=place)
+        return _advice(payload, agent=agent, root=root, session=session, cwd=cwd)
+    if event == "PostToolUse" and payload.get("tool_name") == "Bash":
+        response = payload.get("tool_response")
+        code = response.get("exit_code") if isinstance(response, dict) else None
+        if (agent == "claude" and type(code) is int and code == 0 and failures is not None
+                and not payload.get("is_interrupt") and not payload.get("error") and settings.get("capture")):
+            try:
+                failures.observe_success(root, agent=agent, session_id=session, turn_id=payload.get(turn_key, ""),
+                                         cwd=place, command=_command(payload))
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                pass
+        return {}
     if edit:
         return _edit(payload, event=event, agent=agent, root=root, session=session, cwd=cwd)
     output = {}
@@ -185,7 +200,7 @@ def handle(payload, *, agent, root):
         # Cursor drops beforeSubmitPrompt context, so never count it as injected.
         receipt = "start" if event == start else payload.get(turn_key, "")
         packet = "" if agent == "cursor" and event == prompt_event else context_for(
-            root, agent=agent, session_id=session, cwd=place, prompt=payload.get("prompt", ""),
+            root, agent=agent, session_id=session, cwd=cwd, prompt=payload.get("prompt", ""),
             limit_bytes=HOOK_HISTORY_BYTES, turn_id=receipt,
         )
         live = _live(root, agent=agent, session=session, cwd=cwd, prompt=payload.get("prompt", ""), fresh=event == start)

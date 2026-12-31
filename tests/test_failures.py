@@ -52,6 +52,26 @@ def test_other_commands_get_no_advice(history, capsys, text):
     assert advise(history, text) == ""
 
 
+@pytest.mark.parametrize("prefix", [
+    "rtk", "rtk proxy", "env TEST=1", "command --", "MODE='two words' rtk",
+    "rtk env -i MODE=test rtk proxy", "env -- TEST=1", "timeout 30s",
+    "rtk env -u DEBUG MODE=test", "env --ignore-environment --unset=CI rtk proxy --",
+])
+def test_transparent_command_prefixes_still_get_advice(history, capsys, prefix):
+    note(history, capsys, "--command", "pytest -n 8")
+    assert advise(history, f"{prefix} pytest -n 8 tests")
+
+
+def test_command_match_unwraps_recorded_prefix_without_interpreting_shell(history, capsys):
+    note(history, capsys, "--command", "env TEST=1 rtk pytest -n 8")
+    for text in ("rtk pytest -n 80", "echo rtk pytest -n 8", "rtk pytest '-n 8'", "rtk pytest -n '8",
+                 "env -S 'pytest -n 8'", "sh -c 'pytest -n 8'", "cd x && rtk pytest -n 8",
+                 "command -v pytest -n 8", "rtk env FOO=$(id) pytest -n 8", "rtk printf pytest -n 8",
+                 "env -u pytest -n 8", "env --unset=-- pytest -n 8", "env -C other pytest -n 8"):
+        assert advise(history, text) == ""
+    assert advise(history, "pytest -n 8 tests")
+
+
 def test_only_the_current_note_advises(history, capsys):
     note(history, capsys, "--command", "pytest -n 8")
     note(history, capsys, "--command", "pytest -n 4")
@@ -181,6 +201,50 @@ def test_observations_repeat_per_turn_only(history):
     observe(history, "y")
     observe(history, "x", turn="t2")
     assert len(listed(history)) == 3
+
+
+def test_hook_only_keeps_a_zero_exit_retry_of_this_runs_last_failure(history):
+    from agam.hooks.conversation_capture import handle
+
+    root, project, _ = history
+
+    def post(text, code=0, *, session="s", **extra):
+        payload = dict(hook_event_name="PostToolUse", session_id=session, prompt_id="t2", cwd=str(project),
+                       tool_name="Bash", tool_input={"command": text},
+                       tool_response={"exit_code": code, "stdout": "do not copy"}, **extra)
+        assert handle(payload, agent="claude", root=root) == {}
+
+    def evidence():
+        return conversations.search(root, agent="codex", observed="success")
+
+    post("pytest -n 8")
+    observe(history, "rtk pytest -n 8")
+    post("pytest -n 8", session="another")
+    post("pytest -n 80")
+    post("pytest -n 8", is_interrupt=True)
+    post("pytest -n 8", error="failure")
+    for code in (1, False, None, "0"):
+        post("pytest -n 8", code)
+    assert evidence() == []
+    post("pytest -n 8")
+    post("pytest -n 8")
+    (success,) = evidence()
+    (failure,) = conversations.search(root, agent="codex", observed=True)
+    assert failure["event_id"] in success["text"]
+    assert conversations.search(root, agent="codex") == []
+    assert context_for(root, agent="codex", session_id="r", cwd=str(project), prompt="pytest") == ""
+    assert advise(history, "pytest -n 8") == ""
+    assert all(b"do not copy" not in p.read_bytes() for p in root.rglob("*.sqlite"))
+
+
+@pytest.mark.parametrize("text,code", [("pytest", "unknown"), ("pytest", "Exit code 0"),
+                                       ("pytest --token secret-value", "Exit code 1"),
+                                       ("pytest || true", "Exit code 1"), ("a" * 1025, "Exit code 1")])
+def test_ambiguous_retries_are_not_recorded(history, text, code):
+    observe(history, text, code)
+    failures.observe_success(history[0], agent="claude", session_id="s", turn_id="retry",
+                             cwd=str(history[1]), command=text)
+    assert conversations.search(history[0], agent="codex", observed="success") == []
 
 
 def test_long_command_is_redacted_before_it_is_clipped(history):
@@ -320,3 +384,33 @@ def test_flat_copy_of_the_modules_works_without_the_package(history, capsys, tmp
                          text=True, capture_output=True, check=True)
     assert "shared port" in run.stdout
     assert len(listed(history)) == 1
+
+
+@pytest.mark.parametrize("before,after", [("make\nmigrate", "make migrate"),
+                                           ("grep 'two  words' file", "grep 'two words' file")])
+def test_lossy_command_display_cannot_establish_success(history, before, after):
+    observe(history, before)
+    failures.observe_success(history[0], agent="claude", session_id="s", turn_id="retry",
+                             cwd=str(history[1]), command=after)
+    assert conversations.search(history[0], agent="codex", observed="success") == []
+
+
+def test_two_distinct_tool_calls_in_one_turn_can_reopen_a_failure(history):
+    from agam.hooks.conversation_capture import handle
+    from agam.candidates import suggest
+    root, project, _ = history
+
+    def event(call, failed):
+        common = dict(session_id="one", prompt_id="single", cwd=str(project), tool_name="Bash",
+                      tool_input={"command": "pytest -q"}, tool_use_id=call)
+        extra = (dict(hook_event_name="PostToolUseFailure", error="Exit code 1") if failed else
+                 dict(hook_event_name="PostToolUse", tool_response={"exit_code": 0}))
+        handle({**common, **extra}, agent="claude", root=root)
+
+    event("a", True)
+    event("b", False)
+    assert len(suggest(root, agent="codex", cwd=str(project))) == 1
+    event("c", True)
+    event("c", True)
+    assert len(listed(history)) == 2
+    assert not suggest(root, agent="codex", cwd=str(project))

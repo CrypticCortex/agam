@@ -19,11 +19,22 @@ _FIELDS = {
 # Lines a note may add after its required ones, in this order.
 _OPTIONAL = {
     "decision": ("Topic", "Evidence", "Based on"),
-    "handoff": ("Based on",),
+    "handoff": ("Objective", "Evidence", "Based on"),
     "failure": ("Command", "Entity", "Evidence", "Based on"),
 }
 _ALIASES = ("alias", "alias-removed")
 EVENT_ID = re.compile(r"[0-9a-f]{64}\Z")
+
+# Confirmed quotations are dependent on their cited events, even after a rebuild.
+_REVIEW_CITATIONS = re.compile(
+    r"\[Agam review [0-9a-f]{64} (?:claude|codex|cursor) (?:user|assistant)((?: [0-9a-f]{64}){1,3})\]\Z"
+)
+
+
+def review_sources(values):
+    match = _REVIEW_CITATIONS.search(values.get("Decision", values.get("State", "")))
+    return match[1].split() if match else []
+
 
 WITHDRAWN = "[Agam session withdrawn]"
 OBSERVED = "observed:"
@@ -46,6 +57,9 @@ CREATE TABLE IF NOT EXISTS work_notes (
 CREATE UNIQUE INDEX IF NOT EXISTS current_slot ON work_notes(source_id,slot) WHERE current=1;
 CREATE INDEX IF NOT EXISTS current_work ON work_notes(source_id,work,seq DESC) WHERE current=1;
 CREATE INDEX IF NOT EXISTS recent_notes ON work_notes(source_id,kind,seq DESC) WHERE current=1;
+CREATE TABLE IF NOT EXISTS reviewed_sources (
+ origin TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES work_notes(seq), PRIMARY KEY(origin,seq)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS work_aliases (
  seq INTEGER PRIMARY KEY REFERENCES events(seq),
  source_id TEXT NOT NULL, work TEXT NOT NULL, successor TEXT NOT NULL
@@ -86,7 +100,8 @@ def format_note(kind, work, values):
         if value is None and field in _OPTIONAL.get(kind, ()):
             continue
         value = value or ("none" if field == "Open" else "")
-        if not value.strip() or len(value.encode()) > 1024 or len(value.splitlines(keepends=True)) != 1:
+        limit = 4096 if field == "Evidence" else 1024
+        if not value.strip() or len(value.encode()) > limit or len(value.splitlines(keepends=True)) != 1:
             raise ValueError("invalid_note_field")
         if any(ord(c) < 32 for c in value):
             raise ValueError("invalid_note_field")
@@ -182,7 +197,7 @@ def _restore_prior(db, row, key, previous):
     # Private catch-up can see future tombstones while replaying the log. The
     # answer must match incremental publication at exactly this event.
     db.execute(
-        """UPDATE work_notes SET current=1 WHERE source_id=? AND slot=?
+        """UPDATE work_notes SET current=1 WHERE source_id=? AND slot=? AND kind<>'withdrawn-review'
            AND seq=(SELECT e.seq FROM events e WHERE e.event_id=? AND NOT EXISTS(
                SELECT 1 FROM events v WHERE v.message_key=e.message_key AND v.seq>e.seq AND v.seq<=?))""",
         (row["source_id"], key, previous, row["seq"]),
@@ -224,6 +239,11 @@ def index_event(db, row, *, complete=True, visible=True):
     """
     if row["supersedes"]:
         _retire_revision(db, row)
+        db.execute(
+            """UPDATE work_notes SET current=0,kind='withdrawn-review'
+               WHERE source_id=? AND seq IN (SELECT seq FROM reviewed_sources WHERE origin=?)""",
+            (row["source_id"], row["supersedes"]),
+        )
     if complete:
         _extend_run(db, row)
         if db.execute("SELECT " + COPIED.format(seq="?"), (row["seq"],)).fetchone()[0]:
@@ -268,6 +288,9 @@ def index_event(db, row, *, complete=True, visible=True):
         "INSERT INTO work_notes(seq,source_id,work,kind,slot,current,previous) VALUES(?,?,?,?,?,1,?)",
         (row["seq"], source, work, kind, key, prior[1] if prior else row["supersedes"]),
     )
+    if explicit_note(row):
+        db.executemany("INSERT INTO reviewed_sources(origin,seq) VALUES(?,?)",
+                       ((origin, row["seq"]) for origin in review_sources(values)))
     if kind == "alias":
         db.execute("INSERT INTO work_aliases(seq,source_id,work,successor) VALUES(?,?,?,?)",
                    (row["seq"], source, work, values["Continues as"].casefold()))

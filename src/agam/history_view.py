@@ -88,6 +88,48 @@ class HistoryView:
         self.db.create_function("compatible_answer", 1, compatible)
         return "(n.seq IS NOT NULL OR compatible_answer(e.text))"
 
+    def timeline(self, project, work, *, limit=12, before=0):
+        """Inspect past work slots, never old edits to messages, withdrawn text or review drafts."""
+        if not self.complete or project not in self.sources or not work_memory.WORK.fullmatch(work):
+            return []
+        rows = self.db.execute(f"""
+            SELECT e.seq,e.event_id,e.source_id,e.source_agent,e.session_id,e.recorded_at,e.text,
+                   n.kind,n.work,n.current,n.previous
+            FROM work_notes n JOIN events e ON n.seq=e.seq AND n.source_id=e.source_id
+            WHERE n.source_id=? AND n.work=? AND n.kind NOT IN ('conflict','import-review','withdrawn-review')
+              AND (?=0 OR e.seq<?) AND e.text<>?
+              AND NOT EXISTS (SELECT 1 FROM events newer WHERE newer.message_key=e.message_key AND newer.seq>e.seq)
+              AND NOT {work_memory.COPIED.format(seq='e.seq')}
+            ORDER BY e.seq DESC LIMIT ?""",
+            (project, work.casefold(), before, before, store.WITHDRAWN, max(1, min(limit, 100))))
+        events = [dict(r) for r in rows]
+        present = {r["event_id"] for r in events}
+        for row in events:
+            row["current"] = bool(row["current"])
+            parent = row.pop("previous")
+            if parent in present:
+                row["supersedes"] = parent
+            # A reference on a surviving note must not reveal a withdrawn event.
+            row["text"] = "\n".join(line for line in row["text"].splitlines()
+                                    if not line.startswith(("Based on: ", "Resolves: "))
+                                    or line.partition(": ")[2] in present)
+        return list(reversed(events))
+
+    def adjacent_reply(self, handoff, *, project, exclude_session, work):
+        """Only accept the immediate next message of this exact conversation."""
+        if handoff["source_id"] != project:
+            return None
+        writer = (handoff["source_agent"], handoff["session_id"])
+        row = self.db.execute(
+            "SELECT seq FROM events WHERE source_id=? AND source_agent=? AND session_id=? AND seq>? "
+            "ORDER BY seq LIMIT 1", (project, *writer, handoff["seq"])).fetchone()
+        if row:
+            found = self.search(project=project, session=writer, after=handoff["seq"], before=row[0]+1,
+                                exclude_session=exclude_session, work=work, include_unkeyed=True, limit=1)
+            if found and found[0]["role"] == "user" and not found[0].get("kind"):
+                return found[0]
+        return None
+
     def around(self, event_id, radius):
         """Bound the timeline before querying. Never expand a hidden or copied anchor."""
         if not event_id or not 1 <= radius <= 10:
@@ -127,6 +169,8 @@ class HistoryView:
         order = "e.seq DESC"
         if not event_id or visible_only:
             where.append(f"e.turn_id {'' if observed else 'NOT '}GLOB '{work_memory.OBSERVED}*'")
+            if observed:
+                where.append("e.turn_id " + ("" if observed == "success" else "NOT ") + "GLOB 'observed:success:*'")
         if self.indexed:
             select += ",n.kind,n.work,n.previous"
             if work or kind:
@@ -135,6 +179,8 @@ class HistoryView:
                     where.append("(n.seq IS NULL OR n.current=1)")
                     if work:
                         where.append(self._answer_filter(project, work))
+                        where.append("(n.seq IS NULL OR n.kind='decision')")
+                        where.append("substr(rtrim(e.text, char(10)||char(13)||char(9)||' '), -1) NOT IN ('?', '？')")
                 else:
                     tables = "work_notes n JOIN events e ON n.seq=e.seq AND n.source_id=e.source_id"
                     where.append("n.current=1")

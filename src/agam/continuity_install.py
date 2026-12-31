@@ -20,7 +20,7 @@ from .hook_config import read_config, remove_commands
 _MARKER = "agam-continuity/conversation_capture.py"
 # Every module the copied hook imports; the hooks run from one folder.
 _MODULES = ["repo_identity.py", "conversations.py", "continuity.py", "activity.py", "cursor_activity.py", "work_memory.py", "history_view.py",
-            "recall_receipts.py", "failures.py", "code_evidence.py"]
+            "recall_receipts.py", "failures.py", "code_evidence.py", "evidence_claims.py", "preferences.py"]
 
 
 def _atomic_update(path, data):
@@ -163,6 +163,7 @@ def wire(*, home, agent, history_root):
         if agent == "claude":
             # Codex has no failure event, and its docs do not say where a PostToolUse exit code is.
             entries["PostToolUseFailure"] = [bash]
+            entries["PostToolUse"].append(bash)
     _remove_stale_capture(existing, entries, command)
     merged = merge_hooks(existing, entries)
     data = (json.dumps(merged, indent=2, ensure_ascii=True) + "\n").encode("utf-8")

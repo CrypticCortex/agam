@@ -35,6 +35,8 @@ CREATE INDEX idx_rel_source ON relationships(source_id);
 CREATE INDEX idx_rel_target ON relationships(target_id);
 CREATE INDEX idx_rel_relation ON relationships(relation);
 CREATE INDEX idx_prop_entity ON properties(entity_id);
+-- Lookup explicit vocabulary without scanning unrelated property values.
+CREATE INDEX idx_prop_key ON properties(key,entity_id);
 -- SQLite auto-creates the FTS5 shadow tables (entities_fts_data, _idx,
 -- _content, _config, _docsize) when this CREATE VIRTUAL TABLE runs; the
 -- raw dump's explicit CREATEs for those shadow tables were intentionally

@@ -113,6 +113,8 @@ agam kg entity serial-migration decision "Run migrations one at a time"
 agam supersede parallel-migration serial-migration --reason "SQLite writer lock"
 agam kg query parallel-migration
 agam kg search migration
+agam kg prop serial-migration aliases '["writer lock", "single writer"]'
+agam kg dependencies serial-migration --direction incoming --depth 2
 ```
 
 Both names must exist before supersession. The old record retains its history and
@@ -195,7 +197,7 @@ your sign-in for seven days. You can bookmark the address. Agam never passes
 the code in a launch argument or writes it to a temporary file. Restarting the
 service invalidates unused codes.
 
-- **Home** shows what needs your attention, what Agam learned, and recent work.
+- **Home** shows what needs attention, recent work and optional [paired memory trials](docs/memory-coordination.md#measure-task-outcomes).
 - **Memory** searches the graph and shows where each entry came from.
 - **Graph** shows how memories connect. Hover a word to light its neighbours, drag it,
   or select it for details. **Pause** stops the motion.
@@ -336,6 +338,24 @@ Activity packets are capped at 1,536 bytes. Traces expire after two hours or
 a policy change. See the [coordination guide](docs/memory-coordination.md)
 for work items, failed commands, linked worktrees and Cursor limitations.
 
+### Continue work in another agent
+
+A prompt like “Continue” can pick up the only active handoff. Name the item if
+several are open. The CLI also gives a read-only brief for the current checkout.
+
+```bash
+agam history resume --agent codex --root ~/.agam-history --work PR-42
+agam history timeline --agent codex --root ~/.agam-history --work PR-42
+agam history suggest --agent codex --root ~/.agam-history --work PR-42
+```
+
+The brief brings together the objective, reported progress, next step, decisions,
+failed attempts, possible answers and evidence checks. The timeline includes
+superseded notes. Suggestions require confirmation. Use the
+[coordination guide](docs/memory-coordination.md) to attach test results,
+verify a symbol or configuration key, review suggestions, set scoped preferences
+and compare task outcomes. None of these operations needs a model.
+
 ### Handoffs, failed attempts and decisions
 
 Run inside the configured project. Use the actual session IDs and the same
@@ -343,7 +363,7 @@ work key across agents.
 
 ```bash
 agam history handoff --agent claude --root ~/.agam-history --session build-1 \
-  --work PR-42 --state "Build passes" --next "Run migration tests" --open "Check rollback"
+  --work PR-42 --objective "Move storage" --state "Build passes" --next "Run migration tests" --open "Check rollback"
 agam history failure "Parallel migration" --reason "SQLite writer lock" \
   --agent claude --root ~/.agam-history --session build-1 --work PR-42
 agam history decision "Run migrations serially" --work PR-42 \

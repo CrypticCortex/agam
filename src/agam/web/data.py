@@ -446,7 +446,7 @@ def home(_params: dict[str, str]) -> dict[str, object]:
             recent = memory({})["items"][:8]
         except sqlite3.Error:
             state["memory"].update(state="graph_unreadable", count=None)
-    return {
+    page = {
         "health": state,
         "failed": len(_queued("queue-errors")),
         "waiting": len(_queued("queue")),
@@ -454,6 +454,15 @@ def home(_params: dict[str, str]) -> dict[str, object]:
         "recent": recent,
         "log": _work_log(5),
     }
+    # Only the server operator can choose a history reader and project.
+    root = os.environ.get("AGAM_HISTORY_ROOT")
+    cwd = os.environ.get("AGAM_HISTORY_CWD")
+    agent = os.environ.get("AGAM_HISTORY_AGENT")
+    if root and cwd and agent and os.path.isabs(root) and os.path.isabs(cwd):
+        from agam.effectiveness import dashboard
+
+        page["effectiveness"] = dashboard(root, agent=agent, cwd=cwd)
+    return page
 
 
 READERS: dict[str, Callable[[dict[str, str]], dict[str, object] | None]] = {
