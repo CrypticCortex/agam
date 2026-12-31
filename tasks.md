@@ -10,11 +10,13 @@ can use evidence they already produce.
 |---|---|---|
 | Conversation continuity | Opt-in capture and quoted recall through `agam history wire` | Source writers, readers and agent switches control visibility. Cursor delivery depends on its hooks. |
 | Live activity | Claude and Codex report edited paths and advisory overlap warnings | Shell edits are outside the trace. Cursor gets an expiring rule file; its reload during a conversation is unconfirmed. Traces expire after two hours. |
-| Work notes | Handoffs, failures, decisions, aliases and possible answers to open questions, keyed by source and work item | A structured assistant reply or explicit CLI command is required. Aliases need a terminal. |
+| Work notes | Handoffs, decision topics, direct aliases, guarded revisions, alternatives and explicit failure resolutions | Revision guards are opt-in. Aliases need a terminal. |
+| Recall | Revision-aware graph delivery, work-filtered possible answers, handoff pointers, context previews and nearby events | Bodies can still exceed a packet. Plain text matches are tentative. |
+| Code evidence | Tracked file checks in the current checkout and targeted Claude and Codex pre-edit hints | A changed file calls for review. No automatic test execution. |
 | Failed commands | Explicit notes warn before a matching Bash command; Claude's failed commands are listed | Codex failures are not observed. Observed failures never trigger advice. |
 | Repository identity | Linked worktrees, and clones listed in `identity.json`, share one history | Activity traces stay per checkout. |
-| Graph lifecycle | Provenance, source sessions, `agam kg retract`, `agam obsolete` and `agam supersede` | Facts from before source tracking are never closed by retraction. Markdown is listed, not rewritten. |
-| Recall receipts | Delivered history events and graph entities, citations and explicit ratings | Receipts measure delivery. Graph use is measured for Claude only. |
+| Graph lifecycle | Provenance, source sessions, `agam kg retract`, `agam obsolete` and `agam supersede` | Facts from before source tracking are never closed by retraction. `kg impact` compares withdrawn facts to published copies and lists Markdown and unsupported edges for review. |
+| Recall receipts | Delivered history events and graph entities, citations, explicit ratings and task outcomes | Graph name mentions are measured for Claude only. |
 | Consolidation report | `agam kg consolidate` lists likely duplicates and unstated facts | Report only. |
 | Scoped knowledge | Vault registry, sealed classification, review, publication and Codex recall | Claude and Cursor still use the shared graph. |
 | Operations | Multi-agent install, launchd, systemd user timer, foreground watchdog and dashboard | Live client trust and profile selection require separate checks. |
@@ -28,9 +30,9 @@ and the [vault implementation map](docs/plans/2026-07-19-user-defined-vaults.md)
    whether a model can find failed approaches without false warnings.
 2. **Cursor delivery.** Test in a live client whether a changed workspace rule is read
    during a conversation.
-3. **Recall quality.** Collect real receipts, then decide whether counts may affect
-   ranking or retention. The regression set in `tests/test_memory_regression.py` is the
-   floor for any such change.
+3. **Recall quality.** Compare real task outcomes on held-out work before considering
+   ranking changes. Keep the [replay checks](docs/memory-coordination.md#offline-release-checks)
+   and the regression set in `tests/test_memory_regression.py` as release checks.
 4. **Codex failures.** Record them when Codex documents a failure event or exit code.
 
 The design and its limits are in the

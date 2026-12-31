@@ -119,7 +119,9 @@ def _tracked(git_dir, relative):
 def _git_ignores(workspace):
     """Add the rule to the repository's info/exclude. True only when Git then ignores it."""
     found = repo_identity.checkout(workspace)
-    if found is None:
+    # An empty ancestor .git directory does not mean Git will honor its exclude file.
+    if (found is None or not (found.common_dir / "objects").is_dir()
+            or not repo_identity.read_file(found.git_dir / "HEAD", 8192).strip()):
         return False
     inside = os.path.relpath(workspace, found.top)
     relative = _RULE if inside == "." else inside.replace(os.sep, "/") + "/" + _RULE

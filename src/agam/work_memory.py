@@ -12,23 +12,31 @@ _FIELDS = {
     "handoff": ("State", "Next", "Open"),
     "decision": ("Decision",),
     "failure": ("Tried", "Failed because"),
+    "resolution": ("Resolves", "Reason"),
     "alias": ("Continues as",),
     "alias-removed": ("No longer continues as",),
 }
 # Lines a note may add after its required ones, in this order.
-_OPTIONAL = {"failure": ("Command", "Entity")}
+_OPTIONAL = {
+    "decision": ("Topic", "Evidence", "Based on"),
+    "handoff": ("Based on",),
+    "failure": ("Command", "Entity", "Evidence", "Based on"),
+}
 _ALIASES = ("alias", "alias-removed")
+EVENT_ID = re.compile(r"[0-9a-f]{64}\Z")
 
 WITHDRAWN = "[Agam session withdrawn]"
 OBSERVED = "observed:"
-_RESERVED = ("note:", OBSERVED)
+IMPORT_REVIEW = "import-review:"
+_RESERVED = ("note:", OBSERVED, IMPORT_REVIEW)
 # The exact IDs next_turn() makes. Evidence from before the prefix was reserved may hold others.
 _NOTE_TURN = re.compile(r"note:(?:initial|[0-9a-f]{64})\Z")
 
 # Views built by an older version lack rows in the tables below; only a rebuild adds them.
-INDEX_VERSION = 2
+RUN_INDEX_VERSION = 2
+INDEX_VERSION = 3
 
-# Only the authorized view needs this index. Never duplicate message bodies.
+# Authorized views and the lazy private write guard use the same replay rules.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_notes (
  seq INTEGER PRIMARY KEY REFERENCES events(seq),
@@ -84,6 +92,10 @@ def format_note(kind, work, values):
             raise ValueError("invalid_note_field")
         if kind in _ALIASES and (not WORK.fullmatch(value) or value.casefold() == work.casefold()):
             raise ValueError("invalid_note_field")
+        if field == "Topic" and not WORK.fullmatch(value):
+            raise ValueError("invalid_topic")
+        if field in ("Resolves", "Based on") and not EVENT_ID.fullmatch(value):
+            raise ValueError("invalid_event_id")
         lines.append(f"{field}: {value.strip()}")
     return "\n".join(lines)
 
@@ -101,7 +113,7 @@ def parse(text, *, explicit=False):
     if not WORK.fullmatch(work):
         return None
     for kind, required in _FIELDS.items():
-        if kind in _ALIASES and not explicit:
+        if not explicit and (kind in _ALIASES or kind == "resolution"):
             continue
         values, rest = {}, lines[1:]
         for label in (*required, *(_OPTIONAL.get(kind, ()) if explicit else ())):
@@ -111,8 +123,13 @@ def parse(text, *, explicit=False):
             elif label in required:
                 break
         else:
-            if not rest and (kind not in _ALIASES or WORK.fullmatch(values[required[0]])):
-                return work, kind, values
+            if rest or kind in _ALIASES and not WORK.fullmatch(values[required[0]]):
+                continue
+            if "Topic" in values and not WORK.fullmatch(values["Topic"]):
+                continue
+            if any(field in values and not EVENT_ID.fullmatch(values[field]) for field in ("Resolves", "Based on")):
+                continue
+            return work, kind, values
     return None
 
 
@@ -120,10 +137,12 @@ def explicit_note(row):
     return bool(_NOTE_TURN.match(row["turn_id"]))
 
 
-def _slot(work, kind, values):
+def slot(work, kind, values):
     if kind in _ALIASES:
         # Both kinds share the slot, so a removal closes the alias and the reverse.
         kind, subject = "alias", next(iter(values.values())).casefold()
+    elif kind == "decision":
+        subject = values.get("Topic", "").casefold()
     else:
         subject = values["Tried"].casefold() if kind == "failure" else ""
     return hashlib.sha256(f"{kind}\0{work}\0{subject}".encode()).hexdigest()
@@ -159,6 +178,17 @@ def _extend_run(db, row):
                    (digest, prompts, int(role == "user" and prompts == 2), seq))
 
 
+def _restore_prior(db, row, key, previous):
+    # Private catch-up can see future tombstones while replaying the log. The
+    # answer must match incremental publication at exactly this event.
+    db.execute(
+        """UPDATE work_notes SET current=1 WHERE source_id=? AND slot=?
+           AND seq=(SELECT e.seq FROM events e WHERE e.event_id=? AND NOT EXISTS(
+               SELECT 1 FROM events v WHERE v.message_key=e.message_key AND v.seq>e.seq AND v.seq<=?))""",
+        (row["source_id"], key, previous, row["seq"]),
+    )
+
+
 def _release_copied_notes(db, row):
     """The second shared prompt proves a fork: undo the slots its earlier copied messages took."""
     copies = db.execute(
@@ -170,19 +200,30 @@ def _release_copied_notes(db, row):
         if not db.execute("SELECT " + COPIED.format(seq="?"), (seq,)).fetchone()[0]:
             continue
         db.execute("UPDATE work_notes SET current=0 WHERE seq=?", (seq,))
-        # Reopen the note it replaced. Readers still leave it out if it was revised or withdrawn since.
-        db.execute("UPDATE work_notes SET current=1 WHERE source_id=? AND slot=? AND seq=(SELECT seq FROM events WHERE event_id=?)",
-                   (row["source_id"], slot, previous))
+        _restore_prior(db, row, slot, previous)
 
 
-def index_event(db, row, *, complete=True):
+def _retire_revision(db, row):
+    prior = db.execute(
+        """SELECT n.seq, n.kind, n.slot, n.previous FROM work_notes n JOIN events e USING(seq)
+           WHERE e.event_id=? AND n.source_id=? AND n.current=1""", (row["supersedes"], row["source_id"]),
+    ).fetchone()
+    if not prior:
+        return
+    seq, kind, key, previous = prior
+    db.execute("UPDATE work_notes SET current=0 WHERE seq=?", (seq,))
+    if row["text"] == WITHDRAWN and kind == "resolution":
+        # Undo only this resolution. Never revive a withdrawn or revised warning.
+        _restore_prior(db, row, key, previous)
+
+
+def index_event(db, row, *, complete=True, visible=True):
     """Close the old slot in the same transaction as publishing the new event.
 
     `complete` is false for a view from an older index version: its runs would lack earlier messages.
     """
     if row["supersedes"]:
-        db.execute("UPDATE work_notes SET current=0 WHERE seq=(SELECT seq FROM events WHERE event_id=?)",
-                   (row["supersedes"],))
+        _retire_revision(db, row)
     if complete:
         _extend_run(db, row)
         if db.execute("SELECT " + COPIED.format(seq="?"), (row["seq"],)).fetchone()[0]:
@@ -193,17 +234,39 @@ def index_event(db, row, *, complete=True):
     if not parsed:
         return
     work, kind, values = parsed
-    slot = _slot(work, kind, values)
     source = row["source_id"]
+    if kind == "resolution":
+        target = db.execute(
+            """SELECT n.slot FROM work_notes n JOIN events e USING(seq) WHERE n.source_id=?
+               AND n.work=? AND n.kind='failure' AND n.current=1 AND e.event_id=?""",
+            (source, work, values["Resolves"]),
+        ).fetchone()
+        if not target:
+            return
+        key = target[0]
+    else:
+        key = slot(work, kind, values)
     prior = db.execute(
         """SELECT n.seq, e.event_id FROM work_notes n JOIN events e ON e.seq=n.seq
-           WHERE n.source_id=? AND n.slot=? AND n.current=1""", (source, slot),
+           WHERE n.source_id=? AND n.slot=? AND n.current=1""", (source, key),
     ).fetchone()
+    expected = values.get("Based on")
+    if row["turn_id"].startswith(IMPORT_REVIEW) or expected and (not prior or prior[1] != expected):
+        if not visible:
+            return
+        reason = "conflict" if expected else "import-review"
+        db.execute(
+            "INSERT INTO work_notes(seq,source_id,work,kind,slot,current,previous) VALUES(?,?,?,?,?,0,?)",
+            (row["seq"], source, work, reason, key, expected),
+        )
+        return
     if prior:
         db.execute("UPDATE work_notes SET current=0 WHERE seq=?", (prior[0],))
+    if not visible:
+        return
     db.execute(
         "INSERT INTO work_notes(seq,source_id,work,kind,slot,current,previous) VALUES(?,?,?,?,?,1,?)",
-        (row["seq"], source, work, kind, slot, prior[1] if prior else row["supersedes"]),
+        (row["seq"], source, work, kind, key, prior[1] if prior else row["supersedes"]),
     )
     if kind == "alias":
         db.execute("INSERT INTO work_aliases(seq,source_id,work,successor) VALUES(?,?,?,?)",

@@ -138,14 +138,17 @@ def _open_state_directory():
 
 
 def _state_path(prefix, session_id, suffix):
-    safe_session = _safe_component(session_id or f"fallback-{os.getppid()}")[:64]
+    session = session_id or f"fallback-{os.getppid()}"
+    safe_session = _safe_component(session)[:64]
     namespace = _safe_component(_STATE_NAMESPACE)
     directory_fd = _open_state_directory()
     os.close(directory_fd)
-    return str(
-        _state_directory_path()
-        / f"{_safe_component(prefix)}-{namespace}-{safe_session}.{_safe_component(suffix)}"
-    )
+    name = f"{_safe_component(prefix)}-{namespace}-{safe_session}.{_safe_component(suffix)}"
+    if len(name) > 128 or session != safe_session or namespace != _STATE_NAMESPACE:
+        # Preserve full identity for long version IDs and multi-store headers.
+        key = hashlib.sha256(json.dumps([_STATE_NAMESPACE, session]).encode()).hexdigest()
+        name = f"{_safe_component(prefix)}-{key}.{_safe_component(suffix)}"
+    return str(_state_directory_path() / name)
 
 
 def _state_entry_name(path):
@@ -556,20 +559,27 @@ def should_skip(message):
     return bool(re.fullmatch(r"\s*(?:(?:yes|no|ok|sure|thanks|yeah|nah|nope|yep|cool|done|lgtm)[.!]?|\d+)?\s*", message, re.IGNORECASE))
 
 
-def _bounded_context(text, limit=2048):
+def _pack_records(records, limit=2048):
+    """Pack complete blocks, carrying the identity of every displayed statement."""
     notice = "[Agam: complete records omitted to stay within the context budget.]"
     room = max(0, limit - len(notice.encode("utf-8")) - 1)
+    delivered = []
     lines, used, omitted = [], 0, False
-    for line in text.splitlines():
+    for line, items in records:
         size = len(line.encode("utf-8")) + 1
         if used + size <= room:
             lines.append(line)
             used += size
+            delivered.extend(items)
         else:
             omitted = True
     if omitted and len(notice.encode("utf-8")) <= limit:
         lines.append(notice)
-    return "\n".join(lines)
+    return "\n".join(lines), delivered
+
+
+def _bounded_context(text, limit=2048):
+    return _pack_records(((line, ()) for line in text.splitlines()), limit)[0]
 
 
 # 4 full entity lines (4 * 401 bytes) plus the header and "Matched:" lines fit
@@ -601,7 +611,6 @@ _HOOK_CONTEXT_CHARS = 10000
 def _claude_context(boot_context, recall="", correction=""):
     """Join Claude's parts: only recall gets the recall budget, boot bounds itself."""
     separator, marker = "\n\n---\n\n", "\n[...truncated]"
-    recall = _bounded_context(recall) if recall else ""
     parts = [correction] if correction else []
     if boot_context:
         identity = "IDENTITY CONTEXT (session start):\n" + boot_context
@@ -660,15 +669,25 @@ def load_concept_index():
     return _load_json_sidecar(CONCEPT_INDEX)
 
 
+def _revision(item):
+    """One revision per name and store. Do not persist the wording itself."""
+    key = hashlib.sha256(item["name"].encode()).hexdigest()
+    body = json.dumps([item["type"], item["desc"], item.get("conflicts")])
+    return key + ":" + hashlib.sha256(body.encode()).hexdigest()
+
+
 def get_session_seen():
-    """Load entity names already injected this session."""
     return _read_state_lines(SESSION_FILE) if SESSION_FILE else set()
 
 
-def mark_session_seen(names):
-    """Atomically record injected entity names in private session state."""
-    if SESSION_FILE:
-        _write_state_lines(SESSION_FILE, get_session_seen() | set(names))
+def mark_session_seen(revisions, *, path=None):
+    """Replace the previous revision so a later A -> B -> A is shown again."""
+    path = path or SESSION_FILE
+    if path:
+        updated = {line.partition(":")[0] for line in revisions}
+        kept = {line for line in _read_state_lines(path)
+                if ":" in line and line.partition(":")[0] not in updated}
+        _write_state_lines(path, kept | set(revisions))
 
 
 def _database_configured():
@@ -1005,32 +1024,27 @@ def _current_entity(alias):
     )"""
 
 
-def _include_conflicts(conn, results, ids):
+def _include_conflicts(conn, item, entity_id):
     """Quote each agent's latest distinct statement only in the private graph."""
-    if _is_codex_recall() or not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_wordings'"
-    ).fetchone():
-        return
-    for item in results:
-        claims = conn.execute(
-            """SELECT w.agent, w.description FROM fact_wordings w
-               WHERE w.seq IN (
-                   SELECT max(seq) FROM fact_wordings JOIN fact_sources
-                   USING(entity_id,agent,session_id)
-                   WHERE entity_id=? AND withdrawn_at IS NULL GROUP BY agent
-               ) ORDER BY w.seq DESC""", (ids[item["name"]],),
-        ).fetchall()
-        if not claims or claims[0][0] == "pre-tracking" or claims[0][1] != item["desc"]:
-            continue  # A manual edit takes precedence.
-        variants = {item["desc"]: claims[0][0]}
-        for agent, text in claims[1:]:
-            if agent != "pre-tracking" and text:
-                variants.setdefault(text, agent)
-        if len(variants) > 1:
-            item["conflicts"] = [(agent, text) for text, agent in variants.items()]
+    claims = conn.execute(
+        """SELECT w.agent, w.description FROM fact_wordings w
+           WHERE w.seq IN (
+               SELECT max(seq) FROM fact_wordings JOIN fact_sources
+               USING(entity_id,agent,session_id)
+               WHERE entity_id=? AND withdrawn_at IS NULL GROUP BY agent
+           ) ORDER BY w.seq DESC""", (entity_id,),
+    ).fetchall()
+    if not claims or claims[0][0] == "pre-tracking" or claims[0][1] != item["desc"]:
+        return  # A manual edit takes precedence.
+    variants = {item["desc"]: claims[0][0]}
+    for agent, text in claims[1:]:
+        if agent != "pre-tracking" and text:
+            variants.setdefault(text, agent)
+    if len(variants) > 1:
+        item["conflicts"] = [(agent, text) for text, agent in variants.items()]
 
 
-def search_graph(matched_names):
+def search_graph(matched_names, *, seen=(), question=False):
     """Read only the top matches and their immediate neighbors in one snapshot."""
     if not DB_PATH or not matched_names:
         return [], [], [], []
@@ -1039,7 +1053,10 @@ def search_graph(matched_names):
     try:
         conn = _connect_db()
         conn.execute("BEGIN")
-        results = []
+        private = set() if _is_codex_recall() else {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('fact_wordings','relationship_sources')"
+        )}
+        results, repeats = [], []
         ids = {}
         # name uses COLLATE NOCASE. Wrapping it in LOWER defeats its index.
         lookup = f"""SELECT e.id, e.name, e.type, e.description FROM entities e
@@ -1049,9 +1066,21 @@ def search_graph(matched_names):
             row = conn.execute(lookup, (name,)).fetchone()
             if row and row[1] not in ids and _description_visible(row[3]):
                 ids[row[1]] = row[0]
-                results.append({"name": row[1], "type": row[2], "desc": row[3]})
+                item = {"name": row[1], "type": row[2], "desc": row[3]}
+                if "fact_wordings" in private:
+                    _include_conflicts(conn, item, row[0])
+                if seen and _revision(item) in seen:
+                    if question and len(repeats) < 4:
+                        repeats.append(item)
+                    continue
+                results.append(item)
                 if len(results) == 5:
                     break
+
+        results = results or repeats
+        if not results:
+            return [], [], [], []
+        ids = {item["name"]: ids[item["name"]] for item in results}
 
         # Hide high-degree sources such as the active user in one-hop results.
         hub_env = os.environ.get("AGAM_HUB_ENTITIES", "").strip()
@@ -1064,6 +1093,13 @@ def search_graph(matched_names):
 
         rels = []
         connected_names = set()
+        support = ""
+        if "relationship_sources" in private:
+            # Untracked edges are manual or pre-tracking. Only suppress an edge
+            # when every recorded source for that specific relationship is gone.
+            support = """AND (NOT EXISTS (SELECT 1 FROM relationship_sources WHERE relationship_id=r.id)
+                           OR EXISTS (SELECT 1 FROM relationship_sources
+                                      WHERE relationship_id=r.id AND withdrawn_at IS NULL))"""
         for name, entity_id in ids.items():
             cursor = conn.execute(
                 f"""SELECT src.name, r.relation, tgt.name, r.weight
@@ -1071,6 +1107,7 @@ def search_graph(matched_names):
                    JOIN entities src ON r.source_id = src.id
                    JOIN entities tgt ON r.target_id = tgt.id
                    WHERE (r.source_id = ? OR r.target_id = ?)
+                   {support}
                    {_current_entity('src')}
                    {_current_entity('tgt')}
                    AND src.name NOT IN ({hub_placeholders})
@@ -1114,10 +1151,10 @@ def search_graph(matched_names):
             )
             for row in cursor:
                 if _description_visible(row[2]):
-                    ids[row[0]] = row[3]
-                    connected.append({"name": row[0], "type": row[1], "desc": row[2]})
-
-        _include_conflicts(conn, results[:4] + connected[:4], ids)
+                    item = {"name": row[0], "type": row[1], "desc": row[2]}
+                    if "fact_wordings" in private:
+                        _include_conflicts(conn, item, row[3])
+                    connected.append(item)
 
         props = []
         for entity in results[:4]:
@@ -1265,6 +1302,11 @@ def get_boot_context(session_id):
     return "\n\n".join(part for part in (boot, blacklist) if part)
 
 
+class _Activation(NamedTuple):
+    text: str
+    items: list
+
+
 def check_lesson_triggers_in_message(message, session_id=""):
     """Check the verified scoped database for matching lesson triggers."""
     seen_file = _state_path("lesson-seen", session_id, "txt")
@@ -1280,7 +1322,7 @@ def check_lesson_triggers_in_message(message, session_id=""):
                 {_current_entity('e')}
             """).fetchall()
     except Exception:
-        return ""
+        return None
 
     text = message.lower()
     severity = {}
@@ -1302,14 +1344,16 @@ def check_lesson_triggers_in_message(message, session_id=""):
     for name, hit in hits["trigger-error"].items():
         matched.setdefault(name, hit)
     if not matched:
-        return ""
+        return None
     seen = _read_state_lines(seen_file)
     order = {"high": 0, "medium": 1, "low": 2}
-    fresh = [name for name in matched if name not in seen]
+    items = {name: {"name": name, "type": "lesson", "desc": desc, "state": seen_file}
+             for name, (desc, _) in matched.items()}
+    fresh = [name for name in matched if _revision(items[name]) not in seen]
     fresh.sort(key=lambda name: order.get(severity.get(name, "medium"), 3))
     selected = fresh[:2]
     if not selected:
-        return ""
+        return None
 
     lines = ["LESSON ACTIVATION (from conversation context):"]
     for name in selected:
@@ -1317,15 +1361,13 @@ def check_lesson_triggers_in_message(message, session_id=""):
         lines.append(f"* {name} [{severity.get(name, 'medium').upper()}]: {desc[:120]}")
         lines.append(f"  Triggered by: '{pattern}' mentioned in message.")
     lines.append("Consider these lessons before proceeding.")
-    _write_state_lines(seen_file, seen | set(selected))
-    return "\n".join(lines)
+    return _Activation("\n".join(lines), [items[name] for name in selected])
 
 
-def _select_matches(message, names, question):
+def _recall_matches(message, names):
     matched = match_entities_3stage(message, names) if names else []
     seen = get_session_seen()
-    fresh = [name for name in matched if name not in seen]
-    return fresh or (matched if question else [])
+    return search_graph(matched, seen=seen, question=is_question(message))
 
 
 def _statement_lines(item):
@@ -1336,36 +1378,42 @@ def _statement_lines(item):
         yield _entity_line({**item, "desc": f"{agent}: {text}"})
 
 
-def _entity_lines(items):
+def _entity_records(items):
     for item in items:
+        lines = []
         if item.get("conflicts"):
-            yield "Conflicting statements about " + item["name"] + " (verify before use):"
-        yield from _statement_lines(item)
+            lines.append("Conflicting statements about " + item["name"] + " (verify before use):")
+        lines.extend(_statement_lines(item))
+        yield "\n".join(lines), (item,)
 
 
 def _render_recall(header, entities, rels, props, connected, lessons, *, first):
-    lines = [header]
+    records = [(header, ())]
     if entities:
-        lines.append("Matched: " + ", ".join(e["name"] for e in entities[:8]))
-        lines.extend(_entity_lines(entities))
+        records.append(("Matched: " + ", ".join(e["name"] for e in entities[:8]), ()))
+        records.extend(_entity_records(entities))
     if connected:
-        lines.append("Connected (1-hop):")
-        lines.extend(_entity_lines(connected[:4 if first else 2]))
+        records.append(("Connected (1-hop):", ()))
+        records.extend(_entity_records(connected[:4 if first else 2]))
     limit = None if first else 3
     for heading, items in (("Relationships:", rels), ("Properties:", props)):
         if items:
-            lines.append(heading)
-            lines.extend(f"  {item}" for item in items[:limit])
+            records.append((heading, ()))
+            records.extend((f"  {item}", ()) for item in items[:limit])
     for lesson in lessons:
-        lines.extend(("", lesson))
-    return "\n".join(lines)
+        records.append(("\n" + lesson.text, lesson.items))
+    return _pack_records(records)
 
 
-def _record_receipts(context, items, session_id):
-    """Count the entity lines that survived the budget. Never disturbs recall."""
+def _record_delivery(items, session_id):
+    """Deduplication and receipts agree on the delivered items, even across stores."""
+    by_path = {}
+    for item in items:
+        by_path.setdefault(item.get("state", SESSION_FILE), []).append(_revision(item))
+    for path, revisions in by_path.items():
+        mark_session_seen(revisions, path=path)
     try:
-        lines = set(context.splitlines())
-        shown = [item["name"] for item in items if not lines.isdisjoint(_statement_lines(item))]
+        shown = [item["name"] for item in items]
         if not shown or not session_id:
             return
         if _is_codex_recall():
@@ -1401,7 +1449,6 @@ def _main_codex(message, session_id):
     if not stores or should_skip(message):
         return
 
-    question = is_question(message)
     entities = []
     rels = []
     props = []
@@ -1412,19 +1459,17 @@ def _main_codex(message, session_id):
     for store in stores:
         _select_store(version, store)
         SESSION_FILE = _state_path("graph-recall", session_id, "txt")
-        selected = _select_matches(message, load_entity_names(), question)
-        if selected:
-            scoped_entities, scoped_rels, scoped_props, scoped_connected = (
-                search_graph(selected)
-            )
-            entities.extend(scoped_entities)
-            rels.extend(scoped_rels)
-            props.extend(scoped_props)
-            connected.extend(scoped_connected)
-            if scoped_entities:
-                mark_session_seen([entity["name"] for entity in scoped_entities])
+        scoped_entities, scoped_rels, scoped_props, scoped_connected = (
+            _recall_matches(message, load_entity_names())
+        )
+        for item in scoped_entities + scoped_connected:
+            item["state"] = SESSION_FILE
+        entities.extend(scoped_entities)
+        rels.extend(scoped_rels)
+        props.extend(scoped_props)
+        connected.extend(scoped_connected)
         lesson = check_lesson_triggers_in_message(message, session_id)
-        if lesson and lesson not in lesson_contexts:
+        if lesson and not any(other.text == lesson.text for other in lesson_contexts):
             lesson_contexts.append(lesson)
 
     def unique_entities(items):
@@ -1454,13 +1499,12 @@ def _main_codex(message, session_id):
             "KG: scoped prior/advisory evidence. Verify load-bearing facts; cite entities."
         )
 
-    recall = _render_recall(
+    context, delivered = _render_recall(
         header, entities, rels, props, connected, lesson_contexts,
         first=is_first_fire,
     )
-    context = _bounded_context(recall)
     _emit(context)
-    _record_receipts(context, entities + connected, session_id)
+    _record_delivery(delivered, session_id)
 
 
 def _main_claude(message, session_id):
@@ -1475,14 +1519,14 @@ def _main_claude(message, session_id):
     names = load_entity_names()
     if not names:
         return
-    selected = _select_matches(message, names, is_question(message))
+    entities, rels, props, connected = _recall_matches(message, names)
     lesson = check_lesson_triggers_in_message(message, session_id)
-    if not selected:
-        if lesson:
-            _emit(_claude_context(boot_context, lesson))
-        return
-    entities, rels, props, connected = search_graph(selected)
     if not entities:
+        if lesson:
+            recall = _bounded_context(lesson.text)
+            _emit(_claude_context(boot_context, recall))
+            if recall == lesson.text:
+                _record_delivery(lesson.items, session_id)
         return
     first = get_header_and_mark(session_id)
     header = (
@@ -1490,14 +1534,14 @@ def _main_claude(message, session_id):
         if first else
         "KG: prior advisory evidence. Verify current facts; cite entities."
     )
-    recall = _render_recall(
+    recall, delivered = _render_recall(
         header, entities, rels, props, connected, [lesson] if lesson else [],
         first=first,
     )
     context = _claude_context(boot_context, recall, get_sycophancy_correction(session_id))
     _emit(context)
-    mark_session_seen([entity["name"] for entity in entities])
-    _record_receipts(context, entities + connected, session_id)
+    if context.endswith(recall):
+        _record_delivery(delivered, session_id)
 
 
 def _run():

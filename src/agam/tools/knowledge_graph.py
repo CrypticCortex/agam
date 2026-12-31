@@ -49,12 +49,12 @@ from pathlib import Path
 
 if __package__:
     from .graph_fts import index_entity, sync_fts
-    from .graph_sources import merge_sources, record_source, record_untracked
+    from .graph_sources import merge_sources, record_manual_relationships, record_source, record_untracked
 else:
     # `python -I` does not add this script's directory to the import path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from graph_fts import index_entity, sync_fts
-    from graph_sources import merge_sources, record_source, record_untracked
+    from graph_sources import merge_sources, record_manual_relationships, record_source, record_untracked
 
 DB_PATH = Path(
     os.environ.get("AGAM_KG_PATH", os.path.expanduser("~/.claude/knowledge/graph.db"))
@@ -174,19 +174,20 @@ def get_entity_id(db, name):
 
 
 def relate_cmd(src, relation, target, confidence=1.0):
-    db = get_db()
-    src_id = get_entity_id(db, src)
-    tgt_id = get_entity_id(db, target)
-    ts = now()
-    try:
-        db.execute(
-            "INSERT INTO relationships (source_id, target_id, relation, weight, created) VALUES (?, ?, ?, ?, ?)",
-            (src_id, tgt_id, relation, confidence, ts)
+    with closing(get_db()) as db, db:
+        src_id = get_entity_id(db, src)
+        tgt_id = get_entity_id(db, target)
+        inserted = db.execute(
+            """INSERT INTO relationships (source_id, target_id, relation, weight, created)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id,target_id,relation) DO NOTHING""",
+            (src_id, tgt_id, relation, confidence, now())
         )
-        db.commit()
+        if not inserted.rowcount:
+            record_manual_relationships(db, [(src, target, relation)])
+    if inserted.rowcount:
         conf_str = f" [confidence={confidence}]" if confidence != 1.0 else ""
         print(f"[OK] {src} --[{relation}]--> {target}{conf_str}")
-    except sqlite3.IntegrityError:
+    else:
         print(f"[OK] Relationship already exists: {src} --[{relation}]--> {target}")
 
 
@@ -608,6 +609,9 @@ def write_graph(path, entities, edges, properties=(), *, create_endpoints=False)
             # A manual entry or an import has no session. It must outlive the
             # withdrawal of any session that states the same fact.
             record_untracked(db, (normalize_name(e["name"]) for e in entities))
+            record_manual_relationships(db, (
+                (normalize_name(r["source"]), normalize_name(r["target"]), r["relation"]) for r in edges
+            ))
             changed = bool(entities or (create_endpoints and edges))
             if changed:
                 # All new entities (including concept stubs) get increasing IDs.

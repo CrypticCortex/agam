@@ -121,6 +121,7 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
     key = "ingest:" + store._digest([agent, session_id, source, str(path)])
     imported, status = 0, "captured"
     try:
+        connection.executescript(work_memory.SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         checkpoint = json.loads(store._meta(connection, key, '{}'))
         offset = checkpoint.get("offset", 0)
@@ -128,6 +129,7 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
         if offset > len(raw) or checkpoint.get("digest", hashlib.sha256(b"").hexdigest()) != hashlib.sha256(raw[:offset]).hexdigest():
             return {"status": "source_changed", "imported": 0}
         start_count = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        before_import = connection.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
         # Claude assistant records carry no prompt id: they belong to the turn of the
         # latest user record. The live hook keeps one assistant message per turn (the
         # final one), so only the last assistant text of a turn in this read is stored;
@@ -182,9 +184,10 @@ def ingest_file(root, *, agent, session_id, cwd, path, transcript_root):
                             break
                         message["turn_id"] = existing["turn_id"]
                 try:
-                    store._record(connection, source=source, agent=agent, session_id=session_id, **message)
-                except ValueError:
-                    status = "incomplete"
+                    store._record(connection, source=source, agent=agent, session_id=session_id,
+                                  before_import=before_import, **message)
+                except ValueError as error:
+                    status = "reconciliation_required" if str(error) == "reconciliation_required" else "incomplete"
                     break
                 counts[role] += 1
             offset += len(line)
