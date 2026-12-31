@@ -655,3 +655,41 @@ def test_concurrent_reenqueue_survives_successful_claim(tmp_path):
     assert (home / "processed" / "race.json").read_text().strip() == '{"generation":"old"}'
     assert (home / "queue" / "race.json").read_text().strip() == '{"generation":"new"}'
     assert not list((home / "processing").glob("claim.*"))
+
+
+def test_shared_container_uses_one_runtime_for_prompts_graph_and_hooks(tmp_path):
+    home = _make_home(tmp_path)
+    (home / "queue/abc.json").write_text('{"entry":"abc"}')
+    _write_host_inner(home / "hooks", tmp_path / "host.log")
+    docker_log = tmp_path / "docker.log"
+    _write_fake_docker(tmp_path / "bin", "box claude-code", log_path=docker_log)
+    result = _run(_env(home, tmp_path / "bin", AGAM_CONTAINER_NAME="box", AGAM_GRAPH_ONLY="1"))
+    assert result.returncode == 0, result.stderr
+    call = docker_log.read_text().split("exec -i box env ")[-1]
+    assert "AGAM_GRAPH_ONLY=1" in call
+    assert f"AGAM_CONTAINER_HOST_HOME={tmp_path}" in call
+    assert "AGAM_PROMPTS_DIR=/home/node/.agam/prompts" in call
+    assert "AGAM_KG_PATH=/home/node/.agam/knowledge/graph.db" in call
+    assert "AGAM_TOOLS_DIR=/home/node/.agam/tools/agam" in call
+    assert "AGAM_WORK_LOG=/home/node/.agam/work-log.md" in call
+    assert "/home/node/.agam/hooks/agam_watchdog_inner.py" in call
+    assert (home / "processed/abc.json").exists()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_missing_shared_mount_falls_back_or_keeps_queue_without_retries(tmp_path, pinned):
+    home = _make_home(tmp_path)
+    (home / "queue/abc.json").write_text('{"entry":"abc"}')
+    host_log = tmp_path / "host.log"
+    _write_host_inner(home / "hooks", host_log)
+    docker_log = tmp_path / "docker.log"
+    _write_fake_docker(tmp_path / "bin", "box claude-code", exec_rc=1, log_path=docker_log)
+    _write_fake_cli(tmp_path / "bin", "claude")
+    result = _run(_env(home, tmp_path / "bin", AGAM_INVOKER="container" if pinned else ""))
+    assert result.returncode == 0, result.stderr
+    assert "exec -i " not in docker_log.read_text()
+    assert not list((home / ".retries").iterdir()) and not list((home / "queue-errors").iterdir())
+    if pinned:
+        assert (home / "queue/abc.json").exists() and not host_log.exists()
+    else:
+        assert (home / "processed/abc.json").exists() and "abc" in host_log.read_text()

@@ -637,6 +637,17 @@ If there are no proposals, write {}. Only write the requested JSON file.
 """
 
 
+def _transcript_path(path: str) -> str:
+    """Queue paths use the host home. Translate only known agent mounts."""
+    host = os.environ.get("AGAM_CONTAINER_HOST_HOME")
+    if host:
+        for agent_dir in (".claude", ".cursor", ".codex"):
+            prefix = os.path.join(host, agent_dir, "")
+            if path.startswith(prefix):
+                return "/home/node/" + agent_dir + "/" + path[len(prefix):]
+    return path
+
+
 def main() -> int:
     raw = sys.stdin.read().strip()
     if not raw:
@@ -644,7 +655,7 @@ def main() -> int:
         return 2
     entry = json.loads(raw)
     sid = entry.get("session_id", "unknown")
-    transcript = entry.get("transcript_path", "")
+    transcript = _transcript_path(entry.get("transcript_path", ""))
     cwd = entry.get("cwd", "")
     agent = entry.get("agent", "unknown")
     project = pathlib.Path(cwd).name or "unknown"
