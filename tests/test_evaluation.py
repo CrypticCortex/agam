@@ -59,3 +59,25 @@ def test_paired_inference_protocol_without_a_model(tmp_path, monkeypatch):
         assert row["baseline_tokens"] == 40 and row["memory_tokens"] > 40
         assert row["baseline_clarifications"] == row["memory_clarifications"] == 4
         assert row["memory_rate"] == row["baseline_rate"] == 0
+
+
+def test_failed_recall_is_counted_instead_of_aborting_the_comparison(tmp_path, monkeypatch):
+    read = ev._read
+
+    def broken(root, cwd, prompt, **options):
+        packet = read(root, cwd, prompt, **options)
+        if prompt.startswith("Resume PR-42"):
+            return ""
+        if prompt.startswith("Format red") and "Use pipe" in packet:
+            return packet.replace("Use pipe", "Use comma")
+        if prompt.startswith("Print the metrics"):
+            return packet.rstrip() + '\n{"text":"quartzlistener port 7319"}'
+        return packet
+
+    monkeypatch.setattr(ev, "_read", broken)
+    report = ev.run(tmp_path / "broken", 2)
+    rows = {row["scenario"]: row for row in report["comparisons"]}
+    assert len(rows) == 3
+    assert all(row["memory_passed"] == 0 and row["pairs"] == 2 for row in rows.values())
+    assert rows["preference"]["memory_stale_claims"] == 2
+    assert rows["handoff"]["memory_clarifications"] == 4

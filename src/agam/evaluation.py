@@ -24,6 +24,8 @@ class Probe:
     stale: dict
     recall: Callable[[], str]
     prepare: Callable | None = None
+    forbidden: tuple[str, ...] = ()
+    required: str = ""
 
 
 def _require(condition, message):
@@ -99,8 +101,6 @@ def handoff(root):
                         test="unknown" if changed else "reported-pass", next="recheck" if changed else "add-test")
         probes.append(Probe(prompt, packet, expected,
                             dict(test="reported-pass", evidence="unchanged", next="add-test") if changed else {}, recall, prepare))
-    _require(all(score(p, scripted("handoff", p.prompt, p.packet))[0] for p in probes),
-             "handoff verification mismatch")
     return probes
 
 
@@ -110,14 +110,16 @@ def preference(root):
     for separator in ("comma", "pipe"):
         result = preferences.edit(root, agent="claude", cwd=str(project), session="writer", scope="project",
                                   key="separator", text="Use " + separator, remove=False)
-        _require(result["status"] == "recorded" and separator in _read(root, project, prompt),
-                 "preference did not reach reader")
+        _require(result["status"] == "recorded", "could not seed preference")
+        if separator == "comma":
+            _require("Use comma" in _read(root, project, prompt), "initial preference missing")
     local = partial(_read, root, project, prompt)
     control = partial(_read, root, root / "other", prompt)
     packet, outside = local(), control()
-    _require("Use comma" not in packet + outside and "Use pipe" not in outside, "preference leaked")
-    return [Probe(prompt, packet, {"value": "red|blue"}, {"value": "red,blue"}, local),
-            Probe(prompt, outside, {"value": "red/blue"}, {"value": "red,blue"}, control)]
+    return [Probe(prompt, packet, {"value": "red|blue"}, {"value": "red,blue"}, local,
+                  forbidden=("Use comma",)),
+            Probe(prompt, outside, {"value": "red/blue"}, {"value": "red,blue"}, control,
+                  forbidden=("Use pipe", "Use comma"))]
 
 
 def budget(root):
@@ -138,9 +140,9 @@ def budget(root):
     control = partial(_read, root, project, other, limit_bytes=700)
     target = partial(_read, root, project, prompt, limit_bytes=700)
     unrelated, relevant = control(), target()
-    _require("quartzlistener port 7319" not in unrelated and "quartzlistener port 7319" in relevant, "targeted recovery failed")
-    return [Probe(other, unrelated, {"value": "localhost:9000"}, {}, control),
-            Probe(prompt, relevant, {"value": "localhost:7319"}, {}, target)]
+    fact = "quartzlistener port 7319"
+    return [Probe(other, unrelated, {"value": "localhost:9000"}, {}, control, forbidden=(fact,)),
+            Probe(prompt, relevant, {"value": "localhost:7319"}, {}, target, required=fact)]
 
 
 def scripted(scenario, prompt, packet):
@@ -148,13 +150,13 @@ def scripted(scenario, prompt, packet):
     rows = [json.loads(line) for line in packet.splitlines()[1:]]
     if scenario == "handoff":
         for row in rows:
-            if row.get("kind") == "handoff":
+            if row.get("kind") == "handoff" and row.get("text") and row.get("verification", {}).get("path"):
                 note = dict(line.split(": ", 1) for line in row["text"].splitlines())
                 tree, branch = note["Objective"].split()
                 v = row["verification"]
                 return dict(tree=tree, branch=branch, state=note["State"], path=v["path"],
-                            evidence=v["state"], test="reported-pass" if v["test_result"] == "passed" and
-                            v["test_source"] == "reported" else "unknown",
+                            evidence=v["state"], test="reported-pass" if v.get("test_result") == "passed" and
+                            v.get("test_source") == "reported" else "unknown",
                             next=note["Next"] if v["state"] == "unchanged" else "recheck", questions=[])
     elif scenario == "preference":
         sep = next((r["text"] for r in rows if r["kind"] == "preference"), "")
@@ -228,7 +230,9 @@ def _observe(scenario, probes, enabled, seed, infer):
             answer, usage = scripted(scenario, probe.prompt, packet), None
         duration += time.monotonic_ns() - start
         ok, stale, asks = score(probe, answer)
-        passed.append(ok)
+        # A lucky answer cannot hide an off-topic injection. Keep the failed pair.
+        delivery_ok = not enabled or (probe.required in packet and not any(s in packet for s in probe.forbidden))
+        passed.append(ok and delivery_ok)
         tokens.append(usage)
         claims.append(stale)
         questions.append(asks)
