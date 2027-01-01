@@ -397,6 +397,55 @@ three and refresh setup. The browser cannot select another directory or reader.
 No trial data is shown by default. Opening `agam ui` alone does not update an
 already installed service.
 
+### Reproduce the synthetic paired evaluations
+
+[Comparison report and scoring rules](research/paired-memory-evaluation.md)
+
+From the repository root, use a new directory for each experiment. This creates a
+synthetic history policy, separate from your normal history. It never needs a
+signed-in agent. Use a checkout with Git and an already synced environment.
+
+```bash
+RUN=$(mktemp -d)
+.venv/bin/python -m agam.evaluation --output "$RUN/fixture" --repeats 5
+.venv/bin/agam history dashboard --agent codex --root "$RUN/fixture" --cwd "$RUN/fixture/atlas"
+```
+
+For a **local model run**, use a Python environment with Agam and
+`llama-cpp-python` already installed, and an existing GGUF chat model with a
+compatible chat template. Check available memory before loading it. No provider
+credentials are needed. A missing file or runtime stops the run.
+
+```bash
+.venv/bin/python -m agam.evaluation --output "$RUN/model" --repeats 10 --model /absolute/path/to/chat.gguf
+```
+
+Each run writes `comparison.json` with one observation per arm, the ordered probe
+outcomes and matched comparisons. Keep the directory in place because the policy
+includes absolute paths. Use `model` instead of `fixture` below to inspect a
+completed local model experiment. The existing read-only Home panel uses the
+same three operator settings as manual trials. To preview only synthetic data
+without changing your installed service, use a fresh home and unused port.
+
+```bash
+mkdir -m 700 "$RUN/preview"
+export AGAM_HISTORY_ROOT="$RUN/fixture"
+export AGAM_HISTORY_CWD="$AGAM_HISTORY_ROOT/atlas"
+export AGAM_HISTORY_AGENT=codex
+HOME="$RUN/preview" AGAM_UI_PORT=24271 .venv/bin/python -m agam.web &
+server=$!
+# When the server is listening, open it from this interactive operator shell.
+HOME="$RUN/preview" AGAM_UI_PORT=24271 .venv/bin/agam ui
+# After inspection, stop only this preview.
+kill "$server"
+unset AGAM_HISTORY_ROOT AGAM_HISTORY_CWD AGAM_HISTORY_AGENT
+```
+
+The preview home has no agent hooks or live graph, so Home may flag missing
+setup. The trial panel requires no hooks. The UI never accepts a root or model
+from a browser request. Only matched synthetic pairs contribute to their
+scenario and run type. Manual trials retain their existing totals.
+
 ## Graph reports
 
 ```bash
