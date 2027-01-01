@@ -82,7 +82,14 @@ across repeated pairs before drawing conclusions. One synthetic project cannot
 establish a general effect.
 
 Answers must match all requested JSON fields exactly with an empty questions
-array. Each nonempty question counts as a request for clarification. No user
+array. With memory enabled, the 700-byte budget probe also requires the selected
+fact in the targeted packet and excludes it from the unrelated packet. An
+obsolete or out-of-scope preference in the packet fails that probe even if the
+answer happens to be correct. These failures stay in the denominator. A setup
+failure, such as an initial packet that never experienced budget pressure,
+stops the experiment instead.
+
+Each nonempty question counts as a request for clarification. No user
 answers are simulated. Stale claims count explicit reuse of the obsolete
 separator or invalidated handoff fields. A wrong worktree or a cross-project
 preference also fails the task. Invalid JSON fails with missing counts.
