@@ -78,9 +78,40 @@ function headline(data) {
   return needs;
 }
 
+function evaluationSummary(items) {
+  if (!items?.length) return null;
+  const labels = { handoff: "Cross-agent handoff", preference: "Preference correction", budget: "Budget-limited recall" };
+  const value = (n) => n == null ? "—" : n.toLocaleString();
+  return section("Synthetic task evaluations",
+    h("p", { class: "soft" }, "Without memory → with memory. Totals cover matched pairs. A dash means unmeasured. Scripted fixtures check behavior and cannot establish model gains."),
+    items.map((item) => {
+      const compare = (key) => value(item["baseline_" + key]) + " → " + value(item["memory_" + key]);
+      const completed = (arm) => item.pairs
+        ? item[arm + "_passed"] + "/" + item.pairs + " (" + Math.round(item[arm + "_rate"] * 100) + "%)" : "—";
+      const mode = item.origin === "model" ? "Local model" : "Scripted fixture";
+      return h("section", {},
+        h("h3", {}, labels[item.scenario] + " · " + mode),
+        h("div", { class: "columns" },
+          rows([
+            line("Completed", completed("baseline") + " → " + completed("memory")),
+            line("Stale claims", compare("stale_claims")),
+            line("Clarification requests", compare("clarifications")),
+          ]),
+          rows([
+            line("Tokens", compare("tokens")),
+            line("Response time (ms)", compare("elapsed_ms")),
+            line("Wins / regressions", item.wins + " / " + item.regressions),
+          ])),
+        item.scenario === "budget" && item.memory_wide_injections != null
+          ? h("p", { class: "soft" }, "Separate 1,400-byte control · unrelated fact injected in " +
+              item.memory_wide_injections + " of " + item.pairs + " replays.") : null);
+    }));
+}
+
 function trialSummary(trials) {
   if (!trials) return null;
   if (trials.status !== "ok") return section("Memory trials", h("p", { class: "soft" }, "Trial data is unavailable."));
+  if (trials.evaluations?.length && !trials.runs && !trials.baseline_runs && !trials.outdated) return null;
   const delta = (number, pairs, unit) => pairs
     ? `${number.toLocaleString(undefined, { signDisplay: "exceptZero" })} ${unit} across ${count(pairs, "pair")}`
     : "No paired measurements";
@@ -117,6 +148,7 @@ async function homePage() {
       needs.length && !data.waiting ? null : waiting + " ",
       sync.last_run ? ["Last sync ", when(sync.last_run), "."] : null),
     needs.length ? h("section", {}, rows(needs.map(([text, href]) => h("a", { href }, text)))) : null,
+    evaluationSummary(data.effectiveness?.evaluations),
     trialSummary(data.effectiveness),
     h("div", { class: "columns" },
       section("Recently learned", data.recent.length

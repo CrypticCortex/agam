@@ -170,3 +170,44 @@ def test_dashboard_settings_survive_service_install(history, tmp_path, monkeypat
     assert all("AGAM_HISTORY_" + key in path.read_text() for key in ("ROOT", "CWD", "AGENT"))
     monkeypatch.setenv("AGAM_HISTORY_CWD", "relative")
     assert "AGAM_HISTORY_" not in service.install(home, platform).read_text()
+
+
+def test_evaluation_pairs_are_separate_and_immutable(history, monkeypatch):
+    args = dict(scenario="handoff", origin="fixture", stale_claims=0, clarifications=1)
+    assert record(history, "old", "memory", "passed") == "recorded"
+    assert record(history, "job", "baseline", "failed", **args) == "recorded"
+    assert record(history, "job", "baseline", "failed", **dict(args, stale_claims=1)) == "conflict"
+    assert record(history, "job", "memory", "passed", **dict(args, origin="model")) == "conflict"
+    assert record(history, "job", "memory", "passed", **dict(args, clarifications=0)) == "recorded"
+    assert record(history, "invalid", "memory", "passed", **dict(args, stale_claims=-1)) == "invalid"
+    assert record(history, "old", "baseline", "passed") == "recorded"
+    report = dashboard(history)
+    assert report["pairs"] == 1 and report["wins"] == 0
+    item, = report["evaluations"]
+    assert item["wins"] == item["pairs"] == 1 and item["origin"] == "fixture"
+    assert item["baseline_clarifications"] == 1 and item["memory_clarifications"] == 0
+    assert item["token_delta"] is None
+    assert not dashboard(history, agent="claude").get("evaluations")
+    for key, val in dict(ROOT=str(history[0]), CWD=str(history[1]), AGENT="codex").items():
+        monkeypatch.setenv("AGAM_HISTORY_" + key, val)
+    assert data.home({})["effectiveness"]["evaluations"] == [item]
+
+
+def test_incomplete_evaluations_and_missing_counts_stay_unknown(history):
+    args = dict(origin="model", scenario="preference")
+    assert record(history, "one", "memory", "failed", **args) == "recorded"
+    trial, = dashboard(history)["evaluations"]
+    assert trial["pairs"] == 0 and trial["memory_rate"] is None
+    assert record(history, "one", "baseline", "passed", stale_claims=0, **args) == "recorded"
+    assert record(history, "two", "memory", "passed", stale_claims=0, **args) == "recorded"
+    assert record(history, "two", "baseline", "failed", stale_claims=2, **args) == "recorded"
+    trial, = dashboard(history)["evaluations"]
+    assert trial["memory_stale_claims"] is None and trial["baseline_stale_claims"] == 2
+    assert trial["wins"] == trial["regressions"] == 1
+    assert trial["memory_rate"] == trial["baseline_rate"] == 0.5
+    assert record(history, "bad", "memory", "failed", wide_injections=1, **args) == "invalid"
+    root, _, policy = history
+    policy["agents"]["codex"]["recall"] = False
+    (root / "config.json").write_text(json.dumps(policy))
+    assert dashboard(history) == {"status": "denied"}
+    assert record(history, "another", "memory", "passed", **args) == "denied"
